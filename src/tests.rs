@@ -260,6 +260,15 @@ fn an_offer_can_be_for_one_only() {
 }
 
 #[test]
+fn records_have_an_end() {
+    let deals: String = (0..1003).map(|i| format!("offer x{i}.p ann 2\nclaim x{i}.p bob\n")).collect();
+    let ledger = run(&format!("deposit ann 9000\ndeposit bob 90000\n{deals}{}", "day\n".repeat(9)));
+    let said = ask(&ledger, "records", "ann");
+    let said = said.as_str().unwrap();
+    assert_eq!((said.lines().count(), said.lines().last()), (1002, Some("# and 3 more: ask from a later day on")));
+}
+
+#[test]
 fn records_tell_each_purchase_once() {
     let deal = |id: &str| format!("offer {id} bob 100 ann\nclaim {id} ann\n");
     let week = "day\n".repeat(WINDOW as usize);

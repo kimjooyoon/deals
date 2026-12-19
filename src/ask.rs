@@ -11,6 +11,9 @@ use lines::Document;
 /// How many claims or events an answer shows.
 const SHOWN: usize = 50;
 
+/// How many records are.
+const RECORDS: usize = 1000;
+
 pub const TOOL: Tool<Ledger> = Tool {
     name: "deals",
     statement: || lines::events::usage(&EVENTS),
@@ -166,7 +169,11 @@ fn records(ledger: &Ledger, argument: &str) -> Result<Value, String> {
     let mut lines = vec![format!("# the next time, ask for `records {who} {}`", ledger.day)];
     let mut ended: Vec<_> = ended(ledger, who, since..ledger.day).collect();
     ended.sort();
-    lines.extend(ended.into_iter().map(|(_, line)| line));
+    let more = ended.len().saturating_sub(RECORDS);
+    lines.extend(ended.into_iter().take(RECORDS).map(|(_, line)| line));
+    if more > 0 {
+        lines.push(format!("# and {more} more: ask from a later day on"));
+    }
     Ok(lines.join("\n").into())
 }
 
