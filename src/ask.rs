@@ -177,21 +177,25 @@ fn records(ledger: &Ledger, argument: &str) -> Result<Value, String> {
     Ok(lines.join("\n").into())
 }
 
+/// How the records of purchases end: what was paid, what a judge found wrong, and what nobody took.
+pub const ENDS: [&str; 3] = [".paid", ".refuted", ".ignored"];
+
 /// What came of somebody's purchases in these days, the last one first: the names of the claims, and statements for `needs`.
 pub fn ended<'a>(ledger: &'a Ledger, who: &'a str, days: Range<u64>) -> impl Iterator<Item = (String, String)> + 'a {
     let bought = ledger.bought(who).filter(move |(_, claim)| days.contains(&claim.since));
     bought.filter_map(move |(id, Claim { phase, amount, since, .. })| {
         // (an order of `needs` calls its offers NEED.PRODUCT)
         let (_, product) = id.rsplit_once('.')?;
+        let [paid, refuted, ignored] = ENDS;
         let line = match phase {
             Phase::Paid if amount > 0 => {
-                format!("evidence {id}.paid by {who} about {product} level=purchased \"Paid {amount} on day {since}\"")
+                format!("evidence {id}{paid} by {who} about {product} level=purchased \"Paid {amount} on day {since}\"")
             }
             Phase::Refuted => {
-                format!("complaint {id}.refuted by {who} about {product} \"A judge found that it wasn't done\"")
+                format!("complaint {id}{refuted} by {who} about {product} \"A judge found that it wasn't done\"")
             }
             Phase::Ignored => {
-                format!("complaint {id}.ignored by {who} about {product} \"Offered, and not taken for days\"")
+                format!("complaint {id}{ignored} by {who} about {product} \"Offered, and not taken for days\"")
             }
             _ => return None,
         };

@@ -9,7 +9,7 @@ mod rules;
 #[cfg(test)]
 mod tests;
 
-pub use ask::{TOOL, ended, todo};
+pub use ask::{ENDS, TOOL, ended, todo};
 pub use check::hash;
 pub use ledger::{Claim, EVENTS, Ledger, Phase, Place, Purse, bond, fee, is_proof, least};
 pub use rule::RULES;
