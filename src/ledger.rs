@@ -147,6 +147,8 @@ struct Change {
     issued: Option<(Place, Purse)>,
     moves: Vec<(Place, Place, Purse)>,
     claim: Option<(Name, Claim)>,
+    /// Does this line hold the content?
+    brings: bool,
     judge: Option<String>,
     /// The hash of a program, and the program.
     check: Option<(String, String)>,
@@ -395,7 +397,7 @@ impl Ledger {
                 change.moves = vec![(Place::Reward(id.into()), person(&claim.payer), claim.reward)];
                 change.claim = Some((id.into(), claim));
             }
-            ["claim", id, who] => {
+            ["claim", id, who, ref content @ ..] if content.len() < 2 => {
                 let mut claim = self.claim(id, Phase::Offered)?;
                 if who == claim.payer {
                     return Err(format!("{who} can't claim their own offer"));
@@ -410,6 +412,7 @@ impl Ledger {
                 let bond = spend(who, bond).map_err(|e| format!("{e}, and the bond is {bond}"))?;
                 change.moves = vec![(person(who), Place::Bond(id.into()), bond)];
                 (claim.by, claim.phase, claim.since) = (who.into(), Phase::Open, self.day);
+                change.brings = content.iter().map(|content| check::bytes(content)).next().transpose()?.is_some();
                 change.claim = Some((id.into(), claim));
             }
             ["prove", id, who, content] => {
@@ -425,6 +428,7 @@ impl Ledger {
                     return Err(format!("this isn't what {id} wants, which is {wanted}"));
                 }
                 (claim.by, claim.phase, claim.since) = (who.into(), Phase::Paid, self.day);
+                change.brings = true;
                 change.moves = hand_over(Place::Reward(id.into()), who, claim.reward).into();
                 change.claim = Some((id.into(), claim));
             }
@@ -604,10 +608,7 @@ impl lines::Document for Ledger {
 
     fn add(&mut self, at: u64, line: &str) -> Result<(), String> {
         let mut change = self.change(line)?;
-        // (only what can be proved is paid at once)
-        if let Some((_, claim)) = &mut change.claim
-            && claim.phase == Phase::Paid
-        {
+        if let Some((_, claim)) = change.claim.as_mut().filter(|_| change.brings) {
             claim.content = Some(at);
         }
         let (is_day, is_season) = (change.day, change.season);
@@ -808,9 +809,9 @@ pub const EVENTS: [Event; 15] = [
         "takes back an offer that nobody has claimed; whom it is for can do so too if they lack the bond, or WHO left disputes undecided",
     ),
     Event(
-        "claim NAME WHO",
+        "claim NAME WHO [HEX]",
         By::Word(2),
-        "says that the work is done, and sets a bond aside; on `due_on_day` it is paid, unless somebody disputes it",
+        "says that the work is done, and sets a bond aside; HEX is a text with it, for all to read; on `due_on_day` it is paid, unless somebody disputes it",
     ),
     Event(
         "check HEX",

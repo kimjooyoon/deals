@@ -649,6 +649,29 @@ fn code_is_paid_for_if_it_works() {
     assert_eq!(offered.attempt("o", &code(&format!("(memory 1) (table 9 funcref) {RIGHT}"))), Ok(true));
 }
 
+/// Who claims something that people judge can give it with the claim, for them to see.
+#[test]
+fn a_claim_can_bring_the_work() {
+    let mut ledger = run(&format!(
+        "deposit ann 100\ndeposit bob 100\noffer o ann 5 bob\noffer p ann 5 bob\noffer q ann 5 sha256-{}",
+        sha(b"x")
+    ));
+    let (work, long) = (hex("Die Lampe".as_bytes()), hex(&[97; 4097]));
+    for wrong in ["o bob xx", "o bob 61 61", "o eve 61", "q bob 61", &format!("o bob {long}")] {
+        refused(&ledger, &format!("claim {wrong}"));
+    }
+    let error = ledger.check(&format!("prove o bob {work}")).unwrap_err();
+    assert!(error.contains("people have to judge it"), "{error}");
+    for line in ["claim p bob".to_string(), format!("claim o bob {work}")] {
+        add(&mut ledger, &line).unwrap();
+    }
+    let claims = ledger.claims();
+    assert!(claims["o"].content.is_some() && claims["o"].phase == Phase::Open && claims["p"].content.is_none());
+    let silent: Vec<_> =
+        crate::ask::todo(&ledger, "ann").filter(|(_, why)| why.ends_with("bob gave no text")).collect();
+    assert!(silent.len() == 1 && silent[0].0 == "dispute p ann", "{silent:?}");
+}
+
 #[test]
 fn what_is_over_is_known_for_ever() {
     let folder = std::env::temp_dir().join(format!("deals-over-{}", std::process::id()));

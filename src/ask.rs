@@ -147,7 +147,8 @@ pub(crate) fn own_todo(ledger: &Ledger, who: &str, id: &str, claim: &Claim) -> O
             Some((format!("cancel {id} {who}"), why))
         }
         Phase::Open if claim.payer == who => {
-            let why = format!("only if it isn't done, before day {due}; needs a stake of {}", claim.amount);
+            let none = if claim.content.is_none() { format!("; {} gave no text", claim.by) } else { String::new() };
+            let why = format!("only if it isn't done, before day {due}; needs a stake of {}{none}", claim.amount);
             Some((format!("dispute {id} {who}"), why))
         }
         _ => None,
