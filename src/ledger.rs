@@ -98,6 +98,8 @@ pub struct Claim {
     /// content, or `check-HASH`, that of a program.
     pub proof: String,
     pub phase: Phase,
+    /// The day on which it was offered.
+    pub offered: u64,
     /// The day on which its window started, or that of the judges, or on which it ended.
     pub since: u64,
 }
@@ -208,6 +210,7 @@ impl Ledger {
                     disputed_by,
                     proof: proof.into(),
                     phase: Phase::Offered,
+                    offered: self.day,
                     since: self.day,
                 };
                 change.claim = Some((id.into(), claim));
