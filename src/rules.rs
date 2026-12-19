@@ -11,3 +11,6 @@ pub const JUDGE_WINDOW: u64 = 14;
 
 /// A claimant sets aside this many times the reward.
 pub const BOND_MULTIPLE: u64 = 4;
+
+/// The most bytes that a proof can have. They stay in the document for ever.
+pub const PROOF_BYTES: u64 = 4096;

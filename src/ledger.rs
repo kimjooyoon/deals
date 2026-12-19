@@ -7,6 +7,8 @@
 //! withdraw WHO N           only tokens that aren't free can leave
 //! offer NAME WHO N         sets a reward aside for some work
 //! offer NAME WHO N WHO     the same, but only the second one can claim it
+//! offer .. sha256-HASH     the content with this hash is wanted: no bond, no days to wait, and nobody judges
+//! prove NAME WHO HEX       gives that content, for all to read, and is paid at once
 //! cancel NAME WHO          takes back an offer that nobody has claimed
 //! claim NAME WHO           says that the work is done, and sets a bond aside
 //! judge WHO                they may decide disputes from now on
@@ -29,8 +31,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use lines::{Part, Signer, Text, Whole};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
-use crate::rules::{BOND_MULTIPLE, FEE_PERCENT, JUDGE_WINDOW, WINDOW};
+use crate::rules::{BOND_MULTIPLE, FEE_PERCENT, JUDGE_WINDOW, PROOF_BYTES, WINDOW};
 
 /// Free tokens, and the others.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -89,6 +92,8 @@ pub struct Claim {
     /// The reward that was offered, or once it is paid, what was left of it.
     pub amount: u64,
     pub disputed_by: String,
+    /// The hash of what is wanted, if the ledger can see by itself whether it came.
+    pub proof: String,
     pub phase: Phase,
     /// The day on which its window started, or that of the judges, or on which it ended.
     pub since: u64,
@@ -170,7 +175,14 @@ impl Ledger {
                 }
                 change.moves = vec![(person(who), Place::Withdrawn, part)];
             }
-            ["offer", id, payer, n, ref by @ ..] if by.len() < 2 => {
+            ["offer", id, payer, n, ref rest @ ..] if rest.len() < 3 => {
+                let (proof, by) = match rest.split_last() {
+                    Some((last, by)) if proof(last).is_some() => (proof(last).unwrap_or_default(), by),
+                    _ => ("", rest),
+                };
+                if by.len() > 1 {
+                    return Err(format!("{} isn't a hash: sha256- and 64 of 0-9 and a-f", by[1]));
+                }
                 let by = by.first().map_or(Ok(""), |by| name(by))?;
                 if by == payer {
                     return Err(format!("{payer} can't work for themself"));
@@ -182,7 +194,15 @@ impl Ledger {
                 change.moves = vec![(person(payer), Place::Reward(id.into()), reward)];
                 let (by, payer, disputed_by) = (by.to_string(), payer.to_string(), String::new());
                 let amount = reward.sum();
-                let claim = Claim { by, payer, amount, disputed_by, phase: Phase::Offered, since: self.day };
+                let claim = Claim {
+                    by,
+                    payer,
+                    amount,
+                    disputed_by,
+                    proof: proof.into(),
+                    phase: Phase::Offered,
+                    since: self.day,
+                };
                 change.claim = Some((id.into(), claim));
             }
             ["cancel", id, who] => {
@@ -204,10 +224,32 @@ impl Ledger {
                 if !claim.by.is_empty() && claim.by != who {
                     return Err(format!("{id} is offered to {} only", claim.by));
                 }
+                if !claim.proof.is_empty() {
+                    return Err(format!("{id} needs no claim: prove it"));
+                }
                 let bond = bond(claim.amount);
                 let bond = spend(who, bond).map_err(|e| format!("{e}, and the bond is {bond}"))?;
                 change.moves = vec![(person(who), Place::Bond(id.into()), bond)];
                 (claim.by, claim.phase, claim.since) = (who.into(), Phase::Open, self.day);
+                change.claim = Some((id.into(), claim));
+            }
+            ["prove", id, who, content] => {
+                let mut claim = self.claim(id, Phase::Offered)?;
+                if name(who)? == claim.payer || !claim.by.is_empty() && claim.by != who {
+                    return Err(format!("{id} isn't for {who} to prove"));
+                }
+                if claim.proof.is_empty() {
+                    return Err(format!("{id} has no hash, so people have to judge it: claim it"));
+                }
+                if hash(content)? != claim.proof {
+                    return Err(format!("this isn't what {id} wants"));
+                }
+                let reward = self.purse(&Place::Reward(id.into()));
+                if reward.sum() < claim.amount {
+                    return Err(format!("the season ended, and {id} pays only {}", reward.sum()));
+                }
+                (claim.by, claim.phase, claim.since) = (who.into(), Phase::Paid, self.day);
+                change.moves = hand_over(Place::Reward(id.into()), who, reward).into();
                 change.claim = Some((id.into(), claim));
             }
             ["judge", who] => change.judge = Some(name(who)?.into()),
@@ -334,7 +376,7 @@ impl lines::Document for Ledger {
         match words(line)[..] {
             ["settle" | "lapse", ..] | [] => Signer::Nobody,
             ["pay" | "withdraw", who, ..] => Signer::Name(who),
-            ["offer" | "cancel" | "claim" | "dispute" | "clear" | "refute", _, who, ..] => Signer::Name(who),
+            ["offer" | "cancel" | "claim" | "dispute" | "clear" | "refute" | "prove", _, who, ..] => Signer::Name(who),
             _ => Signer::Admin,
         }
     }
@@ -365,11 +407,29 @@ fn words(line: &str) -> Vec<&str> {
     line.split('#').next().unwrap_or("").split_whitespace().collect()
 }
 
-pub const EVENTS: &str = "grant WHO N, deposit WHO N, pay FROM TO N, withdraw WHO N, offer NAME PAYER N [WHO], cancel NAME PAYER, claim NAME WHO, judge WHO, dispute NAME WHO, clear NAME JUDGE, refute NAME JUDGE, settle NAME, lapse NAME, day, or season";
+pub const EVENTS: &str = "grant WHO N, deposit WHO N, pay FROM TO N, withdraw WHO N, offer NAME PAYER N [WHO] [sha256-HASH], cancel NAME PAYER, claim NAME WHO, prove NAME WHO HEX, judge WHO, dispute NAME WHO, clear NAME JUDGE, refute NAME JUDGE, settle NAME, lapse NAME, day, or season";
 
 /// The fee on this many tokens. It is rounded up, or else many small payments would cost nothing.
 pub fn fee(amount: u64) -> u64 {
     (amount * FEE_PERCENT).div_ceil(100)
+}
+
+/// The hash in a word like `sha256-HASH`.
+pub fn proof(word: &str) -> Option<&str> {
+    let is_hex = |c: u8| c.is_ascii_digit() || (b'a'..=b'f').contains(&c);
+    word.strip_prefix("sha256-").filter(|hash| hash.len() == 64 && hash.bytes().all(is_hex))
+}
+
+/// The hash of the bytes that these hexadecimal digits stand for.
+fn hash(content: &str) -> Result<String, String> {
+    if content.len() > 2 * PROOF_BYTES as usize {
+        return Err(format!("a proof has at most {PROOF_BYTES} bytes"));
+    }
+    let digit = |c: &u8| (*c as char).to_digit(16).map(|digit| digit as u8);
+    let byte = |pair: &[u8]| Some(digit(pair.first()?)? << 4 | digit(pair.get(1)?)?);
+    let bytes: Option<Vec<u8>> = content.as_bytes().chunks(2).map(byte).collect();
+    let bytes = bytes.ok_or("a proof is written in hexadecimal digits, two for each byte")?;
+    Ok(Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 /// The smallest reward of which something is left after the fee.

@@ -4,7 +4,7 @@ use lines::{Document, Store, Text, Value};
 
 use crate::ask::TOOL;
 use crate::ledger::{Ledger, Phase, Place, Purse, fee};
-use crate::rules::{BOND_MULTIPLE, JUDGE_WINDOW, WINDOW};
+use crate::rules::{BOND_MULTIPLE, JUDGE_WINDOW, PROOF_BYTES, WINDOW};
 
 fn ledger() -> Ledger {
     Ledger::new(Text::Memory(String::new()))
@@ -40,11 +40,21 @@ impl Dice {
     }
 }
 
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn sha(content: &[u8]) -> String {
+    use sha2::Digest;
+    hex(&sha2::Sha256::digest(content))
+}
+
 #[test]
 fn no_order_of_events_makes_tokens_or_pays_early() {
     let mut dice = Dice(11);
+    let mut proved = 0;
     let (mut paid, mut refuted, mut lapsed, mut ended) = (0, 0, 0, 0);
-    for _ in 0..10_000 {
+    for round in 0..20_000 {
         let mut ledger = ledger();
         _ = ["judge u3", "judge u4"].map(|line| ledger.add(0, line).unwrap());
         // The day on which each claim was last made or cleared, kept apart from the ledger's own.
@@ -53,7 +63,7 @@ fn no_order_of_events_makes_tokens_or_pays_early() {
             let (a, b, n) = (dice.roll(5), dice.roll(5), 1 + dice.roll(60));
             // (names are used once, so later claims need new ones)
             let c = ledger.claims.len() as u64 + 1 - dice.roll(4).min(ledger.claims.len() as u64);
-            let line = match dice.roll(17) {
+            let line = match dice.roll(if round % 2 == 0 { 17 } else { 20 }) {
                 0 => format!("grant u{a} {}", n * 5),
                 1 => format!("deposit u{a} {}", n * 5),
                 2 | 3 => format!("pay u{a} u{b} {n}"),
@@ -65,6 +75,9 @@ fn no_order_of_events_makes_tokens_or_pays_early() {
                 9 => format!("refute c{c} u{a}"),
                 10 => format!("settle c{c}"),
                 11 => format!("{} c{c}", ["settle", "lapse"][dice.roll(2) as usize]),
+                17 => format!("offer c{c} u{b} {} sha256-{}", 1 + n / 4, sha(format!("{c}").as_bytes())),
+                // (often of another claim, or of the next one)
+                18 | 19 => format!("prove c{c} u{a} {}", hex(format!("{}", c + dice.roll(3) / 2).as_bytes())),
                 12 if dice.roll(4) == 0 => "season".into(),
                 13 if dice.roll(4) == 0 => format!("cancel c{c} u{b}"),
                 _ => "day".into(),
@@ -90,6 +103,12 @@ fn no_order_of_events_makes_tokens_or_pays_early() {
                     assert!(today >= started[c as usize] + JUDGE_WINDOW, "{line}");
                     lapsed += 1;
                 }
+                "prove" => {
+                    let claim = &claims[&format!("c{c}")];
+                    assert!(line.ends_with(&format!(" {}", hex(format!("{c}").as_bytes()))), "{line}");
+                    assert!(claim.phase == Phase::Offered && !claim.proof.is_empty(), "{line}");
+                    proved += 1;
+                }
                 "refute" => refuted += 1,
                 "season" => {
                     assert!(ledger.places.iter().all(|(place, p)| *place == Place::Expired || p.free == 0));
@@ -110,7 +129,10 @@ fn no_order_of_events_makes_tokens_or_pays_early() {
         }
         assert_eq!(ask(&ledger, "audit", "")["adds_up"], true);
     }
-    assert!(paid > 500 && refuted > 500 && lapsed > 50 && ended > 500, "{paid} {refuted} {lapsed} {ended}");
+    assert!(
+        proved > 500 && paid > 500 && refuted > 500 && lapsed > 50 && ended > 500,
+        "{paid} {refuted} {lapsed} {ended}"
+    );
 }
 
 #[test]
@@ -339,4 +361,32 @@ fn who_lets_an_offer_wait_is_remembered() {
     assert_eq!(has(&cancelled, "ann"), (0, 90), "only the other offer holds anything");
     let records = crate::ended(&cancelled, "ann", 0..9);
     assert!(records.len() == 1 && records[0].1.starts_with("complaint n.p.ignored by ann about p "), "{records:?}");
+}
+
+#[test]
+fn what_can_be_proved_needs_no_bond_no_judge_and_no_wait() {
+    // (the example of the standard, FIPS 180: the hash of "abc")
+    let abc = "sha256-ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let offered = run(&format!("deposit ann 100\noffer o ann 20 bob {abc}\noffer p ann 20 {abc}"));
+    for wrong in ["prove o bob 616264", "prove o bob 6162", "prove o bob 61626", "prove o bob xx", "prove o bob abc"] {
+        refused(&offered, wrong);
+    }
+    for wrong in ["prove o eve 616263", "prove o ann 616263", "prove p ann 616263", "claim o bob", "claim p bob"] {
+        refused(&offered, wrong);
+    }
+    refused(&offered, &format!("prove o bob {}", "61".repeat(PROOF_BYTES as usize + 1)));
+    for wrong in [abc.to_uppercase(), abc[..70].into(), format!("{abc}0"), abc.replace("256", "512")] {
+        refused(&offered, &format!("offer q ann 20 bob {wrong}"));
+    }
+    let start = format!("deposit ann 100\noffer o ann 20 bob {abc}\n");
+    let paid = run(&format!("{start}prove o bob 616263"));
+    assert_eq!((has(&paid, "ann"), has(&paid, "bob")), ((0, 80), (0, 19)), "at once, and Bob had nothing before");
+    for wrong in ["prove o bob 616263", "cancel o ann", "dispute o ann", "settle o"] {
+        refused(&paid, wrong);
+    }
+    assert_eq!(crate::ended(&paid, "ann", 0..1).len(), 0, "its name has no product");
+    let judged = run("deposit ann 100\noffer o ann 20 bob");
+    refused(&judged, "prove o bob 616263");
+    let ended = run(&format!("grant ann 100\noffer o ann 20 bob {abc}\nseason"));
+    refused(&ended, "prove o bob 616263");
 }

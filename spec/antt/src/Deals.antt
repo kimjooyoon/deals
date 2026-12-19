@@ -20,6 +20,10 @@ judge_window = 14
 abbrev pub bond_multiple : ℕ
 bond_multiple = 4
 
+-- The most bytes that a proof can have. They stay in the document for ever.
+abbrev pub proof_bytes : ℕ
+proof_bytes = 4096
+
 -- The fee, rounded up.
 abbrev pub fee : ℕ → ℕ
 fee n = (n * 5 + 99) / 100
