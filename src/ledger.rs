@@ -577,10 +577,8 @@ impl Claim {
     /// The lists that an open claim is in, with its place in each: first what it is sorted by, and then its name. So a
     /// question reads only the claims that it is about.
     fn lists(&self, id: &str) -> Vec<String> {
-        let mut people = vec![&*self.by, &self.payer, &self.disputed_by];
-        people.sort();
-        people.dedup();
-        let people = people.into_iter().filter(|who| !who.is_empty());
+        // (who pays may be the one who disputes it; that is the same list)
+        let people = [&self.by, &self.payer, &self.disputed_by].into_iter().filter(|who| !who.is_empty());
         let mut lists: Vec<String> = people.map(|who| ["of", who, id].join(" ")).collect();
         let mut push = |words: &[&str]| lists.push([words, &[id]].concat().join(" "));
         if self.phase == Phase::Offered {

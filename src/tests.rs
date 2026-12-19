@@ -1,5 +1,6 @@
 //! Attacks on the ledger.
 
+use lines::dice::rounds;
 use lines::{Document, Store, Text, Value};
 
 use crate::ask::TOOL;
@@ -34,16 +35,6 @@ fn ask(ledger: &Ledger, name: &str, argument: &str) -> Value {
     (TOOL.questions.iter().find(|question| question.name == name).unwrap().answer)(ledger, argument).unwrap()
 }
 
-/// A small random number generator, so that a failure can be repeated.
-struct Dice(u64);
-
-impl Dice {
-    fn roll(&mut self, sides: u64) -> u64 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        (self.0 >> 33) % sides
-    }
-}
-
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -55,10 +46,8 @@ fn sha(content: &[u8]) -> String {
 
 #[test]
 fn no_order_of_events_makes_tokens_or_pays_early() {
-    let mut dice = Dice(11);
-    let mut proved = 0;
-    let (mut paid, mut refuted, mut lapsed, mut ended) = (0, 0, 0, 0);
-    for round in 0..20_000 {
+    let [proved, paid, refuted, lapsed, ended] = rounds(20_000, |round, dice| {
+        let [mut proved, mut paid, mut refuted, mut lapsed, mut ended] = [0; 5];
         let mut ledger = ledger();
         _ = ["judge u3", "judge u4"].map(|line| ledger.add(0, line).unwrap());
         // The day on which each claim was last made or cleared, kept apart from the ledger's own.
@@ -87,7 +76,7 @@ fn no_order_of_events_makes_tokens_or_pays_early() {
                 14 | 15 => {
                     let rolled = [dice.roll(5), dice.roll(5), c, 1 + dice.roll(60)];
                     let mut people = rolled[..2].iter().cycle();
-                    lines::events::any(&crate::EVENTS, &mut |below| dice.roll(below), &mut |word| match word {
+                    dice.event(&crate::EVENTS, &mut |word| match word {
                         "NAME" => format!("c{}", rolled[2]),
                         "WHO" => format!("u{}", people.next().unwrap()),
                         "N" => rolled[3].to_string(),
@@ -153,7 +142,8 @@ fn no_order_of_events_makes_tokens_or_pays_early() {
             }
         }
         assert_eq!(ask(&ledger, "audit", "")["adds_up"], true);
-    }
+        [proved, paid, refuted, lapsed, ended]
+    });
     assert!(
         proved > 500 && paid > 500 && refuted > 500 && lapsed > 50 && ended > 500,
         "{paid} {refuted} {lapsed} {ended}"
@@ -673,7 +663,7 @@ fn offers_are_seen_by_who_can_take_them() {
 /// What can be done and isn't said would wait for ever: nobody but `todo` tells an agent of it.
 #[test]
 fn nothing_that_can_be_done_is_left_out() {
-    let (mut dice, mut seen) = (Dice(5), std::collections::BTreeSet::new());
+    let (mut dice, mut seen) = (lines::dice::Dice(5), std::collections::BTreeSet::new());
     for _ in 0..1500 {
         let mut ledger = ledger();
         _ = ["judge u3", "judge u4"].map(|line| ledger.add(0, line).unwrap());
