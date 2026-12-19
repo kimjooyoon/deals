@@ -22,7 +22,7 @@ mod Deals
 -- clear report dave
 -- ```
 --
--- `deals` lists the questions, `deals FILE balance bob` answers one, `deals FILE batch -` many, and `deals FILE mcp` serves them. The market joins it to [needs](https://github.com/kimjooyoon/needs), and takes what came of each purchase as evidence.
+-- `deals` lists the questions, `deals FILE balance bob` answers one, and `deals FILE batch -` many. The market joins it to [needs](https://github.com/kimjooyoon/needs), and takes what came of each purchase as evidence.
 --
 -- - Events only move tokens, and free ones stay free: {{def Deals.a_move_keeps_free}}, {{def Deals.a_move_keeps_earned}}. At the end of a season all free tokens end, also those in an offer.
 -- - The fee is {{value Deals.fee_percent}}%, rounded up, so splitting saves nothing: {{def Deals.splitting_saves_nothing}}.

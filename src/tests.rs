@@ -687,11 +687,9 @@ fn many_offers_hide_nothing() {
     put("deposit ann 1000");
     (0..120).for_each(|n| put(&format!("offer a{n:03} mal 2")));
     put("offer z ann 100");
-    let Value::Array(events) = ask(&ledger, "todo", "bob") else { panic!() };
-    assert!(events.is_empty(), "bob can't pay a bond");
+    assert!(crate::todo(&ledger, "bob").next().is_none(), "bob can't pay a bond");
     add(&mut ledger, "deposit bob 1000").unwrap();
-    let Value::Array(events) = ask(&ledger, "todo", "bob") else { panic!() };
-    assert!(events.len() == 50 && events[0]["do"] == "claim z bob");
+    assert_eq!(crate::todo(&ledger, "bob").next().unwrap().0, "claim z bob");
     // (each answer says how to go on, and all of them together have each offer once)
     for (first, count) in [("offers", 121), ("balance mal", 120)] {
         let (mut question, mut seen) = (first.to_string(), Vec::new());

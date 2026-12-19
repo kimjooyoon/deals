@@ -46,21 +46,6 @@ pub const TOOL: Tool<Ledger> = Tool {
             "the rewards that nobody has claimed yet; `offers PLACE` goes on from there",
             |ledger, from| Ok(list(ledger, "offers", "offers", from)),
         ),
-        Question::new(
-            "disputes",
-            "",
-            "the claims that wait for a judge; `disputes PLACE` goes on from there",
-            |ledger, from| Ok(list(ledger, "disputes", "disputes", from)),
-        ),
-        Question::new(
-            "todo",
-            "who",
-            "the events that somebody can add now to earn, to keep or to decide something; their own claims first, then what pays most",
-            |ledger, who| {
-                let events = todo(ledger, who).take(SHOWN);
-                Ok(events.map(|(event, why)| json!({"do": event, "why": why})).collect())
-            },
-        ),
         Question::new("audit", "", "where all tokens are, and if they add up", audit),
     ],
 };

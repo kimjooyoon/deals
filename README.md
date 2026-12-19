@@ -15,7 +15,7 @@ dispute report carol
 clear report dave
 ```
 
-`deals` lists the questions, `deals FILE balance bob` answers one, `deals FILE batch -` many, and `deals FILE mcp` serves them. The market joins it to [needs](https://github.com/kimjooyoon/needs), and takes what came of each purchase as evidence.
+`deals` lists the questions, `deals FILE balance bob` answers one, and `deals FILE batch -` many. The market joins it to [needs](https://github.com/kimjooyoon/needs), and takes what came of each purchase as evidence.
 
 - Events only move tokens, and free ones stay free: [`a_move_keeps_free`](spec/antt/src/Deals.antt), [`a_move_keeps_earned`](spec/antt/src/Deals.antt). At the end of a season all free tokens end, also those in an offer.
 - The fee is 5%, rounded up, so splitting saves nothing: [`splitting_saves_nothing`](spec/antt/src/Deals.antt).
