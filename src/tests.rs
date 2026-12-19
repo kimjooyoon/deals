@@ -810,12 +810,12 @@ fn an_offer_ends_with_the_tokens_that_it_promised() {
     assert_eq!(
         told(&before),
         [
-            "claim all bob: pays 760 (760 of it ends if the season does), needs a bond of 3200",
-            "claim ann.own bob: pays 28, needs a bond of 120",
+            "claim all bob: if it is done: pays 760 (760 of it ends if the season does), needs a bond of 3200",
+            "claim ann.own bob: if it is done: pays 28, needs a bond of 120",
         ]
     );
     let after = run(&format!("{start}\nseason # the first one"));
-    assert_eq!(told(&after), ["claim ann.own bob: pays 28, needs a bond of 120"]);
+    assert_eq!(told(&after), ["claim ann.own bob: if it is done: pays 28, needs a bond of 120"]);
     for id in ["all", "part"] {
         assert_eq!(after.claims()[id].phase, Phase::Cancelled);
     }

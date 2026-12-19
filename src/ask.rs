@@ -132,7 +132,7 @@ pub fn todo(ledger: &Ledger, who: &str) -> impl Iterator<Item = (String, String)
             0 => String::new(),
             free => format!(" ({free} of it ends if the season does)"),
         };
-        let why = format!("pays {}{free}, needs a bond of {}", reward - fee(reward), bond(claim.amount));
+        let why = format!("if it is done: pays {}{free}, needs a bond of {}", reward - fee(reward), bond(claim.amount));
         (format!("claim {id} {who}"), why)
     });
     own.chain(judged).chain(offers).filter(|(event, _)| ledger.check(event).is_ok())
