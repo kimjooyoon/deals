@@ -488,6 +488,19 @@ impl Ledger {
                 }
                 change.claim = Some((id.into(), claim));
             }
+            ["accept", id, who] => {
+                let claim = self.find(id).ok_or(format!("there is no claim {id}"))?;
+                let is_objected = claim.phase == Phase::Disputed && claim.disputed_by != who && !claim.is_doubted;
+                if who != claim.payer || claim.phase != Phase::Open && !is_objected {
+                    return Err(format!(
+                        "{who} can't accept {id}: only who pays for it can, unless they or a judge object"
+                    ));
+                }
+                // (who objected may have meant it well)
+                let back = (Place::Stake(id.into()), Place::Person(claim.disputed_by.clone()), claim.stake);
+                change = self.end(id, Claim { phase: Phase::Open, ..claim });
+                change.moves.extend(is_objected.then_some(back));
+            }
             ["day"] => change.day = true,
             ["season"] => {
                 change.season = true;
@@ -655,7 +668,7 @@ impl Ledger {
             let is_undecided = |claim: &Claim| {
                 matches!(claim.phase, Phase::Disputed | Phase::Lapsed) && claim.disputed_by == claim.payer
             };
-            let has_lapsed = claim.phase == Phase::Lapsed || claim.judged_by.is_empty();
+            let has_lapsed = matches!(claim.phase, Phase::Lapsed | Phase::Open) && claim.judged_by.is_empty();
             let (phase, is_over, is_due, is_now) =
                 (claim.phase, claim.phase.is_over(), claim.due(&id), is_undecided(&claim));
             // (no name has a space in it)
@@ -678,7 +691,9 @@ impl Ledger {
                     *count = Some(if is_now { known + 1 } else { known - 1 });
                 });
             }
-            if phase != Phase::Disputed && before.as_ref().is_some_and(|before| before.phase == Phase::Disputed) {
+            if !matches!(phase, Phase::Disputed | Phase::Paid)
+                && before.as_ref().is_some_and(|before| before.phase == Phase::Disputed)
+            {
                 self.state.ended += 1;
                 self.state.lapsed += u64::from(has_lapsed);
             }
@@ -756,6 +771,9 @@ impl Claim {
             Phase::Disputed => {
                 let due = &*day(Ledger::due(self));
                 push(&["disputes", due]);
+                if self.disputed_by != self.payer {
+                    push(&["mine", &self.payer, &day(0)]);
+                }
                 BTreeSet::from(self.people()).into_iter().for_each(|who| push(&["in", who, due]));
             }
             _ => {}
@@ -775,7 +793,7 @@ fn first(id: &str) -> &str {
 }
 
 /// How each event is written, who signs it, and what it does. A `#` starts a comment.
-pub const EVENTS: [Event; 15] = [
+pub const EVENTS: [Event; 16] = [
     Event("grant WHO N", By::Admin, "free tokens, which end with the season"),
     Event("deposit WHO N [NAME]", By::Admin, "tokens from outside"),
     Event(
@@ -811,6 +829,11 @@ pub const EVENTS: [Event; 15] = [
         "dispute NAME WHO",
         By::Word(2),
         "stops the payment of a claim, and sets as much as the reward aside; `next` then asks both sides why",
+    ),
+    Event(
+        "accept NAME WHO",
+        By::Word(2),
+        "who pays finds it right: it is paid at once, also if somebody else disputes it, who gets the stake back",
     ),
     Event(
         "clear NAME WHO",

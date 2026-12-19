@@ -105,8 +105,15 @@ pub fn todo(ledger: &Ledger, who: &str) -> impl Iterator<Item = (String, String)
         let (pays, due) = (fee(claim.amount), Ledger::due(&claim));
         let doubt = if claim.is_doubted { format!("; {} found it wrong", claim.judged_by) } else { String::new() };
         let none = silence(&claim);
-        [("clear", claim.by, &*none), ("refute", claim.disputed_by, "")].map(|(event, right, none)| {
-            (format!("{event} {id} {who}"), format!("if {right} is right: pays {pays}, before day {due}{none}{doubt}"))
+        let disputes = format!("{}, who disputes it,", claim.disputed_by).into();
+        [("clear", claim.by, &*none), ("refute", disputes, "")].map(|(event, right, none)| {
+            (
+                format!("{event} {id} {who}"),
+                format!(
+                    "if {right} is right: pays {pays}, before day {due}, and it is day {}{none}{doubt}",
+                    ledger.day
+                ),
+            )
         })
     });
     let offers = ledger.offers(who, false, most).map(move |(id, claim)| {
@@ -116,7 +123,8 @@ pub fn todo(ledger: &Ledger, who: &str) -> impl Iterator<Item = (String, String)
             0 => String::new(),
             free => format!(" ({free} of it ends if the season does)"),
         };
-        let why = format!("if it is done: pays {}{free}, needs a bond of {}", reward - fee(reward), bond(claim.amount));
+        let why =
+            format!("if it is done: pays {}{free} net, needs a bond of {}", reward - fee(reward), bond(claim.amount));
         let is_judged = ledger.judges.iter().any(|judge| judge != who && *judge != claim.payer);
         let why = match ledger.lapsed {
             _ if !is_judged => why + "; nobody could judge a dispute, and it would stay unpaid",
@@ -152,8 +160,18 @@ pub(crate) fn own_todo(ledger: &Ledger, who: &str, id: &str, claim: &Claim) -> O
         }
         Phase::Open if claim.payer == who => {
             let none = silence(claim);
-            let why = format!("only if it isn't done, before day {due}; needs a stake of {}{none}", claim.amount);
+            // (it was disputed, and nobody else says that it isn't any more)
+            let again = match &*claim.disputed_by {
+                before if before.is_empty() || !claim.judged_by.is_empty() => String::new(),
+                before => format!("; no judge answered {before}, and now only {who} can dispute it"),
+            };
+            let why =
+                format!("only if it isn't done, before day {due}; needs a stake of {}{none}{again}", claim.amount);
             Some((format!("dispute {id} {who}"), why))
+        }
+        Phase::Disputed if claim.payer == who => {
+            let why = format!("if it is right, whatever {} says: {} is paid now", claim.disputed_by, claim.by);
+            Some((format!("accept {id} {who}"), why))
         }
         _ => None,
     }

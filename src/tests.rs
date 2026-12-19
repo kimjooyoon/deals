@@ -290,8 +290,9 @@ fn who_leaves_disputes_undecided_can_be_refused() {
     let offer = "offer d eve 100 ann\noffer e bob 100 ann\n";
     let lapsed = format!("{start}dispute c eve\n{}", "day\n".repeat(JUDGE_WINDOW as usize));
     for (before, is_undecided, ended) in [
+        (&*format!("{start}judge jo\ndispute c eve\nrefute c jo\nrefute c carl\n"), false, (1, 0)),
+        (&format!("{start}dispute c eve\nrefute c carl\n"), false, (1, 0)),
         (start, false, (0, 0)),
-        (&format!("{start}judge jo\ndispute c eve\nrefute c jo\nrefute c carl\n"), false, (1, 0)),
         (&format!("{start}dispute c eve\n"), true, (0, 0)),
         (&lapsed, true, (1, 1)),
     ] {
@@ -323,12 +324,34 @@ fn what_a_stranger_disputes_harms_nobody_without_a_judge() {
     refused(&open, "dispute c bob");
     let paid = run(&format!("{text}{}", days(JUDGE_WINDOW + WINDOW)));
     assert_eq!((paid.claims()["c"].phase, has(&paid, "ann")), (Phase::Paid, (0, 995)));
+    let told = crate::todo(&open, "eve").next().unwrap();
+    assert!(told.0 == "dispute c eve" && told.1.ends_with("; no judge answered dan, and now only eve can dispute it"));
     let mut own = open;
     add(&mut own, "dispute c eve").unwrap();
     assert_eq!(own.undecided("eve"), 1);
     // Also after a judge was there for another dispute.
     let cleared = format!("{start}dispute c dan\nclear c carl\ndispute c dan\n{}", days(JUDGE_WINDOW));
     refused(&run(&cleared), "dispute c dan");
+}
+
+/// Who disputes what they don't pay for could put a payment off for weeks, and get all back in the end.
+#[test]
+fn who_pays_can_accept_whatever_others_say() {
+    let start = "deposit ann 900\ndeposit eve 500\ndeposit dan 500\noffer c eve 100 ann\nclaim c ann\n";
+    let disputed = run(&format!("{start}dispute c dan"));
+    let told = |ledger: &Ledger, who: &str| crate::todo(ledger, who).map(|(event, _)| event).collect::<Vec<_>>();
+    assert_eq!(told(&disputed, "eve"), ["accept c eve"]);
+    for before in [start, &format!("{start}dispute c dan\n")] {
+        let paid = run(&format!("{before}accept c eve"));
+        assert_eq!(["ann", "eve", "dan"].map(|who| has(&paid, who).1), [995, 400, 1500]);
+        assert_eq!((paid.claims()["c"].phase, paid.ended, paid.day), (Phase::Paid, 0, 0));
+        _ = ["accept c eve", "dispute c eve", "refute c carl"].map(|line| refused(&paid, line));
+        _ = ["accept c ann", "accept c dan", "accept d eve"].map(|line| refused(&run(before), line));
+    }
+    // What a judge finds wrong, or the payer disputed, can't save a bond any more.
+    refused(&run(&format!("{start}judge jo\ndispute c dan\nrefute c jo")), "accept c eve");
+    refused(&run(&format!("{start}dispute c eve")), "accept c eve");
+    refused(&run("deposit eve 500\noffer c eve 100 ann"), "accept c eve");
 }
 
 /// A rival can order more than somebody has bonds for. That is no reason to complain of them.
@@ -997,12 +1020,12 @@ fn an_offer_ends_with_the_tokens_that_it_promised() {
     assert_eq!(
         told(&before),
         [
-            "claim all bob: if it is done: pays 760 (760 of it ends if the season does), needs a bond of 3200",
-            "claim ann.own bob: if it is done: pays 28, needs a bond of 120",
+            "claim all bob: if it is done: pays 760 (760 of it ends if the season does) net, needs a bond of 3200",
+            "claim ann.own bob: if it is done: pays 28 net, needs a bond of 120",
         ]
     );
     let after = run(&format!("{start}\nseason # the first one"));
-    assert_eq!(told(&after), ["claim ann.own bob: if it is done: pays 28, needs a bond of 120"]);
+    assert_eq!(told(&after), ["claim ann.own bob: if it is done: pays 28 net, needs a bond of 120"]);
     for id in ["all", "part"] {
         assert_eq!(after.claims()[id].phase, Phase::Cancelled);
     }
