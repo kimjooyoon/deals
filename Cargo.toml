@@ -15,3 +15,6 @@ serde = { version = "1.0.230", features = ["derive"] }
 
 [profile.release]
 overflow-checks = true
+
+[profile.dev]
+opt-level = 1
