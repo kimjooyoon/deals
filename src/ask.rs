@@ -80,7 +80,7 @@ fn show(purse: Purse) -> Value {
 
 fn show_claim(ledger: &Ledger, id: &str, claim: &Claim) -> Value {
     json!({
-        "claim": id, "by": claim.by, "payer": claim.payer, "phase": format!("{:?}", claim.phase).to_lowercase(),
+        "claim": id, "by": claim.by, "payer": claim.payer, "phase": if claim.is_doubted { "doubted".into() } else { format!("{:?}", claim.phase).to_lowercase() },
         "due_on_day": matches!(claim.phase, Phase::Open | Phase::Disputed).then(|| Ledger::due(claim)), "today": ledger.day,
         "reward": show(claim.reward), "bond": show(claim.bond),
         "stake": show(claim.stake),
@@ -119,8 +119,9 @@ pub fn todo(ledger: &Ledger, who: &str) -> impl Iterator<Item = (String, String)
     let own = own.flat_map(|(id, claim)| own_todo(ledger, who, &id, &claim));
     let judged = judged.flat_map(move |(id, claim)| {
         let (pays, due) = (fee(claim.amount), Ledger::due(&claim));
+        let doubt = if claim.is_doubted { format!("; {} found it wrong", claim.judged_by) } else { String::new() };
         [("clear", claim.by), ("refute", claim.disputed_by)].map(|(event, right)| {
-            (format!("{event} {id} {who}"), format!("if {right} is right: pays {pays}, before day {due}"))
+            (format!("{event} {id} {who}"), format!("if {right} is right: pays {pays}, before day {due}{doubt}"))
         })
     });
     let offers = ledger.offers(who, false, most).map(move |(id, claim)| {

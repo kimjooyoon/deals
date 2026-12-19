@@ -112,13 +112,17 @@ fn no_order_of_events_makes_tokens_or_pays_early() {
                         let (before, time) = (claims[&id].phase, today - started[id[1..].parse::<usize>().unwrap()]);
                         let is_over = match before {
                             Phase::Open => time >= WINDOW,
-                            Phase::Disputed => time >= JUDGE_WINDOW,
+                            Phase::Disputed => time >= if claims[&id].is_doubted { WINDOW } else { JUDGE_WINDOW },
                             _ => false,
                         };
-                        let wanted = if before == Phase::Open { Phase::Paid } else { Phase::Lapsed };
+                        let wanted = match before {
+                            Phase::Open => Phase::Paid,
+                            _ if claims[&id].is_doubted => Phase::Refuted,
+                            _ => Phase::Lapsed,
+                        };
                         assert_eq!(claim.phase, if is_over { wanted } else { before }, "{id}");
                         paid += u64::from(is_over && before == Phase::Open);
-                        lapsed += u64::from(is_over && before == Phase::Disputed);
+                        lapsed += u64::from(claim.phase != before && claim.phase == Phase::Lapsed);
                     }
                 }
                 "prove" => {
@@ -127,7 +131,18 @@ fn no_order_of_events_makes_tokens_or_pays_early() {
                     assert!(claim.phase == Phase::Offered && !claim.proof.is_empty(), "{line}");
                     proved += 1;
                 }
-                "refute" => refuted += 1,
+                "refute" => {
+                    let (who, id) = (line.rsplit(' ').next().unwrap(), format!("c{c}"));
+                    let (before, now) = (&claims[&id], &ledger.claims()[&id]);
+                    let has_part =
+                        |judge: &str| [&before.by, &before.payer, &before.disputed_by].iter().any(|p| **p == judge);
+                    let is_alone = ["u3", "u4"].iter().all(|judge| *judge == who || has_part(judge));
+                    // (rolled events can name other judges)
+                    let agrees = before.is_doubted && before.judged_by != who;
+                    assert!(now.phase == Phase::Disputed || agrees || is_alone, "{line}");
+                    started[c as usize] = today;
+                    refuted += u64::from(now.phase == Phase::Refuted);
+                }
                 "season" => {
                     assert!(ledger.places().all(|(place, p)| place == Place::Expired || p.free == 0));
                     ended += 1;
@@ -235,6 +250,30 @@ fn nobody_is_made_to_pay() {
     refused(&ledger, "claim c ann");
 }
 
+/// Eve has a friend who judges. Alone he can't take the bond of somebody who did the work, nor say the same thing twice.
+#[test]
+fn it_takes_two_judges_to_take_a_bond() {
+    let one = "deposit ann 400\ndeposit eve 200\noffer c eve 100 ann\nclaim c ann\ndispute c eve\n";
+    let two = format!("{one}judge jo\n");
+    let end = |text: String| ["ann", "eve", "carl", "jo"].map(|who| has(&run(&text), who).1);
+    let week = "day\n".repeat(WINDOW as usize);
+    assert_eq!(end(format!("{one}refute c carl")), [0, 580, 5, 0], "there is nobody else to ask");
+    assert_eq!(end(format!("{two}refute c carl")), [0, 0, 0, 0]);
+    assert_eq!(end(format!("{two}refute c carl\nrefute c jo")), [0, 580, 5, 5]);
+    assert_eq!(end(format!("{two}refute c carl\n{week}")), [0, 580, 5, 0], "nobody has anything against it");
+    assert_eq!(end(format!("{two}refute c carl\nclear c jo\n{week}")), [590, 0, 0, 5]);
+    let doubted = run(&format!("{two}refute c carl"));
+    refused(&doubted, "refute c carl");
+    refused(&doubted, "clear c carl");
+    assert_eq!(ask(&doubted, "claim", "c")["phase"], "doubted");
+    assert!(crate::todo(&doubted, "jo").all(|(_, why)| why.ends_with("before day 7; carl found it wrong")));
+    assert!(crate::todo(&doubted, "carl").next().is_none());
+    // Who found it right can't do so again at once.
+    let cleared = run(&format!("deposit eve 100\n{two}clear c jo\ndispute c eve"));
+    refused(&cleared, "clear c jo");
+    assert!(cleared.check("clear c carl").is_ok());
+}
+
 /// Nobody knows who was right, so all get their own back. But nobody has to work for such a payer again.
 #[test]
 fn who_leaves_disputes_undecided_can_be_refused() {
@@ -243,7 +282,7 @@ fn who_leaves_disputes_undecided_can_be_refused() {
     let lapsed = format!("{start}dispute c eve\n{}", "day\n".repeat(JUDGE_WINDOW as usize));
     for (before, is_undecided, ended) in [
         (start, false, (0, 0)),
-        (&format!("{start}judge jo\ndispute c eve\nrefute c jo\n"), false, (1, 0)),
+        (&format!("{start}judge jo\ndispute c eve\nrefute c jo\nrefute c carl\n"), false, (1, 0)),
         (&format!("{start}dispute c eve\n"), true, (0, 0)),
         (&lapsed, true, (1, 1)),
     ] {
@@ -886,7 +925,7 @@ fn a_judge_is_paid_the_same_whoever_is_right() {
     for reward in [2, 19, 20, 21, 500] {
         let start = format!("{people}judge judy\noffer w mal {reward} bob\nclaim w bob\ndispute w eve\n");
         let right = run(&format!("{start}clear w judy\n{}", "day\n".repeat(WINDOW as usize)));
-        let wrong = run(&format!("{start}refute w judy"));
+        let wrong = run(&format!("{start}refute w judy\n{}", "day\n".repeat(WINDOW as usize)));
         let sum = |ledger: &Ledger, who: &str| has(ledger, who).1;
         assert_eq!((sum(&right, "judy"), sum(&wrong, "judy")), (fee(reward), fee(reward)));
         assert_eq!(

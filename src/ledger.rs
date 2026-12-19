@@ -79,6 +79,9 @@ pub struct Claim {
     /// The reward that was offered, or once it is paid, what was left of it.
     pub amount: u64,
     pub disputed_by: Name,
+    /// The last judge who said something of it, and whether they found it wrong and another one still has to agree.
+    pub judged_by: Name,
+    pub is_doubted: bool,
     /// What is set aside for it now, by the payer, by the claimant, and by the one who disputes it.
     pub reward: Purse,
     pub bond: Purse,
@@ -223,7 +226,7 @@ impl Ledger {
 
     /// The first day on which an open claim can be settled, or a disputed one lapses.
     pub fn due(claim: &Claim) -> u64 {
-        claim.since + if claim.phase == Phase::Disputed { JUDGE_WINDOW } else { WINDOW }
+        claim.since + if claim.phase == Phase::Disputed && !claim.is_doubted { JUDGE_WINDOW } else { WINDOW }
     }
 
     /// Changes what is in a place, which may be held by the claim that an event is about.
@@ -361,6 +364,12 @@ impl Ledger {
                 if event != "dispute" && !self.judges.contains(who) {
                     return Err(format!("{who} isn't a judge"));
                 }
+                let parts = [&claim.by, &claim.payer, &claim.disputed_by];
+                let has_others =
+                    self.judges.iter().any(|judge| judge != who && parts.iter().all(|part| *part != judge));
+                if event != "dispute" && claim.judged_by == who && has_others {
+                    return Err(format!("{who} has judged {id}, and now it needs another judge"));
+                }
                 match event {
                     "dispute" => {
                         (claim.phase, claim.since, claim.disputed_by) = (Phase::Disputed, self.day, who.into());
@@ -368,14 +377,19 @@ impl Ledger {
                     }
                     "clear" => {
                         (claim.phase, claim.since) = (Phase::Open, self.day);
+                        (claim.judged_by, claim.is_doubted) = (who.into(), false);
                         change.moves = hand_over(Place::Stake(id.into()), &claim.by, claim.stake).into();
                         pay_judge(&mut change.moves, who, claim.amount);
                     }
+                    // Who wins this way gets the bond, so that one judge who is wrong one time in five would make it pay to
+                    // dispute work that was done.
+                    _ if has_others && !claim.is_doubted => {
+                        (claim.judged_by, claim.is_doubted, claim.since) = (who.into(), true, self.day);
+                    }
                     _ => {
                         (claim.phase, claim.since) = (Phase::Refuted, self.day);
-                        change.moves = release(id, &claim, false);
-                        change.moves.push((Place::Stake(id.into()), person(&claim.disputed_by), claim.stake));
-                        pay_judge(&mut change.moves, who, claim.amount);
+                        change.moves =
+                            refute(id, &claim, &[who, &claim.judged_by][..1 + usize::from(claim.is_doubted)]);
                     }
                 }
                 change.claim = Some((id.into(), claim));
@@ -449,6 +463,10 @@ impl Ledger {
         let moves = if claim.phase == Phase::Offered {
             claim.phase = Phase::Cancelled;
             vec![(Place::Reward(id.into()), Place::Person(claim.payer.clone()), claim.reward)]
+        } else if claim.is_doubted {
+            // (no other judge has anything to say against it)
+            claim.phase = Phase::Refuted;
+            refute(id, &claim, &[&claim.judged_by])
         } else if claim.phase == Phase::Disputed {
             claim.phase = Phase::Lapsed;
             let people = [&claim.payer, &claim.by, &claim.disputed_by].map(|who| Place::Person(who.clone()));
@@ -549,7 +567,7 @@ impl Ledger {
                     *count = Some(others + u64::from(is_now));
                 });
             }
-            if before.as_ref().is_some_and(|before| before.phase == Phase::Disputed) {
+            if phase != Phase::Disputed && before.as_ref().is_some_and(|before| before.phase == Phase::Disputed) {
                 self.state.ended += 1;
                 self.state.lapsed += u64::from(phase == Phase::Lapsed);
             }
@@ -695,7 +713,7 @@ pub const EVENTS: [Event; 15] = [
     Event(
         "refute NAME WHO",
         By::Word(2),
-        "a judge finds it wrong: the bond goes to the payer, and the judge gets as much as for the other answer",
+        "a judge finds it wrong: if another judge agrees, or none says anything for days, the bond goes to the payer, and those judges get as much as for the other answer",
     ),
     Event(
         "day",
@@ -743,6 +761,14 @@ fn pay_judge(moves: &mut Vec<(Place, Place, Purse)>, who: &str, reward: u64) {
     let part = rest.take(fee(reward).min(rest.sum())).unwrap_or_default();
     let paid = (from.clone(), Place::Person(who.into()), part);
     moves.push(paid);
+}
+
+/// Ends a claim that was found wrong, and pays those judges who said so.
+fn refute(id: &str, claim: &Claim, judges: &[&str]) -> Vec<(Place, Place, Purse)> {
+    let mut moves = release(id, claim, false);
+    moves.push((Place::Stake(id.into()), Place::Person(claim.disputed_by.clone()), claim.stake));
+    judges.iter().for_each(|judge| pay_judge(&mut moves, judge, claim.amount));
+    moves
 }
 
 /// Ends a claim: all that was set aside for it goes to the winner. There is a fee on what was the loser's.
