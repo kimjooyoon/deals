@@ -1023,7 +1023,7 @@ fn what_has_a_name_happens_once() {
 /// Whoever pays a wrong name never sees the tokens again.
 #[test]
 fn a_new_name_can_look_like_another() {
-    let people = ["bob", "charlie", "u1", "ann", "worker-a"].map(|who| format!("deposit {who} 100\n")).concat();
+    let people = ["bob", "charlie", "u1", "u21", "ann", "worker-a"].map(|who| format!("deposit {who} 100\n")).concat();
     let ledger = run(&format!("{people}judge judy"));
     for (new, other) in [
         ("bbo", "bob"),
@@ -1044,6 +1044,8 @@ fn a_new_name_can_look_like_another() {
         ("charlei", "charlie"),
         ("char1ie", "charlie"),
         ("charlie1", ""),
+        ("u12", ""),
+        ("1u", "u1"),
         ("worker-b", ""),
         ("workera", "worker-a"),
         ("Bob", "bob"),

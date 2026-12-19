@@ -188,7 +188,9 @@ impl Ledger {
         };
         let mut all = vec![who.to_lowercase(), who.to_uppercase()];
         for at in 0..=signs.len() {
-            if let [a, b, ..] = signs[at..] {
+            if let [a, b, ..] = signs[at..]
+                && !(a.is_ascii_digit() && b.is_ascii_digit())
+            {
                 all.push(with(at, at + 2, &[b, a]));
             }
             let sign = signs.get(at).copied();
