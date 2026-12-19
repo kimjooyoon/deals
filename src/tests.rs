@@ -1146,3 +1146,100 @@ fn a_new_name_can_look_like_another() {
     }
     assert_eq!(ledger.like(&format!("{}bbo", "x".repeat(1_000_000))), None, "that would take for ever");
 }
+
+fn settlement_input(n: usize, event: &str, short: usize) -> String {
+    let mut text = format!("deposit ann {}\ndeposit bob {}\n", 10 * n, 40 * n);
+    if short != 0 {
+        text += &format!("grant ann {}\n", short * 10);
+    }
+    for i in 0..n {
+        text += &format!("offer c{i} ann 10 bob\n");
+        if event == "day" {
+            text += &format!("claim c{i} bob\n");
+        }
+    }
+    if event == "day" {
+        text += &"day\n".repeat(WINDOW as usize - 1);
+    }
+    text
+}
+
+#[test]
+fn a_failed_archive_never_commits_part_of_an_event() {
+    use crate::ledger::FAIL_ARCHIVE;
+    let folder = std::env::temp_dir().join(format!("deals-archive-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("market.deals").display().to_string();
+    let open = || Store::<Ledger>::with_keys(&file, folder.join("keys")).with_cache(folder.join("cache"));
+    let same = |left: &Ledger, right: &Ledger| {
+        assert_eq!(left.day, right.day);
+        assert_eq!(left.claims(), right.claims());
+        assert_eq!(all(left.places()), all(right.places()));
+        for list in ["due", "offers"] {
+            assert!(left.list(list, "").eq(right.list(list, "")));
+        }
+        assert_eq!(ask(left, "audit", "")["adds_up"], true);
+        for l in [left, right] {
+            let sum = l
+                .places()
+                .fold(Purse::default(), |p, (_, q)| Purse { free: p.free + q.free, earned: p.earned + q.earned });
+            assert_eq!(sum, l.issued);
+        }
+    };
+    for (event, short, ends) in [("day", 0, 6), ("season", 6, 6), ("season", 3, 3), ("cancel c0 ann", 0, 1)] {
+        let text = settlement_input(6, event, short);
+        let replay = |s: &str| {
+            let mut l = ledger();
+            for line in s.lines() {
+                l.add(0, line).unwrap();
+            }
+            l.settle();
+            l
+        };
+        let before = replay(&text);
+        let after = replay(&format!("{text}{event}\n"));
+        for at in [1, ends / 2 + 1, ends] {
+            std::fs::write(&file, &text).unwrap();
+            let mut store = open();
+            same(store.read().unwrap(), &before);
+            FAIL_ARCHIVE.set(at);
+            assert!(store.add(event).unwrap_err().contains("injected archive error"));
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+            same(store.read().unwrap(), &before);
+            same(open().read().unwrap(), &before);
+            store.add(event).unwrap();
+            same(store.read().unwrap(), &after);
+            same(open().read().unwrap(), &after);
+            let mut direct = replay(&text);
+            FAIL_ARCHIVE.set(at);
+            assert_eq!(add(&mut direct, event).unwrap_err(), "injected archive error");
+            direct.settle();
+            same(&direct, &before);
+            add(&mut direct, event).unwrap();
+            same(&direct, &after);
+        }
+    }
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn a_season_only_expires_new_grants_and_returns_the_earned_part_once() {
+    let mut l = run("deposit ann 100\noffer saved ann 10 bob\nseason\ngrant ann 4\noffer mixed ann 10 bob");
+    crate::ledger::FAIL_ARCHIVE.set(1);
+    assert!(add(&mut l, "season").is_err());
+    assert_eq!(has(&l, "ann"), (0, 84));
+    assert_eq!(l.expired.free, 0);
+    for _ in 0..2 {
+        add(&mut l, "season").unwrap();
+        assert_eq!(l.expired.free, 4);
+        assert_eq!(has(&l, "ann"), (0, 90));
+        assert_eq!(l.find("mixed").unwrap().phase, Phase::Cancelled);
+        assert_eq!(l.find("saved").unwrap().phase, Phase::Offered);
+        assert_eq!(l.list("offers", "").count(), 1);
+    }
+    add(&mut l, "grant bob 12").unwrap();
+    add(&mut l, "season").unwrap();
+    assert_eq!(l.expired.free, 16);
+    assert_eq!(has(&l, "bob"), (0, 0));
+    assert_eq!(ask(&l, "audit", "")["adds_up"], true);
+}

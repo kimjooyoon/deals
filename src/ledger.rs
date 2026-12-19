@@ -156,7 +156,41 @@ struct Change {
     /// The hash of a program, and the program.
     check: Option<(String, String)>,
     day: bool,
-    season: bool,
+    expires_rewards: bool,
+}
+
+impl Claim {
+    /// Finished claims have released every holding. Encode their final state before moving any tokens.
+    fn archive(&mut self) -> Result<Option<lines::Prepared<Self>>, String> {
+        if !self.phase.is_over() {
+            return Ok(None);
+        }
+        #[cfg(test)]
+        archive_fault()?;
+        let held = (self.reward, self.bond, self.stake);
+        (self.reward, self.bond, self.stake) = Default::default();
+        let record = Log::prepare(self);
+        (self.reward, self.bond, self.stake) = held;
+        record.map(Some)
+    }
+
+    fn ending(mut self, day: u64) -> Self {
+        self.since = day;
+        self.phase = match self.phase {
+            Phase::Offered => Phase::Cancelled,
+            _ if self.is_doubted => Phase::Refuted,
+            Phase::Disputed if self.disputed_by != self.payer => {
+                self.judged_by = Name::default();
+                Phase::Open
+            }
+            Phase::Disputed => Phase::Lapsed,
+            _ => {
+                self.amount = self.reward.sum();
+                Phase::Paid
+            }
+        };
+        self
+    }
 }
 
 impl Ledger {
@@ -498,15 +532,19 @@ impl Ledger {
                 }
                 // (who objected may have meant it well)
                 let back = (Place::Stake(id.into()), Place::Person(claim.disputed_by.clone()), claim.stake);
-                change = self.end(id, Claim { phase: Phase::Open, ..claim });
+                change = Self::end(id, Claim { phase: Phase::Open, ..claim }.ending(self.day));
                 change.moves.extend(is_objected.then_some(back));
             }
             ["day"] => change.day = true,
             ["season"] => {
-                change.season = true;
+                // Nothing can expire again until the next grant.
+                if self.issued.free == self.expired.free {
+                    return Ok(change);
+                }
                 let free = self.places().filter(|(place, purse)| *place != Place::Expired && purse.free > 0);
                 let ended = free.map(|(place, p)| (place, Place::Expired, Purse { free: p.free, earned: 0 }));
                 change.moves = ended.collect();
+                change.expires_rewards = change.moves.iter().any(|(from, ..)| matches!(from, Place::Reward(_)));
             }
             _ => return Err(format!("{line}: this means nothing yet")),
         }
@@ -569,28 +607,20 @@ impl Ledger {
     }
 
     /// What happens to a claim on the day when it is due, or to an offer that can't pay what it promised any more.
-    fn end(&self, id: &str, mut claim: Claim) -> Change {
-        let moves = if claim.phase == Phase::Offered {
-            claim.phase = Phase::Cancelled;
-            vec![(Place::Reward(id.into()), Place::Person(claim.payer.clone()), claim.reward)]
-        } else if claim.is_doubted {
-            // (no other judge has anything to say against it)
-            claim.phase = Phase::Refuted;
-            refute(id, &claim, &[&claim.judged_by])
-        } else if claim.phase == Phase::Disputed && claim.disputed_by != claim.payer {
-            // (it is as before, but that now only the payer can dispute it)
-            (claim.phase, claim.judged_by) = (Phase::Open, Name::default());
-            vec![(Place::Stake(id.into()), Place::Person(claim.disputed_by.clone()), claim.stake)]
-        } else if claim.phase == Phase::Disputed {
-            claim.phase = Phase::Lapsed;
-            let back = claim.places(id).into_iter().zip(claim.people());
-            back.map(|((place, part), who)| (place, Place::Person(who.clone()), part)).collect()
-        } else {
-            // (free tokens may have ended while they were set aside, and a record of them would be a lie)
-            (claim.phase, claim.amount) = (Phase::Paid, claim.reward.sum());
-            release(id, &claim, true)
+    fn end(id: &str, claim: Claim) -> Change {
+        let moves = match claim.phase {
+            Phase::Cancelled => vec![(Place::Reward(id.into()), Place::Person(claim.payer.clone()), claim.reward)],
+            Phase::Refuted => refute(id, &claim, &[&claim.judged_by]),
+            Phase::Open => vec![(Place::Stake(id.into()), Place::Person(claim.disputed_by.clone()), claim.stake)],
+            Phase::Lapsed => claim
+                .places(id)
+                .into_iter()
+                .zip(claim.people())
+                .map(|((place, part), who)| (place, Place::Person(who.clone()), part))
+                .collect(),
+            Phase::Paid => release(id, &claim, true),
+            _ => unreachable!("only the outcomes of ending"),
         };
-        claim.since = self.day;
         Change { moves, claim: Some((id.into(), claim)), ..Change::default() }
     }
 }
@@ -638,22 +668,43 @@ impl lines::Document for Ledger {
         if let Some((_, claim)) = change.claim.as_mut().filter(|_| change.brings) {
             claim.content = Some(at);
         }
-        let (is_day, is_season) = (change.day, change.season);
-        self.apply(change)?;
-        let ended: Vec<_> = if is_day {
-            self.list("due", "").take_while(|(.., claim)| Ledger::due(claim) <= self.day).collect()
-        } else if is_season {
+        // Discover and encode the whole event before publishing any change to balances or the day.
+        let prepare = |id: Name, mut claim: Claim| {
+            let archive = claim.archive()?;
+            Ok::<_, String>((id, claim, archive))
+        };
+        let ended: Vec<_> = if change.day {
+            let day = self.day + 1;
+            self.list("due", "")
+                .take_while(|(.., claim)| Ledger::due(claim) <= day)
+                .map(|(_, id, claim)| prepare(id, claim.ending(day)))
+                .collect::<Result<_, _>>()?
+        } else if change.expires_rewards {
             self.settle();
-            self.list("offers", "").filter(|(.., claim)| claim.reward.sum() < claim.amount).collect()
+            self.list("offers", "")
+                .filter(|(.., claim)| claim.reward.earned < claim.amount)
+                .map(|(_, id, mut claim)| {
+                    claim.reward.free = 0;
+                    prepare(id, claim.ending(self.day))
+                })
+                .collect::<Result<_, _>>()?
         } else {
             Vec::new()
         };
-        ended.into_iter().try_for_each(|(_, id, claim)| self.apply(self.end(&id, claim)))
+        let archive = match &mut change.claim {
+            Some((_, claim)) => claim.archive()?,
+            None => None,
+        };
+        self.apply(change, archive);
+        for (id, claim, archive) in ended {
+            self.apply(Self::end(&id, claim), archive);
+        }
+        Ok(())
     }
 }
 
 impl Ledger {
-    fn apply(&mut self, mut change: Change) -> Result<(), String> {
+    fn apply(&mut self, mut change: Change, archive: Option<lines::Prepared<Claim>>) {
         if let Some((place, part)) = change.issued {
             add(&mut self.state.issued, part);
             self.put(&place, &mut None, |purse| add(purse, part));
@@ -677,7 +728,9 @@ impl Ledger {
             let product = id.rsplit_once('.').map_or("", |(_, product)| product);
             let of_product = (failed || phase == Phase::Paid).then(|| name!("{} {product}", claim.by));
             if is_over {
-                self.over.push(&id, [&claim.payer, first(&id), of_product.as_deref().unwrap_or_default()], &claim)?;
+                debug_assert_eq!((claim.reward, claim.bond, claim.stake), Default::default());
+                let groups = [&*claim.payer, first(&id), of_product.as_deref().unwrap_or_default()];
+                self.over.commit(&id, groups, archive.expect("prepared before applying a finished claim"));
             }
             let of_maker = (phase == Phase::Refuted).then(|| claim.by.clone());
             for name in of_maker.into_iter().chain(of_product.filter(|_| failed)) {
@@ -704,16 +757,18 @@ impl Ledger {
                 is_due.into_iter().for_each(|place| self.lists.insert(place, ()));
             }
             let lists = || before.map_or(Vec::new(), |claim| claim.lists(&id));
-            let places = self.changed.entry(id.clone()).or_insert_with(lists);
-            if places.is_empty() && is_over {
-                self.changed.remove(&id);
+            if is_over {
+                for place in self.changed.remove(&id).unwrap_or_else(lists) {
+                    self.lists.remove(&place);
+                }
+            } else {
+                self.changed.entry(id.clone()).or_insert_with(lists);
             }
         }
         let state = &mut *self.state;
         state.judges.extend(change.judge);
         state.checks.extend(change.check);
         state.day += u64::from(change.day);
-        Ok(())
     }
 }
 
@@ -927,4 +982,17 @@ fn amount(digits: &str) -> Result<u64, String> {
     // (small enough that sums can't overflow)
     let wrong = || format!("{digits} isn't a whole number from 1 to 1000000000");
     digits.parse().ok().filter(|n| (1..=1_000_000_000).contains(n)).ok_or_else(wrong)
+}
+
+#[cfg(test)]
+thread_local! { pub(crate) static FAIL_ARCHIVE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(test)]
+fn archive_fault() -> Result<(), String> {
+    let left = FAIL_ARCHIVE.get();
+    FAIL_ARCHIVE.set(left.saturating_sub(1));
+    if left == 1 {
+        return Err(std::io::Error::other("injected archive error").to_string());
+    }
+    Ok(())
 }
