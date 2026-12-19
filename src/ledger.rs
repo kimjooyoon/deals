@@ -84,7 +84,7 @@ pub struct Claim {
     /// As long as it is only offered: the only one who can claim it, if that isn't anybody.
     pub by: String,
     pub payer: String,
-    /// The reward that was offered.
+    /// The reward that was offered, or once it is paid, what was left of it.
     pub amount: u64,
     pub disputed_by: String,
     pub phase: Phase,
@@ -220,6 +220,9 @@ impl Ledger {
                     return Err(format!("{who} isn't a judge"));
                 }
                 match event {
+                    "dispute" if self.day >= Self::due(&claim) => {
+                        return Err(format!("{id} could be disputed before day {}", Self::due(&claim)));
+                    }
                     "dispute" => {
                         (claim.phase, claim.since, claim.disputed_by) = (Phase::Disputed, self.day, who.into());
                         change.moves = vec![(person(who), Place::Stake(id.into()), spend(who, claim.amount)?)];
@@ -269,6 +272,8 @@ impl Ledger {
                         self.day
                     ));
                 }
+                // (free tokens may have ended while they were set aside, and a record of them would be a lie)
+                claim.amount = self.purse(&Place::Reward(id.into())).sum();
                 (claim.phase, claim.since) = (Phase::Paid, self.day);
                 change.moves = self.release(id, &claim.by, &claim.payer);
                 change.claim = Some((id.into(), claim));

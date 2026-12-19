@@ -69,6 +69,7 @@ fn no_order_of_events_makes_tokens_or_pays_early() {
                 13 if dice.roll(4) == 0 => format!("cancel c{c} u{b}"),
                 _ => "day".into(),
             };
+            let in_time = today < started[c as usize] + WINDOW;
             let (places, claims) = (ledger.places.clone(), ledger.claims.clone());
             if ledger.add(0, &line).is_err() {
                 // What is refused changes nothing.
@@ -76,7 +77,10 @@ fn no_order_of_events_makes_tokens_or_pays_early() {
                 continue;
             }
             match line.split(' ').next().unwrap() {
-                "claim" | "clear" | "dispute" => started[c as usize] = today,
+                event @ ("claim" | "clear" | "dispute") => {
+                    assert!(event != "dispute" || in_time, "{line}");
+                    started[c as usize] = today;
+                }
                 "day" => today += 1,
                 "settle" => {
                     assert!(today >= started[c as usize] + WINDOW, "{line}");
@@ -167,7 +171,7 @@ fn a_claim_takes_its_course() {
         refused(&ledger, &format!("refute c {judge}"));
     }
     refused(&ledger, "settle c");
-    let late = "day\n".repeat(WINDOW as usize);
+    let late = "day\n".repeat(WINDOW as usize - 1);
     let ledger = run(&format!(
         "deposit ann 500\ndeposit bob 500\noffer c bob 100\nclaim c ann\n{late}dispute c dan\nclear c carl"
     ));
@@ -289,4 +293,23 @@ fn wrong_lines_are_refused() {
     ] {
         refused(&ledger, line);
     }
+}
+
+#[test]
+fn a_window_that_has_passed_stays_closed() {
+    let claimed = "deposit ann 500\ndeposit bob 500\noffer c bob 100\nclaim c ann";
+    let last = run(&format!("{claimed}{}", "\nday".repeat(WINDOW as usize - 1)));
+    assert!(last.check("dispute c dan").is_ok());
+    refused(&run(&format!("{claimed}{}", "\nday".repeat(WINDOW as usize))), "dispute c dan");
+}
+
+#[test]
+fn what_ended_unpaid_is_no_evidence() {
+    let bought = |season: &str| {
+        let days = "day\n".repeat(WINDOW as usize);
+        let events = format!("grant bob 100\ndeposit ann 500\noffer c.p bob 100\nclaim c.p ann\n{season}{days}");
+        ask(&run(&format!("{events}settle c.p\nday")), "records", "bob").to_string()
+    };
+    assert!(bought("").contains("Paid 100"));
+    assert!(!bought("season\n").contains("evidence"));
 }

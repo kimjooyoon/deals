@@ -89,7 +89,7 @@ fn records(ledger: &Ledger, argument: &str) -> Result<Value, String> {
         // (an order of `needs` calls its offers NEED.PRODUCT)
         let Some((_, product)) = id.rsplit_once('.') else { continue };
         match claim.phase {
-            Phase::Paid => lines.push(format!(
+            Phase::Paid if claim.amount > 0 => lines.push(format!(
                 "evidence {id}.paid by {who} about {product} level=purchased \"Paid {} on day {}\"",
                 claim.amount, claim.since
             )),
