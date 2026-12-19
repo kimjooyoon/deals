@@ -86,6 +86,11 @@ fn claim(ledger: &Ledger, id: &str) -> Result<Value, String> {
     Ok(shown)
 }
 
+/// Who pays or judges looks for a text, and is told if there is none.
+fn silence(claim: &Claim) -> String {
+    if claim.content.is_none() { format!("; {} gave no text", claim.by) } else { String::new() }
+}
+
 /// Each of these events can be added as the document is now. What is about their own claims comes first, and then what
 /// pays most: so whoever wants to hide offers behind others has to set aside more for each of those.
 pub fn todo(ledger: &Ledger, who: &str) -> impl Iterator<Item = (String, String)> {
@@ -101,8 +106,9 @@ pub fn todo(ledger: &Ledger, who: &str) -> impl Iterator<Item = (String, String)
     let judged = judged.flat_map(move |(id, claim)| {
         let (pays, due) = (fee(claim.amount), Ledger::due(&claim));
         let doubt = if claim.is_doubted { format!("; {} found it wrong", claim.judged_by) } else { String::new() };
-        [("clear", claim.by), ("refute", claim.disputed_by)].map(|(event, right)| {
-            (format!("{event} {id} {who}"), format!("if {right} is right: pays {pays}, before day {due}{doubt}"))
+        let none = silence(&claim);
+        [("clear", claim.by, &*none), ("refute", claim.disputed_by, "")].map(|(event, right, none)| {
+            (format!("{event} {id} {who}"), format!("if {right} is right: pays {pays}, before day {due}{none}{doubt}"))
         })
     });
     let offers = ledger.offers(who, false, most).map(move |(id, claim)| {
@@ -147,7 +153,7 @@ pub(crate) fn own_todo(ledger: &Ledger, who: &str, id: &str, claim: &Claim) -> O
             Some((format!("cancel {id} {who}"), why))
         }
         Phase::Open if claim.payer == who => {
-            let none = if claim.content.is_none() { format!("; {} gave no text", claim.by) } else { String::new() };
+            let none = silence(claim);
             let why = format!("only if it isn't done, before day {due}; needs a stake of {}{none}", claim.amount);
             Some((format!("dispute {id} {who}"), why))
         }

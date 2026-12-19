@@ -268,7 +268,10 @@ fn it_takes_two_judges_to_take_a_bond() {
     for (said, phase) in [("", "disputed"), ("refute c carl", "doubted"), ("refute c carl\nrefute c jo", "refuted")] {
         assert_eq!(ask(&run(&format!("{two}{said}")), "claim", "c")["phase"], phase);
     }
-    assert!(crate::todo(&doubted, "jo").all(|(_, why)| why.ends_with("before day 7; carl found it wrong")));
+    assert!(
+        crate::todo(&doubted, "jo")
+            .all(|(_, why)| why.contains("before day 7") && why.ends_with("; carl found it wrong"))
+    );
     assert!(crate::todo(&doubted, "carl").next().is_none());
     // Who found it right can't do so again at once.
     let cleared = run(&format!("deposit eve 100\n{two}clear c jo\ndispute c eve"));
