@@ -5,6 +5,7 @@ use std::ops::Range;
 use lines::{Question, Tool, Value, json};
 
 use crate::ledger::{Claim, EVENTS, Ledger, Phase, Place, Purse, bond, fee};
+use crate::rules::WINDOW;
 use lines::Document;
 
 /// How many claims or events an answer shows.
@@ -132,6 +133,10 @@ fn own_todo(ledger: &Ledger, who: &str, id: &str, claim: &Claim) -> Option<(Stri
     match claim.phase {
         Phase::Offered if claim.payer == who && !claim.by.is_empty() && ledger.day > claim.since => {
             Some((format!("cancel {id} {who}"), format!("{} hasn't taken it since day {}", claim.by, claim.since)))
+        }
+        Phase::Offered if claim.payer == who && claim.by.is_empty() && ledger.day >= claim.since + WINDOW => {
+            let why = format!("nobody has taken it since day {}, and it holds {}", claim.since, claim.amount);
+            Some((format!("cancel {id} {who}"), why))
         }
         Phase::Open if is_due => Some((format!("settle {id}"), format!("pays {}", claim.by))),
         Phase::Open if claim.payer == who => {

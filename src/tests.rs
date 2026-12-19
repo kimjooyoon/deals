@@ -653,3 +653,51 @@ fn offers_are_seen_by_who_can_take_them() {
         [("ad".into(), "cb".into()), ("d".into(), "b".into()), (String::new(), String::new()),]
     );
 }
+
+/// What can be done and isn't said would wait for ever: nobody but `todo` tells an agent of it.
+#[test]
+fn nothing_that_can_be_done_is_left_out() {
+    let (mut dice, mut seen) = (Dice(5), std::collections::BTreeSet::new());
+    for _ in 0..1500 {
+        let mut ledger = ledger();
+        _ = ["judge u3", "judge u4"].map(|line| ledger.add(0, line).unwrap());
+        for _ in 0..80 {
+            let (a, b, c, n) = (dice.roll(5), dice.roll(5), dice.roll(6), 2 + dice.roll(20));
+            let line = match dice.roll(12) {
+                0 => format!("deposit u{a} 100"),
+                1 | 2 => format!("offer c{c} u{b} {n}"),
+                3 => format!("offer c{c} u{b} {n} u{a}"),
+                4 | 5 => format!("claim c{c} u{a}"),
+                6 => format!("dispute c{c} u{a}"),
+                7 => format!("{} c{c} u{a}", ["clear", "refute", "cancel"][dice.roll(3) as usize]),
+                _ => "day".into(),
+            };
+            _ = ledger.add(0, &line);
+        }
+        for who in ["u0", "u1", "u2", "u3", "u4"] {
+            let said: Vec<String> = crate::todo(&ledger, who).map(|(event, _)| event).collect();
+            for (id, claim) in ledger.claims() {
+                let has_part = [&claim.by, &claim.payer, &claim.disputed_by].contains(&&who.to_string());
+                let (is_payer, waited) = (claim.payer == who, ledger.day - claim.since);
+                let is_late = waited >= if claim.by.is_empty() { WINDOW } else { 1 };
+                // Left out on purpose: to give up an offer that isn't old, and what is about others and pays nothing.
+                for (event, is_wanted) in [
+                    (format!("claim {id} {who}"), true),
+                    (format!("clear {id} {who}"), true),
+                    (format!("refute {id} {who}"), true),
+                    (format!("dispute {id} {who}"), is_payer),
+                    (format!("cancel {id} {who}"), is_payer && is_late),
+                    (format!("settle {id}"), has_part),
+                    (format!("lapse {id}"), has_part),
+                ] {
+                    let can = ledger.check(&event).is_ok();
+                    assert_eq!(said.contains(&event), can && is_wanted, "{event} for {who}: {claim:?}");
+                    if can && is_wanted {
+                        seen.insert(event.split(' ').next().unwrap().to_string());
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(seen.len(), 7, "{seen:?}");
+}
