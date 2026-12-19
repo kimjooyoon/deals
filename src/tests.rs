@@ -160,6 +160,20 @@ fn no_order_of_events_makes_tokens_or_pays_early() {
             assert_eq!(sum(|p| p.earned), ledger.issued.earned, "{line}");
             assert_eq!(ledger.purse(&Place::Withdrawn).free, 0);
             if round % 20 == 0 {
+                let who = format!("u{a}");
+                let mut expected = (0u64, 0u64, None);
+                for claim in
+                    ledger.claims().values().filter(|c| c.payer == who && c.phase == Phase::Paid && c.amount > 0)
+                {
+                    expected.0 += 1;
+                    expected.1 += claim.amount;
+                    expected.2 = expected.2.max(Some(claim.since));
+                }
+                assert_eq!(
+                    ledger.usage(&who),
+                    json!({"payer":who,"day":today,"paid_jobs":expected.0,"gross_rewards":expected.1,"last_paid_day":expected.2}),
+                    "{line}"
+                );
                 // (after one event or after many, as a store does it)
                 if dice.roll(4) == 0 {
                     ledger.settle();
@@ -1242,4 +1256,48 @@ fn a_season_only_expires_new_grants_and_returns_the_earned_part_once() {
     assert_eq!(l.expired.free, 16);
     assert_eq!(has(&l, "bob"), (0, 0));
     assert_eq!(ask(&l, "audit", "")["adds_up"], true);
+}
+
+#[test]
+fn usage_follows_other_writers_eviction_and_replacement() {
+    let folder = std::env::temp_dir().join(format!("deals-usage-{}", std::process::id()));
+    std::fs::create_dir(&folder).unwrap();
+    let path = folder.join("market.deals");
+    let open =
+        || Store::<Ledger>::with_keys(path.to_str().unwrap(), folder.join("keys")).with_cache(folder.join("cache"));
+    let proof = sha(b"a");
+    let work = |id: &str, payer: &str| format!("offer {id} {payer} 10 sha256-{proof}\nprove {id} bob 61\n");
+    let mut writer = open();
+    let mut reader = open();
+    writer.add("deposit ann 100\npay ann bob 5 transfer").unwrap();
+    assert_eq!(reader.read().unwrap().usage("ann")["paid_jobs"], 0);
+    writer.add(&work("a", "ann")).unwrap();
+    let l = reader.read().unwrap();
+    assert_eq!(l.usage("ann")["gross_rewards"], 10);
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| assert_eq!(l.usage("ann")["paid_jobs"], 1));
+        }
+    });
+    assert!(reader.add(&format!("{}withdraw ann 500", work("b", "ann"))).is_err());
+    assert_eq!(reader.read().unwrap().usage("ann")["paid_jobs"], 1);
+    writer.add(&format!("day\n{}", work("b", "ann"))).unwrap();
+    assert_eq!(reader.read().unwrap().usage("ann")["last_paid_day"], 1);
+    let many: String =
+        (0..300).map(|i| format!("deposit u{i} 10\n{}", work(&format!("task{i}"), &format!("u{i}")))).collect();
+    writer.add(&many).unwrap();
+    let l = reader.read().unwrap();
+    for i in (0..300).chain((0..300).rev()) {
+        assert_eq!(l.usage(&format!("u{i}"))["gross_rewards"], 10);
+    }
+    assert_eq!(l.usage("ann")["paid_jobs"], 2);
+    drop(writer);
+    assert_eq!(open().read().unwrap().usage("ann"), l.usage("ann"));
+    std::fs::write(&path, "deposit ann 100\n").unwrap();
+    assert_eq!(
+        reader.read().unwrap().usage("ann"),
+        json!({"payer":"ann","day":0,"paid_jobs":0,"gross_rewards":0,"last_paid_day":null})
+    );
+    drop(reader);
+    std::fs::remove_dir_all(folder).unwrap();
 }

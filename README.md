@@ -25,3 +25,5 @@ clear report dave
 - In a signed document (`deals FILE key bank`) people sign their own events, and only the first key grants, deposits, sets the day and names judges. It has to be trusted with these, and to refuse one person with several names.
 
 The rules are proved, the program is tested with random events: [src/tests.rs](src/tests.rs).
+
+Ask `deals FILE usage PAYER` for completed jobs, gross rewards before fees and the most recent payment day. It counts positive paid claims only. Named transfers, pending work and cancellations do not count. Inside one process, repeated queries reuse totals for up to 256 payers. The next query after eviction or restart rebuilds a total from the payer's history.

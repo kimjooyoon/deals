@@ -40,6 +40,12 @@ pub const TOOL: Tool<Ledger> = Tool {
             "the rewards that nobody has claimed yet; `offers PLACE` goes on from there",
             |ledger, from| Ok(list(ledger, "offers", "offers", from)),
         ),
+        Question::new(
+            "usage",
+            "payer",
+            "settled jobs, gross rewards before fees and last payment day",
+            |ledger, payer| Ok(ledger.usage(payer)),
+        ),
         Question::new("audit", "", "where all tokens are, and if they add up", audit),
     ],
 };

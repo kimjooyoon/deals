@@ -7,6 +7,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Mutex;
 
 use lines::events::{self, By, Event};
 use lines::{Log, Map, Name, Part, Signer, Text, Whole, name};
@@ -100,6 +101,23 @@ pub struct Claim {
     pub since: u64,
 }
 
+#[derive(Default, Clone, Copy)]
+struct Purchases {
+    jobs: u64,
+    gross: u64,
+    last: Option<u64>,
+}
+
+impl Purchases {
+    fn record(&mut self, claim: &Claim) {
+        if claim.phase == Phase::Paid && claim.amount > 0 {
+            self.jobs += 1;
+            self.gross += claim.amount;
+            self.last = self.last.max(Some(claim.since));
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Ledger {
     text: Option<Text>,
@@ -117,6 +135,8 @@ pub struct Ledger {
     changed: HashMap<Name, Vec<Name>>,
     /// The claims that are over, by their payers, and by what their names start with.
     over: Log<Claim>,
+    /// Only for payers asked about in this process. Snapshots keep the original log alone.
+    purchases: Mutex<HashMap<Name, Purchases>>,
 }
 
 /// What follows from the events.
@@ -299,6 +319,28 @@ impl Ledger {
         self.over.of(0, payer)
     }
 
+    /// Count positive, settled work. New payments advance a cached total at the same time as the archive.
+    pub fn usage(&self, payer: &str) -> lines::Value {
+        let cached = self.purchases.lock().unwrap().get(payer).copied();
+        let totals = cached.unwrap_or_else(|| {
+            let mut totals = Purchases::default();
+            let mut claims = self.bought(payer).peekable();
+            if claims.peek().is_some() {
+                for (_, claim) in claims {
+                    totals.record(&claim);
+                }
+                let mut recent = self.purchases.lock().unwrap();
+                if recent.len() >= 256 {
+                    let victim = recent.keys().next().unwrap().clone();
+                    recent.remove(&victim);
+                }
+                recent.insert(payer.into(), totals);
+            }
+            totals
+        });
+        lines::json!({"payer":payer,"day":self.day,"paid_jobs":totals.jobs,"gross_rewards":totals.gross,"last_paid_day":totals.last})
+    }
+
     /// What was ordered of this product from this maker and was paid, found wrong or not taken, by anybody: the last one first. An order is called
     /// `NEED.PRODUCT`.
     pub fn ordered<'a>(&'a self, maker: &str, product: &str) -> impl Iterator<Item = (String, Claim)> + use<'a> {
@@ -357,6 +399,13 @@ impl Ledger {
     /// What the event on this line does, if it can happen now.
     fn change(&self, line: &str) -> Result<Change, String> {
         let words = events::words(&EVENTS, line)?;
+        let existing = |id: &str, wanted: Phase| {
+            let claim = self.find(id).ok_or_else(|| format!("there is no claim {id}"))?;
+            if words.first() == Some(&"prove") && claim.proof.is_empty() {
+                return Err(format!("{id} has no hash, so people have to judge it: claim it"));
+            }
+            if claim.phase == wanted { Ok(claim) } else { Err(format!("{id} is {:?}, not {wanted:?}", claim.phase)) }
+        };
         let person = |who: &str| Place::Person(who.into());
         let spend = |who: &str, amount: u64| {
             let mut purse = self.purse(&person(who));
@@ -423,7 +472,7 @@ impl Ledger {
                 change.claim = Some((id.into(), Claim { proof: proof.into(), ..new(payer, by, reward.sum()) }));
             }
             ["cancel", id, who] => {
-                let mut claim = self.claim(id, Phase::Offered)?;
+                let mut claim = existing(id, Phase::Offered)?;
                 // Else a rival could order more than the maker has bonds for, and complain of what they didn't take. Nor has
                 // anybody to work for who may take the work and not pay.
                 let may_refuse = claim.proof.is_empty()
@@ -438,7 +487,7 @@ impl Ledger {
                 change.claim = Some((id.into(), claim));
             }
             ["claim", id, who, ref content @ ..] if content.len() < 2 => {
-                let mut claim = self.claim(id, Phase::Offered)?;
+                let mut claim = existing(id, Phase::Offered)?;
                 if who == claim.payer {
                     return Err(format!("{who} can't claim their own offer"));
                 }
@@ -456,10 +505,7 @@ impl Ledger {
                 change.claim = Some((id.into(), claim));
             }
             ["prove", id, who, content] => {
-                if self.find(id).is_some_and(|claim| claim.proof.is_empty()) {
-                    return Err(format!("{id} has no hash, so people have to judge it: claim it"));
-                }
-                let mut claim = self.claim(id, Phase::Offered)?;
+                let mut claim = existing(id, Phase::Offered)?;
                 if who == claim.payer || !claim.by.is_empty() && claim.by != who {
                     return Err(format!("{id} isn't for {who} to prove"));
                 }
@@ -480,7 +526,7 @@ impl Ledger {
             ["judge", who] => change.judge = Some(who.into()),
             [event @ ("dispute" | "clear" | "refute"), id, who] => {
                 let wanted = if event == "dispute" { Phase::Open } else { Phase::Disputed };
-                let mut claim = self.claim(id, wanted)?;
+                let mut claim = existing(id, wanted)?;
                 if who == claim.by || event != "dispute" && claim.people().iter().any(|name| **name == *who) {
                     return Err(format!("{who} has a part in {id}, and can't {event} it"));
                 }
@@ -601,11 +647,6 @@ impl Ledger {
     }
 
     /// The claim, if it is in this phase.
-    fn claim(&self, id: &str, wanted: Phase) -> Result<Claim, String> {
-        let claim = self.find(id).ok_or(format!("there is no claim {id}"))?;
-        if claim.phase == wanted { Ok(claim) } else { Err(format!("{id} is {:?}, not {wanted:?}", claim.phase)) }
-    }
-
     /// What happens to a claim on the day when it is due, or to an offer that can't pay what it promised any more.
     fn end(id: &str, claim: Claim) -> Change {
         let moves = match claim.phase {
@@ -731,6 +772,11 @@ impl Ledger {
                 debug_assert_eq!((claim.reward, claim.bond, claim.stake), Default::default());
                 let groups = [&*claim.payer, first(&id), of_product.as_deref().unwrap_or_default()];
                 self.over.commit(&id, groups, archive.expect("prepared before applying a finished claim"));
+                if phase == Phase::Paid
+                    && let Some(totals) = self.purchases.get_mut().unwrap().get_mut(&claim.payer)
+                {
+                    totals.record(&claim);
+                }
             }
             let of_maker = (phase == Phase::Refuted).then(|| claim.by.clone());
             for name in of_maker.into_iter().chain(of_product.filter(|_| failed)) {
