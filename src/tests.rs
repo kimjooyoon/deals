@@ -636,10 +636,11 @@ fn code_is_paid_for_if_it_works() {
     }
     refused(&offered, "prove o bob 61");
     let before = all(offered.places());
-    assert_eq!(ask(&offered, "try", &format!("o {right}")), "right");
+    assert_eq!(offered.attempt("o", &right), Ok(true));
     assert!(all(offered.places()) == before && offered.claims()["o"].phase == Phase::Offered, "trying changes nothing");
     for wrong in ["o", "q 61", "p 61", "o xx"] {
-        assert!(TOOL.questions.iter().find(|q| q.name == "try").is_some_and(|q| (q.answer)(&offered, wrong).is_err()));
+        let (id, content) = wrong.split_once(' ').unwrap_or((wrong, ""));
+        assert!(offered.attempt(id, content).is_err(), "{wrong}");
     }
     assert_eq!(has(&run(&format!("{start}\nprove o bob {right}")), "bob"), (0, 19));
     // Code may have a memory and a table of its own.

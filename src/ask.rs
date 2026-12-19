@@ -16,15 +16,6 @@ pub const TOOL: Tool<Ledger> = Tool {
     statement: || lines::events::usage(&EVENTS),
     questions: &[
         Question::new(
-            "try",
-            "name hex",
-            "whether `prove` would take this content for an offer of a hash; nobody else gets to see it",
-            |ledger, argument| {
-                let (id, content) = argument.split_once(' ').ok_or("try needs a name and the content")?;
-                Ok(if ledger.attempt(id, content.trim())? { "right" } else { "wrong" }.into())
-            },
-        ),
-        Question::new(
             "balance",
             "who",
             "what somebody has, what they can withdraw, and what their claims hold; `balance WHO PLACE` goes on from there",
