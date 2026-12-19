@@ -72,6 +72,8 @@ pub enum Place {
 pub enum Phase {
     Offered,
     Cancelled,
+    /// Cancelled, because the only one who could claim it let days pass.
+    Ignored,
     Open,
     Disputed,
     Paid,
@@ -188,7 +190,8 @@ impl Ledger {
                 if who != claim.payer {
                     return Err(format!("only {} can cancel {id}", claim.payer));
                 }
-                claim.phase = Phase::Cancelled;
+                let is_late = !claim.by.is_empty() && self.day > claim.since;
+                (claim.phase, claim.since) = (if is_late { Phase::Ignored } else { Phase::Cancelled }, self.day);
                 let place = Place::Reward(id.into());
                 change.moves = vec![(place.clone(), person(who), self.purse(&place))];
                 change.claim = Some((id.into(), claim));
@@ -201,7 +204,7 @@ impl Ledger {
                 if !claim.by.is_empty() && claim.by != who {
                     return Err(format!("{id} is offered to {} only", claim.by));
                 }
-                let bond = claim.amount * BOND_MULTIPLE;
+                let bond = bond(claim.amount);
                 let bond = spend(who, bond).map_err(|e| format!("{e}, and the bond is {bond}"))?;
                 change.moves = vec![(person(who), Place::Bond(id.into()), bond)];
                 (claim.by, claim.phase, claim.since) = (who.into(), Phase::Open, self.day);
@@ -367,6 +370,16 @@ pub const EVENTS: &str = "grant WHO N, deposit WHO N, pay FROM TO N, withdraw WH
 /// The fee on this many tokens. It is rounded up, or else many small payments would cost nothing.
 pub fn fee(amount: u64) -> u64 {
     (amount * FEE_PERCENT).div_ceil(100)
+}
+
+/// The smallest reward of which something is left after the fee.
+pub fn least() -> u64 {
+    (1..).find(|amount| *amount > fee(*amount)).expect("the fee is less than all")
+}
+
+/// What somebody needs to claim a reward.
+pub fn bond(reward: u64) -> u64 {
+    reward * BOND_MULTIPLE
 }
 
 /// The only way for tokens to get from one person to another.

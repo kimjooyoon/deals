@@ -4,8 +4,7 @@ use std::ops::Range;
 
 use lines::{Question, Tool, Value, json};
 
-use crate::ledger::{Claim, EVENTS, Ledger, Phase, Place, Purse, fee};
-use crate::rules::BOND_MULTIPLE;
+use crate::ledger::{Claim, EVENTS, Ledger, Phase, Place, Purse, bond, fee};
 use lines::Document;
 
 pub const TOOL: Tool<Ledger> = Tool {
@@ -98,11 +97,10 @@ pub fn todo(ledger: &Ledger, who: &str) -> Vec<(String, String)> {
         };
         match claim.phase {
             Phase::Offered if claim.payer != who => {
-                add(
-                    "claim",
-                    who,
-                    format!("pays {}, needs a bond of {}", reward - fee(reward), claim.amount * BOND_MULTIPLE),
-                );
+                add("claim", who, format!("pays {}, needs a bond of {}", reward - fee(reward), bond(claim.amount)));
+            }
+            Phase::Offered if !claim.by.is_empty() && ledger.day > claim.since => {
+                add("cancel", who, format!("{} hasn't taken it since day {}", claim.by, claim.since));
             }
             Phase::Open if has_part && due <= ledger.day => add("settle", "", format!("pays {}", claim.by)),
             Phase::Open if claim.payer == who => {
@@ -158,6 +156,10 @@ pub fn ended(ledger: &Ledger, who: &str, days: Range<u64>) -> Vec<(String, Strin
                     format!("complaint {id}.refuted by {who} about {product} \"A judge found that it wasn't done\""),
                 ));
             }
+            Phase::Ignored => lines.push((
+                id.clone(),
+                format!("complaint {id}.ignored by {who} about {product} \"Offered, and not taken for days\""),
+            )),
             _ => {}
         }
     }

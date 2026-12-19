@@ -326,3 +326,17 @@ fn what_is_to_do_can_be_done() {
     assert_eq!(todo(&format!("{claimed}\ndispute c bob"), "carl"), ["clear c carl", "refute c carl"]);
     assert_eq!(todo(&format!("{claimed}{}", "\nday".repeat(WINDOW as usize)), "ann"), ["settle c"]);
 }
+
+#[test]
+fn who_lets_an_offer_wait_is_remembered() {
+    let start = "deposit ann 100\ndeposit bob 100\noffer n.p ann 10 bob\noffer n.q ann 10\n";
+    let at_once = run(&format!("{start}cancel n.p ann\nday\ncancel n.q ann"));
+    assert!(crate::ended(&at_once, "ann", 0..9).is_empty(), "nobody waited for Bob, and anybody could take the other");
+    let waited = run(&format!("{start}day"));
+    let todo: Vec<String> = crate::todo(&waited, "ann").into_iter().map(|(event, _)| event).collect();
+    assert_eq!(todo, ["cancel n.p ann"]);
+    let cancelled = run(&format!("{start}day\ncancel n.p ann"));
+    assert_eq!(has(&cancelled, "ann"), (0, 90), "only the other offer holds anything");
+    let records = crate::ended(&cancelled, "ann", 0..9);
+    assert!(records.len() == 1 && records[0].1.starts_with("complaint n.p.ignored by ann about p "), "{records:?}");
+}
