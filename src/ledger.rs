@@ -63,6 +63,8 @@ pub enum Phase {
     Paid,
     Refuted,
     Lapsed,
+    /// Nobody claimed it: tokens that were only handed over, under a name. It says nothing about any work.
+    Given,
 }
 
 impl Phase {
@@ -255,23 +257,43 @@ impl Ledger {
             let has = purse.sum();
             purse.take(amount).ok_or_else(|| format!("{who} has only {has}"))
         };
+        // Who got no answer sends it again, and it must not happen twice.
+        let given = |name: &[&str], payer: &str, by: &str, amount: u64| {
+            let Some(name) = name.first() else { return Ok(None) };
+            let same = |c: &Claim| c.phase == Phase::Given && (&*c.payer, &*c.by, c.amount) == (payer, by, amount);
+            match self.find(name) {
+                Some(claim) if same(&claim) => Err(format!("{name} is done already, on day {}", claim.since)),
+                Some(_) => Err(format!("{name} is something else: nothing was done, so take another name")),
+                None => {
+                    let (payer, by, offered, since) = (payer.into(), by.into(), self.day, self.day);
+                    let phase = Phase::Given;
+                    Ok(Some((
+                        Name::from(*name),
+                        Claim { by, payer, amount, offered, since, phase, ..Claim::default() },
+                    )))
+                }
+            }
+        };
         let mut change = Change::default();
         match words[..] {
             [] => {}
             ["grant", who, n] => {
                 change.issued = Some((person(who), Purse { free: amount(n)?, earned: 0 }));
             }
-            ["deposit", who, n] => {
+            ["deposit", who, n, ref name @ ..] => {
+                change.claim = given(name, "", who, amount(n)?)?;
                 change.issued = Some((person(who), Purse { free: 0, earned: amount(n)? }));
             }
-            ["pay", from, to, n] => {
+            ["pay", from, to, n, ref name @ ..] => {
+                change.claim = given(name, from, to, amount(n)?)?;
                 if from == to {
                     return Err(format!("{from} can't pay themself"));
                 }
                 let paid = spend(from, more_than_fee(n)?)?;
                 change.moves = hand_over(person(from), to, paid).into();
             }
-            ["withdraw", who, n] => {
+            ["withdraw", who, n, ref name @ ..] => {
+                change.claim = given(name, who, "", amount(n)?)?;
                 let (has, part) = (self.purse(&person(who)), Purse { free: 0, earned: amount(n)? });
                 if part.earned > has.earned {
                     return Err(format!("{who} can withdraw only {}; {} are free tokens", has.earned, has.free));
@@ -686,9 +708,13 @@ fn first(id: &str) -> &str {
 /// How each event is written, who signs it, and what it does. A `#` starts a comment.
 pub const EVENTS: [Event; 15] = [
     Event("grant WHO N", By::Admin, "free tokens, which end with the season"),
-    Event("deposit WHO N", By::Admin, "tokens from outside"),
-    Event("pay WHO WHO N", By::Word(1), "the payer's free tokens go first, and stay free"),
-    Event("withdraw WHO N", By::Word(1), "only tokens that aren't free can leave"),
+    Event("deposit WHO N [NAME]", By::Admin, "tokens from outside"),
+    Event(
+        "pay WHO WHO N [NAME]",
+        By::Word(1),
+        "the payer's free tokens go first, and stay free; with a NAME it happens only once, also if you send it again",
+    ),
+    Event("withdraw WHO N [NAME]", By::Word(1), "only tokens that aren't free can leave"),
     Event(
         "offer NAME WHO N [WHO] [sha256-HASH|check-HASH]",
         By::Word(2),

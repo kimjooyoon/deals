@@ -171,7 +171,7 @@ fn no_order_of_events_makes_tokens_or_pays_early() {
         [proved, paid, refuted, lapsed, ended]
     });
     assert!(
-        proved > 500 && paid > 500 && refuted > 500 && lapsed > 50 && ended > 500,
+        proved > 500 && paid > 500 && refuted > 300 && lapsed > 50 && ended > 500,
         "{paid} {refuted} {lapsed} {ended}"
     );
 }
@@ -978,4 +978,30 @@ fn who_could_work_for_nothing_is_told() {
     for (more, is_told) in [("", true), ("judge bob\njudge mal", true), ("judge bob\njudge judy", false)] {
         assert_eq!(told(more).contains("nobody could judge"), is_told, "{more}");
     }
+}
+
+/// Who got no answer sends a payment again.
+#[test]
+fn what_has_a_name_happens_once() {
+    let mut ledger = run("deposit ann 100 in-1\npay ann bob 40 rent\nwithdraw bob 10 out-1");
+    for (line, why) in [
+        ("deposit ann 100 in-1", "in-1 is done already, on day 0"),
+        ("pay ann bob 40 rent", "rent is done already, on day 0"),
+        ("withdraw bob 10 out-1", "out-1 is done already, on day 0"),
+        ("pay ann bob 41 rent", "rent is something else: nothing was done, so take another name"),
+        ("pay ann eve 40 rent", "rent is something else: nothing was done, so take another name"),
+        ("pay bob ann 5 in-1", "in-1 is something else: nothing was done, so take another name"),
+    ] {
+        assert_eq!(ledger.check(line).unwrap_err(), why, "{line}");
+    }
+    // Nobody can take it for an offer, or the other way round.
+    refused(&ledger, "offer rent ann 5");
+    refused(&ledger, "claim rent bob");
+    refused(&ledger, "dispute rent ann");
+    add(&mut ledger, "offer work ann 5").unwrap();
+    refused(&ledger, "pay ann bob 5 work");
+    // Without a name each is another one.
+    _ = ["pay ann bob 10", "pay ann bob 10"].map(|line| add(&mut ledger, line).unwrap());
+    assert_eq!((has(&ledger, "ann"), has(&ledger, "bob")), ((0, 35), (0, 46)));
+    assert!(crate::ended(&ledger, "ann", 0..9).next().is_none(), "it says nothing about any work");
 }

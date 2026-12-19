@@ -59,6 +59,7 @@ fn show_claim(id: &str, claim: &Claim) -> Value {
     json!({
         "claim": id, "by": claim.by, "payer": claim.payer, "phase": if claim.is_doubted && claim.phase == Phase::Disputed { "doubted".into() } else { format!("{:?}", claim.phase).to_lowercase() },
         "due_on_day": matches!(claim.phase, Phase::Open | Phase::Disputed).then(|| Ledger::due(claim)),
+        "amount": (claim.phase == Phase::Given).then_some(claim.amount),
         "reward": show(claim.reward), "bond": show(claim.bond),
         "stake": show(claim.stake),
     })
