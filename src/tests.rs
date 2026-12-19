@@ -1359,3 +1359,46 @@ fn assigned_jobs_keep_their_combined_cursor_and_public_price_cutoff() {
         ["cancel a bob", "cancel c bob"]
     );
 }
+
+#[test]
+fn initial_lists_match_incremental_updates_across_settlement() {
+    let proof = format!("sha256-{}", sha(b"a"));
+    for count in [1023, 1024, 1025] {
+        let (mut batch, mut each) = (ledger(), ledger());
+        let mut put = |line: &str| {
+            batch.add(0, line).unwrap();
+            add(&mut each, line).unwrap();
+        };
+        put("deposit payer 100000");
+        put("deposit bob 1000");
+        for i in 0..count {
+            let maker = if i % 3 == 0 { "" } else { " bob" };
+            let rule = if i % 2 == 0 { format!(" {proof}") } else { String::new() };
+            put(&format!("offer j{i} payer {}{maker}{rule}", 10 + i % 7));
+        }
+        batch.settle();
+        for line in [
+            "cancel j1 payer",
+            "prove j2 bob 61",
+            "claim j3 bob 61",
+            "day",
+            "day",
+            "day",
+            "day",
+            "day",
+            "day",
+            "day",
+            "offer j1b payer 11",
+        ] {
+            add(&mut batch, line).unwrap();
+            add(&mut each, line).unwrap();
+            for name in ["offers", "for bob", "of payer", "work", "proof", "due", "mine payer"] {
+                assert!(batch.list(name, "").eq(each.list(name, "")), "{count} {line} {name}");
+            }
+            assert!(batch.work("bob").eq(each.work("bob")));
+        }
+        assert_eq!(batch.claims(), each.claims());
+        assert_eq!(batch.find("j3").unwrap().phase, Phase::Paid);
+        assert_eq!(has(&batch, "bob"), has(&each, "bob"));
+    }
+}

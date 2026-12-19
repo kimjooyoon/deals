@@ -700,7 +700,14 @@ impl lines::Document for Ledger {
     }
 
     fn settle(&mut self) {
-        for (id, before) in std::mem::take(&mut self.changed) {
+        let changed = std::mem::take(&mut self.changed);
+        // On first load, walk open claims in order and avoid a second tree of all their list keys.
+        if changed.len() >= 1024 && self.lists.is_empty() {
+            drop(changed);
+            self.lists = Map::from_keys(self.open.from("").flat_map(|(id, claim)| claim.lists(id)));
+            return;
+        }
+        for (id, before) in changed {
             let after = self.open.get(&id).map_or(Vec::new(), |claim| claim.lists(&id));
             before.iter().filter(|place| !after.contains(place)).for_each(|place| self.lists.remove(place));
             after.into_iter().filter(|place| !before.contains(place)).for_each(|place| self.lists.insert(place, ()));
