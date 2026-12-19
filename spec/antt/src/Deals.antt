@@ -47,6 +47,11 @@ splitting_saves_nothing a b = omega
 pub rounding_down_is_free : (19 * 5) / 100 ≡ 0
 rounding_down_is_free = refl
 
+-- Who judges a dispute gets as much as the fee on the reward, out of the fee that the loser pays: on a stake as large as
+-- the reward, or on the bond, which is larger. So it is the same whoever is right.
+pub a_bond_pays_the_judge : (reward : ℕ) → fee reward ≤ fee (reward * bond_multiple)
+a_bond_pays_the_judge reward = omega
+
 -- Free tokens, and the others.
 pub record Purse : Type 0 where
   pub free : ℕ

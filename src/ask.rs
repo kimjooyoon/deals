@@ -122,8 +122,9 @@ pub fn todo(ledger: &Ledger, who: &str) -> impl Iterator<Item = (String, String)
     let most = ledger.purse(&Place::Person(who.into())).sum() / bond(1);
     let own = own.flat_map(|(id, claim)| own_todo(ledger, who, &id, &claim));
     let judged = judged.flat_map(move |(id, claim)| {
+        let pays = fee(claim.amount);
         [("clear", claim.by), ("refute", claim.disputed_by)]
-            .map(|(event, right)| (format!("{event} {id} {who}"), format!("if {right} is right")))
+            .map(|(event, right)| (format!("{event} {id} {who}"), format!("if {right} is right: pays {pays}")))
     });
     let offers = ledger.offers(who, false, most).map(move |(id, claim)| {
         let reward = claim.reward.sum();
@@ -133,6 +134,8 @@ pub fn todo(ledger: &Ledger, who: &str) -> impl Iterator<Item = (String, String)
             free => format!(" ({free} of it ends if the season does)"),
         };
         let why = format!("if it is done: pays {}{free}, needs a bond of {}", reward - fee(reward), bond(claim.amount));
+        let is_judged = ledger.judges.iter().any(|judge| judge != who && *judge != claim.payer);
+        let why = if is_judged { why } else { why + "; nobody could judge a dispute, and it would stay unpaid" };
         (format!("claim {id} {who}"), why)
     });
     own.chain(judged).chain(offers).filter(|(event, _)| ledger.check(event).is_ok())

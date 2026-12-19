@@ -349,11 +349,13 @@ impl Ledger {
                     "clear" => {
                         (claim.phase, claim.since) = (Phase::Open, self.day);
                         change.moves = hand_over(Place::Stake(id.into()), &claim.by, claim.stake).into();
+                        pay_judge(&mut change.moves, who, claim.amount);
                     }
                     _ => {
                         (claim.phase, claim.since) = (Phase::Refuted, self.day);
                         change.moves = release(id, &claim, false);
                         change.moves.push((Place::Stake(id.into()), person(&claim.disputed_by), claim.stake));
+                        pay_judge(&mut change.moves, who, claim.amount);
                     }
                 }
                 change.claim = Some((id.into(), claim));
@@ -632,8 +634,16 @@ pub const EVENTS: [Event; 15] = [
     Event("prove NAME WHO HEX", By::Word(2), "gives the content of an offer, for all to read, and is paid at once"),
     Event("judge WHO", By::Admin, "they may decide disputes from now on"),
     Event("dispute NAME WHO", By::Word(2), "stops the payment of a claim, and sets as much as the reward aside"),
-    Event("clear NAME WHO", By::Word(2), "a judge finds it right: it gets the stake, and its window starts again"),
-    Event("refute NAME WHO", By::Word(2), "a judge finds it wrong: the bond goes to the payer"),
+    Event(
+        "clear NAME WHO",
+        By::Word(2),
+        "a judge finds it right: it gets the stake, its window starts again, and the judge gets as much as the fee on the reward",
+    ),
+    Event(
+        "refute NAME WHO",
+        By::Word(2),
+        "a judge finds it wrong: the bond goes to the payer, and the judge gets as much as for the other answer",
+    ),
     Event(
         "day",
         By::Admin,
@@ -671,6 +681,15 @@ pub fn bond(reward: u64) -> u64 {
 fn hand_over(from: Place, to: &str, mut part: Purse) -> [(Place, Place, Purse); 2] {
     let fee = part.take(fee(part.sum())).unwrap_or_default();
     [(from.clone(), Place::Fees, fee), (from, Place::Person(to.into()), part)]
+}
+
+/// Who judges gets as much as the fee on the reward, whoever is right. It is a part of the fee that the loser pays.
+fn pay_judge(moves: &mut Vec<(Place, Place, Purse)>, who: &str, reward: u64) {
+    let Some((from, _, rest)) = moves.iter_mut().find(|(_, to, _)| *to == Place::Fees) else { return };
+    // (there is less if free tokens ended meanwhile)
+    let part = rest.take(fee(reward).min(rest.sum())).unwrap_or_default();
+    let paid = (from.clone(), Place::Person(who.into()), part);
+    moves.push(paid);
 }
 
 /// Ends a claim: all that was set aside for it goes to the winner. There is a fee on what was the loser's.

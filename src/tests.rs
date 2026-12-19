@@ -826,3 +826,45 @@ fn an_offer_ends_with_the_tokens_that_it_promised() {
     let claimed = run(&format!("{start}\nclaim all bob\nseason"));
     assert_eq!(claimed.claims()["all"].phase, Phase::Open);
 }
+
+/// The same pay for both answers, so that no judge leans to one of them, and all of it from the loser.
+#[test]
+fn a_judge_is_paid_the_same_whoever_is_right() {
+    let people = ["mal", "bob", "eve"].map(|who| format!("deposit {who} 10000\n")).concat();
+    for reward in [2, 19, 20, 21, 500] {
+        let start = format!("{people}judge judy\noffer w mal {reward} bob\nclaim w bob\ndispute w eve\n");
+        let right = run(&format!("{start}clear w judy\n{}", "day\n".repeat(WINDOW as usize)));
+        let wrong = run(&format!("{start}refute w judy"));
+        let sum = |ledger: &Ledger, who: &str| has(ledger, who).1;
+        assert_eq!((sum(&right, "judy"), sum(&wrong, "judy")), (fee(reward), fee(reward)));
+        assert_eq!(
+            (sum(&right, "eve"), sum(&wrong, "bob")),
+            (10000 - reward, 10000 - crate::bond(reward)),
+            "the losers"
+        );
+        assert_eq!(
+            (sum(&right, "bob"), sum(&wrong, "eve")),
+            (10000 + 2 * (reward - fee(reward)), 10000),
+            "the winners"
+        );
+    }
+    // Free tokens can end before there is a judgement.
+    let ended = run(
+        "grant eve 100\ndeposit mal 20\ndeposit bob 80\njudge judy\noffer w mal 20\nclaim w bob\ndispute w eve\nseason\nclear w judy",
+    );
+    assert_eq!((has(&ended, "judy"), has(&ended, "bob")), ((0, 0), (0, 0)));
+}
+
+/// Bob should know before he works that Mal could dispute it and nobody would decide.
+#[test]
+fn who_could_work_for_nothing_is_told() {
+    let start = "deposit mal 100\ndeposit bob 500\noffer w mal 20\n";
+    let told = |more: &str| {
+        let mut ledger = ledger();
+        format!("{start}{more}").lines().for_each(|line| ledger.add(0, line).unwrap());
+        crate::todo(&ledger, "bob").next().unwrap().1
+    };
+    for (more, is_told) in [("", true), ("judge bob\njudge mal", true), ("judge bob\njudge judy", false)] {
+        assert_eq!(told(more).contains("nobody could judge"), is_told, "{more}");
+    }
+}
