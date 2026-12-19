@@ -18,7 +18,7 @@ pub const TOOL: Tool<Ledger> = Tool {
         Question::new(
             "balance",
             "who",
-            "what somebody has, what they can withdraw, and what their claims hold; `balance WHO PLACE` goes on from there",
+            "what somebody has, what of it they can withdraw if not all, and what their claims hold; `balance WHO PLACE` goes on from there",
             balance,
         ),
         Question::new(
@@ -46,14 +46,19 @@ pub const TOOL: Tool<Ledger> = Tool {
     ],
 };
 
+/// Nothing for none, and a number unless some end with the season.
 fn show(purse: Purse) -> Value {
-    json!({"free": purse.free, "earned": purse.earned})
+    match purse {
+        Purse { free: 0, earned: 0 } => Value::Null,
+        Purse { free: 0, earned } => earned.into(),
+        Purse { free, earned } => json!({"free": free, "earned": (earned > 0).then_some(earned)}),
+    }
 }
 
-fn show_claim(ledger: &Ledger, id: &str, claim: &Claim) -> Value {
+fn show_claim(id: &str, claim: &Claim) -> Value {
     json!({
         "claim": id, "by": claim.by, "payer": claim.payer, "phase": if claim.is_doubted && claim.phase == Phase::Disputed { "doubted".into() } else { format!("{:?}", claim.phase).to_lowercase() },
-        "due_on_day": matches!(claim.phase, Phase::Open | Phase::Disputed).then(|| Ledger::due(claim)), "today": ledger.day,
+        "due_on_day": matches!(claim.phase, Phase::Open | Phase::Disputed).then(|| Ledger::due(claim)),
         "reward": show(claim.reward), "bond": show(claim.bond),
         "stake": show(claim.stake),
     })
@@ -62,7 +67,7 @@ fn show_claim(ledger: &Ledger, id: &str, claim: &Claim) -> Value {
 /// Some of the claims in a list, and how to ask for more.
 fn list(ledger: &Ledger, question: &str, list: &str, from: &str) -> Value {
     let mut rest = ledger.list(list, from);
-    let shown: Vec<Value> = rest.by_ref().take(SHOWN).map(|(_, id, claim)| show_claim(ledger, &id, &claim)).collect();
+    let shown: Vec<Value> = rest.by_ref().take(SHOWN).map(|(_, id, claim)| show_claim(&id, &claim)).collect();
     let more = rest.next().map(|(place, ..)| json!({"more": format!("{question} {place}")}));
     shown.into_iter().chain(more).collect()
 }
@@ -71,12 +76,15 @@ fn balance(ledger: &Ledger, argument: &str) -> Result<Value, String> {
     let (who, from) = argument.split_once(' ').unwrap_or((argument, ""));
     let purse = ledger.purse(&Place::Person(who.into()));
     let held = list(ledger, &format!("balance {who}"), &format!("of {who}"), from.trim());
-    Ok(json!({"who": who, "free": purse.free, "earned": purse.earned, "can_withdraw": purse.earned, "held": held}))
+    let can_withdraw = (purse.free > 0).then_some(purse.earned);
+    Ok(json!({"who": who, "has": purse.sum(), "can_withdraw": can_withdraw, "today": ledger.day, "held": held}))
 }
 
 fn claim(ledger: &Ledger, id: &str) -> Result<Value, String> {
     let claim = ledger.find(id).ok_or(format!("there is no claim {id}"))?;
-    Ok(show_claim(ledger, id, &claim))
+    let mut shown = show_claim(id, &claim);
+    shown["today"] = ledger.day.into();
+    Ok(shown)
 }
 
 /// Each of these events can be added as the document is now. What is about their own claims comes first, and then what
@@ -185,5 +193,5 @@ fn audit(ledger: &Ledger, _: &str) -> Result<Value, String> {
     }
     let adds_up = sums.iter().map(|(_, sum)| sum).sum::<u64>() == ledger.issued.sum();
     let places: Value = sums.into_iter().map(|(kind, sum)| (kind.to_string(), json!(sum))).collect();
-    Ok(json!({"issued": show(ledger.issued), "places": places, "adds_up": adds_up}))
+    Ok(json!({"issued": ledger.issued.sum(), "places": places, "adds_up": adds_up}))
 }

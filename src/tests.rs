@@ -1,7 +1,7 @@
 //! Attacks on the ledger.
 
 use lines::dice::rounds;
-use lines::{Document, Store, Text, Value};
+use lines::{Document, Store, Text, Value, json};
 
 use crate::ask::TOOL;
 use crate::ledger::{Ledger, Phase, Place, Purse, fee};
@@ -868,6 +868,20 @@ fn rules_in_words_judge_text() {
 }
 
 /// The longest rules about the longest content.
+#[test]
+fn answers_leave_out_what_is_not_there() {
+    let ledger = run("deposit ann 50\noffer a ann 20\nday");
+    let balance = ask(&ledger, "balance", "ann");
+    assert_eq!((&balance["has"], &balance["can_withdraw"], &balance["today"]), (&json!(30), &json!(null), &json!(1)));
+    let held = &balance["held"][0];
+    assert_eq!((&held["reward"], &held["bond"], &held["today"]), (&json!(20), &json!(null), &json!(null)));
+    assert_eq!(ask(&ledger, "claim", "a")["today"], 1);
+    let ledger = run("deposit ann 50\ngrant ann 5\noffer a ann 8\ngrant ann 2");
+    let balance = ask(&ledger, "balance", "ann");
+    assert_eq!((&balance["has"], &balance["can_withdraw"]), (&json!(49), &json!(47)));
+    assert_eq!(ask(&ledger, "claim", "a")["reward"], json!({"free": 5, "earned": 3}));
+}
+
 #[test]
 fn nothing_to_see_is_never_paid() {
     for nothing in ["", " ", "\n\t", "\0", "\u{200b}", "\u{feff} \u{ad}", "\u{3164}\u{2800}"] {
