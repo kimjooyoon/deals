@@ -413,12 +413,12 @@ impl Ledger {
                 change.claim = Some((id.into(), claim));
             }
             ["prove", id, who, content] => {
+                if self.find(id).is_some_and(|claim| claim.proof.is_empty()) {
+                    return Err(format!("{id} has no hash, so people have to judge it: claim it"));
+                }
                 let mut claim = self.claim(id, Phase::Offered)?;
                 if who == claim.payer || !claim.by.is_empty() && claim.by != who {
                     return Err(format!("{id} isn't for {who} to prove"));
-                }
-                if claim.proof.is_empty() {
-                    return Err(format!("{id} has no hash, so people have to judge it: claim it"));
                 }
                 if !self.is_right(&claim.proof, &check::bytes(content)?)? {
                     let wanted = self.rules(&claim.proof).unwrap_or(claim.proof.to_string());
