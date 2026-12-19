@@ -11,6 +11,7 @@ members = ["tools"]
 
 [dependencies]
 lines = { git = "https://github.com/kimjooyoon/lines" }
+serde = { version = "1.0.230", features = ["derive"] }
 
 [profile.release]
 overflow-checks = true

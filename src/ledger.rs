@@ -27,12 +27,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use lines::{Signer, Text};
+use lines::{Part, Signer, Text, Whole};
+use serde::{Deserialize, Serialize};
 
 use crate::rules::{BOND_MULTIPLE, FEE_PERCENT, JUDGE_WINDOW, WINDOW};
 
 /// Free tokens, and the others.
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Purse {
     pub free: u64,
     pub earned: u64,
@@ -53,7 +54,7 @@ impl Purse {
 }
 
 /// Where tokens can be.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Place {
     Person(String),
     /// What the payer of this claim has set aside for it.
@@ -67,7 +68,7 @@ pub enum Place {
     Withdrawn,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum Phase {
     Offered,
     Cancelled,
@@ -78,7 +79,7 @@ pub enum Phase {
     Lapsed,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Claim {
     /// As long as it is only offered: the only one who can claim it, if that isn't anybody.
     pub by: String,
@@ -94,12 +95,26 @@ pub struct Claim {
 #[derive(Default)]
 pub struct Ledger {
     text: Option<Text>,
+    state: Whole<State>,
+}
+
+/// What follows from the events.
+#[derive(Default, Serialize, Deserialize)]
+pub struct State {
     pub day: u64,
     /// All tokens that ever came in.
     pub issued: Purse,
     pub places: BTreeMap<Place, Purse>,
     pub judges: BTreeSet<String>,
     pub claims: BTreeMap<String, Claim>,
+}
+
+impl std::ops::Deref for Ledger {
+    type Target = State;
+
+    fn deref(&self) -> &State {
+        &self.state
+    }
 }
 
 /// What an event does.
@@ -303,6 +318,10 @@ impl lines::Document for Ledger {
         self.change(line).map(|_| ())
     }
 
+    fn parts(&mut self) -> Vec<&mut dyn Part> {
+        vec![&mut self.state]
+    }
+
     fn signer<'a>(&self, line: &'a str) -> Signer<'a> {
         match words(line)[..] {
             ["settle" | "lapse", ..] | [] => Signer::Nobody,
@@ -314,21 +333,22 @@ impl lines::Document for Ledger {
 
     fn add(&mut self, _: u64, line: &str) -> Result<(), String> {
         let change = self.change(line)?;
+        let state = &mut *self.state;
         if let Some((place, purse)) = change.issued {
-            add(&mut self.issued, purse);
-            add(self.places.entry(place).or_default(), purse);
+            add(&mut state.issued, purse);
+            add(state.places.entry(place).or_default(), purse);
         }
         for (from, to, part) in change.moves {
-            let purse = self.places.entry(from.clone()).or_default();
+            let purse = state.places.entry(from.clone()).or_default();
             *purse = Purse { free: purse.free - part.free, earned: purse.earned - part.earned };
             if purse.sum() == 0 {
-                self.places.remove(&from);
+                state.places.remove(&from);
             }
-            add(self.places.entry(to).or_default(), part);
+            add(state.places.entry(to).or_default(), part);
         }
-        self.claims.extend(change.claim);
-        self.judges.extend(change.judge);
-        self.day += u64::from(change.day);
+        state.claims.extend(change.claim);
+        state.judges.extend(change.judge);
+        state.day += u64::from(change.day);
         Ok(())
     }
 }
