@@ -15,10 +15,17 @@ fn ledger() -> Ledger {
     Ledger::new(Text::Memory(String::new()))
 }
 
+/// Adds a line as a store does it before a question.
+fn add(ledger: &mut Ledger, line: &str) -> Result<(), String> {
+    ledger.add(0, line)?;
+    ledger.settle();
+    Ok(())
+}
+
 fn run(text: &str) -> Ledger {
     let mut ledger = ledger();
-    _ = ["judge carl", "deposit dan 1000"].map(|line| ledger.add(0, line).unwrap());
-    text.lines().for_each(|line| ledger.add(0, line.trim()).unwrap_or_else(|e| panic!("{line}: {e}")));
+    _ = ["judge carl", "deposit dan 1000"].map(|line| add(&mut ledger, line).unwrap());
+    text.lines().for_each(|line| add(&mut ledger, line.trim()).unwrap_or_else(|e| panic!("{line}: {e}")));
     ledger
 }
 
@@ -49,7 +56,7 @@ fn no_order_of_events_makes_tokens_or_pays_early() {
     let [proved, paid, refuted, lapsed, ended] = rounds(20_000, |round, dice| {
         let [mut proved, mut paid, mut refuted, mut lapsed, mut ended] = [0; 5];
         let mut ledger = ledger();
-        _ = ["judge u3", "judge u4"].map(|line| ledger.add(0, line).unwrap());
+        _ = ["judge u3", "judge u4"].map(|line| add(&mut ledger, line).unwrap());
         // The day on which each claim was last made or cleared, kept apart from the ledger's own.
         let (mut started, mut today) = ([0; 200], 0);
         for _ in 0..120 {
@@ -133,7 +140,11 @@ fn no_order_of_events_makes_tokens_or_pays_early() {
             assert_eq!(sum(|p| p.earned), ledger.issued.earned, "{line}");
             assert_eq!(ledger.purse(&Place::Withdrawn).free, 0);
             if round % 20 == 0 {
-                lists_are_right(&ledger, &line);
+                // (after one event or after many, as a store does it)
+                if dice.roll(4) == 0 {
+                    ledger.settle();
+                    lists_are_right(&ledger, &line);
+                }
             }
             for (id, claim) in &ledger.claims() {
                 let places = [Place::Reward, Place::Bond, Place::Stake].map(|place| place(id.clone()));
@@ -219,7 +230,7 @@ fn nobody_is_made_to_pay() {
     for line in ["claim c bob", "claim d ann", "cancel c ann", "dispute c dan", "refute c dan"] {
         refused(&ledger, line);
     }
-    ledger.add(0, "cancel c bob").unwrap();
+    add(&mut ledger, "cancel c bob").unwrap();
     assert_eq!((has(&ledger, "ann"), has(&ledger, "bob")), ((0, 500), (0, 500)));
     refused(&ledger, "claim c ann");
 }
@@ -256,7 +267,7 @@ fn nothing_is_held_for_ever() {
 fn an_offer_can_be_for_one_only() {
     let mut ledger = run("deposit ann 500\ndeposit eve 500\ndeposit bob 500\noffer c bob 100 ann");
     _ = ["claim c eve", "offer d bob 5 bob", "offer d bob 5 ann eve"].map(|line| refused(&ledger, line));
-    ledger.add(0, "claim c ann").unwrap();
+    add(&mut ledger, "claim c ann").unwrap();
 }
 
 #[test]
@@ -276,7 +287,7 @@ fn records_tell_each_purchase_once() {
     assert_eq!(ask(&ledger, "records", "bob").as_str().unwrap().lines().count(), 1, "the day isn't over");
     format!("day\n{}dispute n.q dan\nrefute n.q carl\nday", deal("n.q"))
         .lines()
-        .for_each(|l| ledger.add(0, l).unwrap());
+        .for_each(|l| add(&mut ledger, l).unwrap());
     let lines = |argument: &str| -> Vec<String> {
         ask(&ledger, "records", argument).as_str().unwrap().lines().skip(1).map(String::from).collect()
     };
@@ -607,14 +618,14 @@ fn what_is_over_is_known_for_ever() {
 #[test]
 fn many_offers_hide_nothing() {
     let mut ledger = Ledger::default();
-    let mut add = |line: &str| ledger.add(0, line).unwrap();
-    add("deposit mal 1000");
-    add("deposit ann 1000");
-    (0..120).for_each(|n| add(&format!("offer a{n:03} mal 2")));
-    add("offer z ann 100");
+    let mut put = |line: &str| add(&mut ledger, line).unwrap();
+    put("deposit mal 1000");
+    put("deposit ann 1000");
+    (0..120).for_each(|n| put(&format!("offer a{n:03} mal 2")));
+    put("offer z ann 100");
     let Value::Array(events) = ask(&ledger, "todo", "bob") else { panic!() };
     assert!(events.is_empty(), "bob can't pay a bond");
-    ledger.add(0, "deposit bob 1000").unwrap();
+    add(&mut ledger, "deposit bob 1000").unwrap();
     let Value::Array(events) = ask(&ledger, "todo", "bob") else { panic!() };
     assert!(events.len() == 50 && events[0]["do"] == "claim z bob");
     // (each answer says how to go on, and all of them together have each offer once)
@@ -678,7 +689,7 @@ fn nothing_that_can_be_done_is_left_out() {
     let (mut dice, mut seen) = (lines::dice::Dice(5), std::collections::BTreeSet::new());
     for _ in 0..1500 {
         let mut ledger = ledger();
-        _ = ["judge u3", "judge u4"].map(|line| ledger.add(0, line).unwrap());
+        _ = ["judge u3", "judge u4"].map(|line| add(&mut ledger, line).unwrap());
         for _ in 0..80 {
             let (a, b, c, n) = (dice.roll(5), dice.roll(5), dice.roll(6), 2 + dice.roll(20));
             let line = match dice.roll(12) {
@@ -690,7 +701,7 @@ fn nothing_that_can_be_done_is_left_out() {
                 7 => format!("{} c{c} u{a}", ["clear", "refute", "cancel"][dice.roll(3) as usize]),
                 _ => "day".into(),
             };
-            _ = ledger.add(0, &line);
+            _ = add(&mut ledger, &line);
         }
         for who in ["u0", "u1", "u2", "u3", "u4"] {
             let said: Vec<String> = crate::todo(&ledger, who).map(|(event, _)| event).collect();
@@ -863,7 +874,7 @@ fn who_could_work_for_nothing_is_told() {
     let start = "deposit mal 100\ndeposit bob 500\noffer w mal 20\n";
     let told = |more: &str| {
         let mut ledger = ledger();
-        format!("{start}{more}").lines().for_each(|line| ledger.add(0, line).unwrap());
+        format!("{start}{more}").lines().for_each(|line| add(&mut ledger, line).unwrap());
         crate::todo(&ledger, "bob").next().unwrap().1
     };
     for (more, is_told) in [("", true), ("judge bob\njudge mal", true), ("judge bob\njudge judy", false)] {

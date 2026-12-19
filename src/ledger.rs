@@ -6,7 +6,7 @@
 //! Every event only moves tokens from one place to another, so that none appear or vanish.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use lines::events::{self, By, Event};
 use lines::{Log, Map, Part, Signer, Text, Whole};
@@ -103,8 +103,11 @@ pub struct Ledger {
     places: Map<Purse>,
     /// The claims that aren't over.
     open: Map<Claim>,
-    /// In which lists those are, see [`Claim::lists`].
+    /// In which lists those are, see [`Claim::lists`], and when they are due.
     lists: Map<()>,
+    /// The claims that changed since the lists were right, with the places in them that they had then. Most claims are
+    /// over before anybody asks for a list.
+    changed: HashMap<String, Vec<String>>,
     /// The claims that are over, by their payers, and by what their names start with.
     over: Log<Claim>,
 }
@@ -166,6 +169,7 @@ impl Ledger {
 
     /// The claims in a list, from a place in it on, each with its place.
     pub fn list<'a>(&'a self, list: &str, from: &str) -> impl Iterator<Item = (String, String, Claim)> + use<'a> {
+        debug_assert!(list == "due" || self.changed.is_empty(), "the lists are behind: settle first");
         let list = format!("{list} ");
         let start = list.len();
         let there = self.lists.from(&format!("{list}{from}")).take_while(move |(key, ())| key.starts_with(&list));
@@ -458,6 +462,14 @@ impl lines::Document for Ledger {
         self.change(line).map(|_| ())
     }
 
+    fn settle(&mut self) {
+        for (id, before) in std::mem::take(&mut self.changed) {
+            let after = self.open.get(&id).map_or(Vec::new(), |claim| claim.lists(&id));
+            before.iter().filter(|place| !after.contains(place)).for_each(|place| self.lists.remove(place));
+            after.into_iter().filter(|place| !before.contains(place)).for_each(|place| self.lists.insert(place, ()));
+        }
+    }
+
     fn parts(&mut self) -> Vec<&mut dyn Part> {
         let mut parts = self.over.parts();
         parts.extend(self.places.parts());
@@ -484,6 +496,7 @@ impl lines::Document for Ledger {
         let ended: Vec<_> = if is_day {
             self.list("due", "").take_while(|(.., claim)| Ledger::due(claim) <= self.day).collect()
         } else if is_season {
+            self.settle();
             self.list("offers", "").filter(|(.., claim)| claim.reward.sum() < claim.amount).collect()
         } else {
             Vec::new()
@@ -505,10 +518,18 @@ impl Ledger {
             self.put(&to, &mut change.claim, |purse| add(purse, part));
         }
         if let Some((id, claim)) = change.claim {
-            let before = self.open.get(&id).map_or(Vec::new(), |claim| claim.lists(&id));
-            let after = if claim.phase.is_over() { Vec::new() } else { claim.lists(&id) };
-            before.iter().filter(|place| !after.contains(place)).for_each(|place| self.lists.remove(place));
-            after.into_iter().filter(|place| !before.contains(place)).for_each(|place| self.lists.insert(place, ()));
+            let before = self.open.get(&id);
+            // (every day asks for these)
+            let (was_due, is_due) = (before.as_ref().and_then(|claim| claim.due(&id)), claim.due(&id));
+            if was_due != is_due {
+                was_due.into_iter().for_each(|place| self.lists.remove(&place));
+                is_due.into_iter().for_each(|place| self.lists.insert(place, ()));
+            }
+            let lists = || before.map_or(Vec::new(), |claim| claim.lists(&id));
+            let places = self.changed.entry(id.clone()).or_insert_with(lists);
+            if places.is_empty() && claim.phase.is_over() {
+                self.changed.remove(&id);
+            }
             if claim.phase.is_over() {
                 self.open.remove(&id);
                 self.over.push(&id, [&claim.payer, first(&id)], &claim)?;
@@ -574,7 +595,13 @@ impl Claim {
         }
     }
 
-    /// The lists that an open claim is in, with its place in each: first what it is sorted by, and then its name. So a
+    /// Its place in the list of what ends by itself.
+    fn due(&self, id: &str) -> Option<String> {
+        let is_due = matches!(self.phase, Phase::Open | Phase::Disputed);
+        is_due.then(|| format!("due {:010} {id}", Ledger::due(self)))
+    }
+
+    /// The other lists that an open claim is in, with its place in each: first what it is sorted by, and then its name. So a
     /// question reads only the claims that it is about.
     fn lists(&self, id: &str) -> Vec<String> {
         // (who pays may be the one who disputes it; that is the same list)
@@ -589,12 +616,8 @@ impl Claim {
                 ("", _) => push(&["proof", dear]),
                 (by, _) => push(&["for", by, dear]),
             }
-        } else {
-            let due = format!("{:010}", Ledger::due(self));
-            push(&["due", &due]);
-            if self.phase == Phase::Disputed {
-                push(&["disputes", &due]);
-            }
+        } else if self.phase == Phase::Disputed {
+            push(&["disputes", &format!("{:010}", Ledger::due(self))]);
         }
         lists
     }
