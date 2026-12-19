@@ -390,3 +390,88 @@ fn what_can_be_proved_needs_no_bond_no_judge_and_no_wait() {
     let ended = run(&format!("grant ann 100\noffer o ann 20 bob {abc}\nseason"));
     refused(&ended, "prove o bob 616263");
 }
+
+/// A program for `check`, in hexadecimal digits, and its name.
+fn program(body: &str) -> (String, String) {
+    let module = wat::parse_str(format!("(module {body})")).unwrap();
+    (format!("check {}", hex(&module)), format!("check-{}", sha(&module)))
+}
+
+/// Wants two numbers of 8 bytes, both larger than 1, whose product is 1000036000099.
+const FACTORS: &str = r#"(memory (export "memory") 1)
+    (func (export "check") (param $at i32) (param $length i32) (result i32)
+        (if (i32.ne (local.get $length) (i32.const 16)) (then (return (i32.const 0))))
+        (i32.and
+            (i32.and
+                (i64.gt_u (i64.load (local.get $at)) (i64.const 1))
+                (i64.gt_u (i64.load offset=8 (local.get $at)) (i64.const 1)))
+            (i32.and
+                (i64.lt_u (i64.load (local.get $at)) (i64.const 1000036000099))
+                (i64.eq (i64.mul (i64.load (local.get $at)) (i64.load offset=8 (local.get $at)))
+                    (i64.const 1000036000099)))))"#;
+
+#[test]
+fn a_program_can_judge_what_nobody_knew_before() {
+    let (check, name) = program(FACTORS);
+    let start = format!("{check}\ndeposit ann 100\noffer o ann 20 bob {name}");
+    let offered = run(&start);
+    let answer = |a: u64, b: u64| hex(&[a.to_le_bytes(), b.to_le_bytes()].concat());
+    for (a, b) in [(1, 1000036000099), (1000036000099, 1), (3, 7), (0, 0)] {
+        refused(&offered, &format!("prove o bob {}", answer(a, b)));
+    }
+    refused(&offered, "prove o bob 00");
+    refused(&offered, &format!("prove o eve {}", answer(1000003, 1000033)));
+    let paid = run(&format!("{start}\nprove o bob {}", answer(1000003, 1000033)));
+    assert_eq!((has(&paid, "ann"), has(&paid, "bob")), ((0, 80), (0, 19)));
+    refused(&run("deposit ann 100"), &format!("offer o ann 20 bob {name}"));
+    refused(&offered, &format!("offer q ann 20 {}", name.replace("check-", "check-0")));
+}
+
+#[test]
+fn a_program_can_do_nothing_but_judge() {
+    let memory = r#"(memory (export "memory") 1)"#;
+    let check = |body: &str| format!(r#"(func (export "check") (param i32 i32) (result i32) {body})"#);
+    let yes = check("(i32.const 1)");
+    // These can't be added at all.
+    for body in [
+        yes.clone(),
+        memory.into(),
+        format!(r#"(import "env" "clock" (func)) {memory} {yes}"#),
+        format!(r#"{memory} (func (export "check") (param i64) (result i32) (i32.const 1))"#),
+        format!(r#"(memory (export "memory") 5000) {yes}"#),
+        format!(r#"{memory} (func $loop (loop (br 0))) (start $loop) {yes}"#),
+        format!(r#"{memory} (func $trap unreachable) (start $trap) {yes}"#),
+        format!(r#"{memory} (table 100000 funcref) {yes}"#),
+        format!("{memory} {}", check("(drop (f64.add (f64.const 1) (f64.const 2))) (i32.const 1)")),
+    ] {
+        refused(&ledger(), &program(&body).0);
+    }
+    for wrong in ["check", "check 00", "check xx", "check 0061736d01000000"] {
+        refused(&ledger(), wrong);
+    }
+    // These can, and accept nothing.
+    let time = std::time::Instant::now();
+    for body in [
+        "(loop (br 0)) (i32.const 1)",
+        "unreachable",
+        "(i32.const 2)",
+        "(i32.const -1)",
+        "(i32.load (i32.const 99999999))",
+        "(drop (memory.grow (i32.const 9999))) (i32.const 0)",
+        "(loop (drop (memory.grow (i32.const 1))) (br 0)) (i32.const 1)",
+        "(call 0 (i32.const 0) (i32.const 0))",
+        "(loop (memory.fill (i32.const 0) (i32.const 1) (i32.const 65536)) (br 0)) (i32.const 1)",
+    ] {
+        let (check, name) = program(&format!("{memory} {}", check(body)));
+        let offered = run(&format!("{check}\ndeposit ann 100\noffer o ann 20 bob {name}"));
+        refused(&offered, "prove o bob 61");
+        assert_eq!(has(&offered, "bob"), (0, 0));
+    }
+    assert!(time.elapsed().as_secs() < 5, "{:?}", time.elapsed());
+    // What one program writes isn't there for the next one.
+    let once = "(if (i32.load (i32.const 0)) (then (return (i32.const 0)))) (i32.store (i32.const 0) (i32.const 1)) (i32.const 1)";
+    let (program, name) = program(&format!("{memory} {}", check(once)));
+    run(&format!(
+        "{program}\ndeposit ann 100\noffer o ann 20 bob {name}\noffer p ann 20 bob {name}\nprove o bob 61\nprove p bob 61"
+    ));
+}

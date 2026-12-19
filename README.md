@@ -20,7 +20,7 @@ clear report dave
 - Events only move tokens, and free ones stay free: [`a_move_keeps_free`](spec/antt/src/Deals.antt), [`a_move_keeps_earned`](spec/antt/src/Deals.antt). At the end of a season all free tokens end, also those in an offer.
 - The fee is 5%, rounded up, so splitting saves nothing: [`splitting_saves_nothing`](spec/antt/src/Deals.antt).
 - A claim needs an offer and a bond of 4 times the reward. It is paid after 7 days without a dispute, and can't be disputed any more. If refuted, the bond goes to the payer.
-- An offer of a hash, like `offer file ann 50 bob sha256-HASH`, needs none of that: `prove file bob HEX` gives the content, of at most 4,096 bytes, and is paid at once. The content can be read by all and stays, so nothing personal.
+- An offer of a hash, like `offer file ann 50 bob sha256-HASH`, needs none of that: `prove file bob HEX` gives the content, of at most 4,096 bytes, and is paid at once. The content can be read by all and stays, so nothing personal. Where nobody knows the content before, `check-HASH` names a program instead that tells whether it is right, added as `check HEX`: a WebAssembly module of at most 4,096 bytes that sees only the content, and stops after 5,000,000 steps ([src/check.rs](src/check.rs)).
 - A dispute costs a stake as large as the reward, which goes to the claimer if the dispute is wrong. Only a judge who has no part in it decides. Without a decision in 14 days, all get back what they put in.
 - In a signed document (`deals FILE key bank`) people sign their own events, and only the first key grants, deposits, sets the day and names judges. It has to be trusted with these, and to refuse one person with several names.
 

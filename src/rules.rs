@@ -14,3 +14,9 @@ pub const BOND_MULTIPLE: u64 = 4;
 
 /// The most bytes that a proof can have. They stay in the document for ever.
 pub const PROOF_BYTES: u64 = 4096;
+
+/// The most that a program may compute to check a proof, in steps of its interpreter.
+pub const CHECK_STEPS: u64 = 5000000;
+
+/// The most memory that it may have, in pages of 64 KiB.
+pub const CHECK_PAGES: u64 = 64;

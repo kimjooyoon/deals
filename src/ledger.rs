@@ -8,6 +8,8 @@
 //! offer NAME WHO N         sets a reward aside for some work
 //! offer NAME WHO N WHO     the same, but only the second one can claim it
 //! offer .. sha256-HASH     the content with this hash is wanted: no bond, no days to wait, and nobody judges
+//! check HEX                a program that can tell whether content is right, see `check.rs`
+//! offer .. check-HASH      content is wanted that the program with this hash accepts
 //! prove NAME WHO HEX       gives that content, for all to read, and is paid at once
 //! cancel NAME WHO          takes back an offer that nobody has claimed
 //! claim NAME WHO           says that the work is done, and sets a bond aside
@@ -31,9 +33,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use lines::{Part, Signer, Text, Whole};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
-use crate::rules::{BOND_MULTIPLE, FEE_PERCENT, JUDGE_WINDOW, PROOF_BYTES, WINDOW};
+use crate::check;
+use crate::rules::{BOND_MULTIPLE, FEE_PERCENT, JUDGE_WINDOW, WINDOW};
 
 /// Free tokens, and the others.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -92,7 +94,8 @@ pub struct Claim {
     /// The reward that was offered, or once it is paid, what was left of it.
     pub amount: u64,
     pub disputed_by: String,
-    /// The hash of what is wanted, if the ledger can see by itself whether it came.
+    /// What tells whether the right content came, if the ledger can see that by itself: `sha256-HASH`, the hash of the
+    /// content, or `check-HASH`, that of a program.
     pub proof: String,
     pub phase: Phase,
     /// The day on which its window started, or that of the judges, or on which it ended.
@@ -114,6 +117,8 @@ pub struct State {
     pub places: BTreeMap<Place, Purse>,
     pub judges: BTreeSet<String>,
     pub claims: BTreeMap<String, Claim>,
+    /// The programs that can check content, in hexadecimal digits, by their hashes.
+    pub checks: BTreeMap<String, String>,
 }
 
 impl std::ops::Deref for Ledger {
@@ -131,6 +136,8 @@ struct Change {
     moves: Vec<(Place, Place, Purse)>,
     claim: Option<(String, Claim)>,
     judge: Option<String>,
+    /// The hash of a program, and the program.
+    check: Option<(String, String)>,
     day: bool,
 }
 
@@ -177,7 +184,7 @@ impl Ledger {
             }
             ["offer", id, payer, n, ref rest @ ..] if rest.len() < 3 => {
                 let (proof, by) = match rest.split_last() {
-                    Some((last, by)) if proof(last).is_some() => (proof(last).unwrap_or_default(), by),
+                    Some((last, by)) if is_proof(last) => (self.proof(last)?, by),
                     _ => ("", rest),
                 };
                 if by.len() > 1 {
@@ -241,8 +248,8 @@ impl Ledger {
                 if claim.proof.is_empty() {
                     return Err(format!("{id} has no hash, so people have to judge it: claim it"));
                 }
-                if hash(content)? != claim.proof {
-                    return Err(format!("this isn't what {id} wants"));
+                if !self.is_right(&claim.proof, &check::bytes(content)?)? {
+                    return Err(format!("this isn't what {id} wants, which is {}", claim.proof));
                 }
                 let reward = self.purse(&Place::Reward(id.into()));
                 if reward.sum() < claim.amount {
@@ -251,6 +258,11 @@ impl Ledger {
                 (claim.by, claim.phase, claim.since) = (who.into(), Phase::Paid, self.day);
                 change.moves = hand_over(Place::Reward(id.into()), who, reward).into();
                 change.claim = Some((id.into(), claim));
+            }
+            ["check", program] => {
+                let bytes = check::bytes(program)?;
+                check::start(&bytes)?;
+                change.check = Some((check::hash(&bytes), program.into()));
             }
             ["judge", who] => change.judge = Some(name(who)?.into()),
             [event @ ("dispute" | "clear" | "refute"), id, who] => {
@@ -334,6 +346,29 @@ impl Ledger {
         Ok(change)
     }
 
+    /// The same word, if it can tell what is right.
+    pub fn proof<'a>(&self, word: &'a str) -> Result<&'a str, String> {
+        let is_hex = |c: u8| c.is_ascii_digit() || (b'a'..=b'f').contains(&c);
+        match word.split_once('-') {
+            Some((_, hash)) if hash.len() != 64 || !hash.bytes().all(is_hex) => {
+                Err(format!("{word} has no hash: 64 of 0-9 and a-f"))
+            }
+            Some(("sha256", _)) => Ok(word),
+            Some(("check", hash)) if self.checks.contains_key(hash) => Ok(word),
+            _ => Err(format!("the program of {word} isn't here: add `check HEX`")),
+        }
+    }
+
+    fn is_right(&self, proof: &str, content: &[u8]) -> Result<bool, String> {
+        match proof.split_once('-') {
+            Some(("check", hash)) => {
+                let program = self.checks.get(hash).ok_or("the program is gone")?;
+                check::start(&check::bytes(program)?)?.accepts(content)
+            }
+            _ => Ok(proof == format!("sha256-{}", check::hash(content))),
+        }
+    }
+
     /// The claim, if it is in this phase.
     fn claim(&self, id: &str, wanted: Phase) -> Result<Claim, String> {
         let claim = self.claims.get(id).ok_or(format!("there is no claim {id}"))?;
@@ -374,7 +409,7 @@ impl lines::Document for Ledger {
 
     fn signer<'a>(&self, line: &'a str) -> Signer<'a> {
         match words(line)[..] {
-            ["settle" | "lapse", ..] | [] => Signer::Nobody,
+            ["settle" | "lapse" | "check", ..] | [] => Signer::Nobody,
             ["pay" | "withdraw", who, ..] => Signer::Name(who),
             ["offer" | "cancel" | "claim" | "dispute" | "clear" | "refute" | "prove", _, who, ..] => Signer::Name(who),
             _ => Signer::Admin,
@@ -398,6 +433,7 @@ impl lines::Document for Ledger {
         }
         state.claims.extend(change.claim);
         state.judges.extend(change.judge);
+        state.checks.extend(change.check);
         state.day += u64::from(change.day);
         Ok(())
     }
@@ -407,29 +443,16 @@ fn words(line: &str) -> Vec<&str> {
     line.split('#').next().unwrap_or("").split_whitespace().collect()
 }
 
-pub const EVENTS: &str = "grant WHO N, deposit WHO N, pay FROM TO N, withdraw WHO N, offer NAME PAYER N [WHO] [sha256-HASH], cancel NAME PAYER, claim NAME WHO, prove NAME WHO HEX, judge WHO, dispute NAME WHO, clear NAME JUDGE, refute NAME JUDGE, settle NAME, lapse NAME, day, or season";
+pub const EVENTS: &str = "grant WHO N, deposit WHO N, pay FROM TO N, withdraw WHO N, offer NAME PAYER N [WHO] [sha256-HASH or check-HASH], cancel NAME PAYER, claim NAME WHO, check HEX, prove NAME WHO HEX, judge WHO, dispute NAME WHO, clear NAME JUDGE, refute NAME JUDGE, settle NAME, lapse NAME, day, or season";
 
 /// The fee on this many tokens. It is rounded up, or else many small payments would cost nothing.
 pub fn fee(amount: u64) -> u64 {
     (amount * FEE_PERCENT).div_ceil(100)
 }
 
-/// The hash in a word like `sha256-HASH`.
-pub fn proof(word: &str) -> Option<&str> {
-    let is_hex = |c: u8| c.is_ascii_digit() || (b'a'..=b'f').contains(&c);
-    word.strip_prefix("sha256-").filter(|hash| hash.len() == 64 && hash.bytes().all(is_hex))
-}
-
-/// The hash of the bytes that these hexadecimal digits stand for.
-fn hash(content: &str) -> Result<String, String> {
-    if content.len() > 2 * PROOF_BYTES as usize {
-        return Err(format!("a proof has at most {PROOF_BYTES} bytes"));
-    }
-    let digit = |c: &u8| (*c as char).to_digit(16).map(|digit| digit as u8);
-    let byte = |pair: &[u8]| Some(digit(pair.first()?)? << 4 | digit(pair.get(1)?)?);
-    let bytes: Option<Vec<u8>> = content.as_bytes().chunks(2).map(byte).collect();
-    let bytes = bytes.ok_or("a proof is written in hexadecimal digits, two for each byte")?;
-    Ok(Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect())
+/// Is this word meant to say what is wanted? It may be a wrong one.
+pub fn is_proof(word: &str) -> bool {
+    word.starts_with("sha256-") || word.starts_with("check-")
 }
 
 /// The smallest reward of which something is left after the fee.

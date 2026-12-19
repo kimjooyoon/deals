@@ -24,6 +24,14 @@ bond_multiple = 4
 abbrev pub proof_bytes : ℕ
 proof_bytes = 4096
 
+-- The most that a program may compute to check a proof, in steps of its interpreter.
+abbrev pub check_steps : ℕ
+check_steps = 5000000
+
+-- The most memory that it may have, in pages of 64 KiB.
+abbrev pub check_pages : ℕ
+check_pages = 64
+
 -- The fee, rounded up.
 abbrev pub fee : ℕ → ℕ
 fee n = (n * 5 + 99) / 100

@@ -13,6 +13,11 @@ members = ["tools"]
 lines = { git = "https://github.com/kimjooyoon/lines" }
 serde = { version = "1.0.230", features = ["derive"] }
 sha2 = "0.11"
+# (exactly this one, since what a program may compute is counted by it)
+wasmi = { version = "=2.0.6", default-features = false, features = ["std", "validate", "stable", "auto-dispatch"] }
+
+[dev-dependencies]
+wat = "1"
 
 [profile.release]
 overflow-checks = true
