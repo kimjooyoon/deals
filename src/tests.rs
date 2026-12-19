@@ -442,6 +442,8 @@ fn a_program_can_do_nothing_but_judge() {
         format!(r#"{memory} (func $loop (loop (br 0))) (start $loop) {yes}"#),
         format!(r#"{memory} (func $trap unreachable) (start $trap) {yes}"#),
         format!(r#"{memory} (table 100000 funcref) {yes}"#),
+        format!("{memory} {} {yes}", "(memory 64)".repeat(200)),
+        format!("{memory} {} {yes}", "(table 1000 funcref)".repeat(200)),
         format!("{memory} {}", check("(drop (f64.add (f64.const 1) (f64.const 2))) (i32.const 1)")),
     ] {
         refused(&ledger(), &program(&body).0);
@@ -474,4 +476,86 @@ fn a_program_can_do_nothing_but_judge() {
     run(&format!(
         "{program}\ndeposit ann 100\noffer o ann 20 bob {name}\noffer p ann 20 bob {name}\nprove o bob 61\nprove p bob 61"
     ));
+}
+
+/// Wants code for the whole part of a square root, and tries it with 50 numbers that it takes from the bytes of the code.
+const ROOT: &str = r#"(import "content" "run" (func $run (param i64) (result i64)))
+    (memory (export "memory") 1)
+    (func (export "check") (param $at i32) (param $length i32) (result i32)
+        (local $i i32) (local $x i64) (local $root i64)
+        (local.set $x (i64.const 0xcbf29ce484222325))
+        (loop $next
+            (local.set $x (i64.mul (i64.const 0x100000001b3)
+                (i64.xor (local.get $x) (i64.load8_u (i32.add (local.get $at) (local.get $i))))))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br_if $next (i32.lt_u (local.get $i) (local.get $length))))
+        (local.set $i (i32.const 50))
+        (loop $try
+            (local.set $x (i64.add (i64.mul (local.get $x) (i64.const 6364136223846793005)) (i64.const 1442695040888963407)))
+            (local.set $root (call $run (i64.shr_u (local.get $x) (i64.const 24))))
+            (if (i64.gt_u (local.get $root) (i64.const 1048575)) (then (return (i32.const 0))))
+            (if (i64.gt_u (i64.mul (local.get $root) (local.get $root)) (i64.shr_u (local.get $x) (i64.const 24)))
+                (then (return (i32.const 0))))
+            (local.set $root (i64.add (local.get $root) (i64.const 1)))
+            (if (i64.le_u (i64.mul (local.get $root) (local.get $root)) (i64.shr_u (local.get $x) (i64.const 24)))
+                (then (return (i32.const 0))))
+            (local.set $i (i32.sub (local.get $i) (i32.const 1)))
+            (br_if $try (local.get $i)))
+        (i32.const 1))"#;
+
+/// Bit by bit, from the highest one.
+const RIGHT: &str = r#"(func (export "run") (param $x i64) (result i64) (local $bit i64) (local $root i64)
+    (local.set $bit (i64.const 524288))
+    (loop $next
+        (local.set $root (i64.add (local.get $root) (local.get $bit)))
+        (if (i64.gt_u (i64.mul (local.get $root) (local.get $root)) (local.get $x))
+            (then (local.set $root (i64.sub (local.get $root) (local.get $bit)))))
+        (local.set $bit (i64.shr_u (local.get $bit) (i64.const 1)))
+        (br_if $next (i64.ne (local.get $bit) (i64.const 0))))
+    (local.get $root))"#;
+
+#[test]
+fn code_is_paid_for_if_it_works() {
+    let (check, name) = program(ROOT);
+    let start = format!("{check}\ndeposit ann 100\noffer o ann 20 bob {name}\noffer p ann 20 bob");
+    let offered = run(&start);
+    let code = |body: &str| hex(&wat::parse_str(format!("(module {body})")).unwrap());
+    let right = code(RIGHT);
+    let run_ = |body: &str| format!(r#"(func (export "run") (param i64) (result i64) {body})"#);
+    let wrongs = [
+        run_("(i64.const 1000)"),
+        // One too many, and one that forgets the lowest bit.
+        RIGHT
+            .replace("(local.get $root))\"", "")
+            .replace("    (local.get $root))", "    (i64.add (local.get $root) (i64.const 1)))"),
+        RIGHT.replace(
+            "(br_if $next (i64.ne (local.get $bit) (i64.const 0)))",
+            "(br_if $next (i64.gt_u (local.get $bit) (i64.const 1)))",
+        ),
+        run_("(loop (br 0)) (i64.const 1)"),
+        run_("unreachable"),
+        run_("(call 0 (local.get 0))"),
+        // It gets nothing from outside, and not the program that tries it.
+        format!(r#"(import "content" "run" (func (param i64) (result i64))) {}"#, run_("(local.get 0)")),
+        format!(r#"(import "check" "memory" (memory 1)) {}"#, run_("(i64.load (i32.const 0))")),
+        r#"(func (export "run") (param i32) (result i32) (local.get 0))"#.into(),
+        r#"(func (export "walk") (param i64) (result i64) (local.get 0))"#.into(),
+        format!(r#"(memory 5000) {}"#, RIGHT),
+        format!("{} {}", "(memory 60)".repeat(200), RIGHT),
+        format!(r#"(func $loop (loop (br 0))) (start $loop) {}"#, RIGHT),
+    ];
+    for wrong in &wrongs {
+        assert!(!offered.attempt("o", &code(wrong)).unwrap_or(false), "{wrong}");
+        refused(&offered, &format!("prove o bob {}", code(wrong)));
+    }
+    refused(&offered, "prove o bob 61");
+    let before = offered.places.clone();
+    assert_eq!(ask(&offered, "try", &format!("o {right}")), "right");
+    assert!(offered.places == before && offered.claims["o"].phase == Phase::Offered, "trying changes nothing");
+    for wrong in ["o", "q 61", "p 61", "o xx"] {
+        assert!(TOOL.questions.iter().find(|q| q.name == "try").is_some_and(|q| (q.answer)(&offered, wrong).is_err()));
+    }
+    assert_eq!(has(&run(&format!("{start}\nprove o bob {right}")), "bob"), (0, 19));
+    // Code may have a memory and a table of its own.
+    assert_eq!(offered.attempt("o", &code(&format!("(memory 1) (table 9 funcref) {RIGHT}"))), Ok(true));
 }

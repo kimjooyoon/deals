@@ -12,6 +12,15 @@ pub const TOOL: Tool<Ledger> = Tool {
     statement: EVENTS,
     questions: &[
         Question {
+            name: "try",
+            argument: Some("name hex"),
+            help: "whether `prove` would take this content for an offer of a hash; nobody else gets to see it",
+            answer: |ledger, argument| {
+                let (id, content) = argument.split_once(' ').ok_or("try needs a name and the content")?;
+                Ok(if ledger.attempt(id, content.trim())? { "right" } else { "wrong" }.into())
+            },
+        },
+        Question {
             name: "balance",
             argument: Some("who"),
             help: "what somebody has, what they can withdraw, and what their claims hold",

@@ -1,14 +1,19 @@
 //! Programs that decide instead of a judge whether some content is what was wanted.
 //!
 //! Such a program is a WebAssembly module that exports `memory` and `check(start: i32, length: i32) -> i32`, and gives 1
-//! for content that is right. The content is put behind the memory that the module starts with. It can import nothing,
-//! so it sees nothing but the content. It has no floating point numbers, and what it may compute is counted in steps, not
+//! for content that is right. The content is put behind the memory that the module starts with. It sees
+//! nothing but the content. It has no floating point numbers, and what it may compute is counted in steps, not
 //! in time, so it decides the same on every computer.
+//!
+//! If the content is code, the program can try it: it may import `run(i64) -> i64` from `content`, which calls the `run`
+//! that the content exports, a module of its own. The two share their steps, and nothing else. Everybody can read the
+//! program, so one that tries only a few numbers gets code that knows just these. It should take them from the bytes
+//! of the content, which whoever writes the code can't choose freely.
 
 use std::fmt::Display;
 
 use sha2::{Digest, Sha256};
-use wasmi::{Config, Engine, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, TypedFunc};
+use wasmi::{Config, Engine, Func, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, TypedFunc};
 
 use crate::rules::{CHECK_PAGES, CHECK_STEPS, PROOF_BYTES};
 
@@ -40,8 +45,8 @@ fn wrong(error: impl Display) -> String {
     format!("the check fails: {error}")
 }
 
-/// Starts a program, or says why it can't check anything.
-pub fn start(program: &[u8]) -> Result<Check, String> {
+/// Starts a program for this content, or says why it can't check anything. Without content, code to try does nothing.
+pub fn start(program: &[u8], content: Option<&[u8]>) -> Result<Check, String> {
     let mut config = Config::default();
     config.consume_fuel(true).floats(false);
     let engine = Engine::new(&config);
@@ -50,7 +55,19 @@ pub fn start(program: &[u8]) -> Result<Check, String> {
     let mut store = Store::<StoreLimits>::new(&engine, limits);
     store.limiter(|limits| limits);
     store.set_fuel(CHECK_STEPS).map_err(wrong)?;
-    let instance = Linker::new(&engine).instantiate_and_start(&mut store, &module).map_err(wrong)?;
+    let mut linker = Linker::new(&engine);
+    if module.imports().next().is_some() {
+        let run = match content {
+            Some(content) => {
+                let code = Module::new(&engine, content).map_err(|e| format!("the content isn't code: {e}"))?;
+                let code = Linker::new(&engine).instantiate_and_start(&mut store, &code).map_err(wrong)?;
+                code.get_func(&store, "run").ok_or("the content has no function run")?
+            }
+            None => Func::wrap(&mut store, |_: i64| 0i64),
+        };
+        linker.define("content", "run", run).map_err(wrong)?;
+    }
+    let instance = linker.instantiate_and_start(&mut store, &module).map_err(wrong)?;
     let memory = instance.get_memory(&store, "memory").ok_or("the check has no memory")?;
     let check = instance.get_typed_func::<(i32, i32), i32>(&store, "check").map_err(wrong)?;
     Ok(Check { store, memory, check })

@@ -261,7 +261,7 @@ impl Ledger {
             }
             ["check", program] => {
                 let bytes = check::bytes(program)?;
-                check::start(&bytes)?;
+                check::start(&bytes, None)?;
                 change.check = Some((check::hash(&bytes), program.into()));
             }
             ["judge", who] => change.judge = Some(name(who)?.into()),
@@ -359,11 +359,20 @@ impl Ledger {
         }
     }
 
+    /// Whether this content, in hexadecimal digits, is what an offer wants.
+    pub fn attempt(&self, id: &str, content: &str) -> Result<bool, String> {
+        let claim = self.claims.get(id).ok_or(format!("there is no claim {id}"))?;
+        if claim.proof.is_empty() {
+            return Err(format!("{id} has no hash, so people have to judge it"));
+        }
+        self.is_right(&claim.proof, &check::bytes(content)?)
+    }
+
     fn is_right(&self, proof: &str, content: &[u8]) -> Result<bool, String> {
         match proof.split_once('-') {
             Some(("check", hash)) => {
                 let program = self.checks.get(hash).ok_or("the program is gone")?;
-                check::start(&check::bytes(program)?)?.accepts(content)
+                check::start(&check::bytes(program)?, Some(content))?.accepts(content)
             }
             _ => Ok(proof == format!("sha256-{}", check::hash(content))),
         }
