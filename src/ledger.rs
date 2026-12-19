@@ -341,7 +341,8 @@ impl Ledger {
                     return Err(format!("{id} has no hash, so people have to judge it: claim it"));
                 }
                 if !self.is_right(&claim.proof, &check::bytes(content)?)? {
-                    return Err(format!("this isn't what {id} wants, which is {}", claim.proof));
+                    let wanted = self.rules(&claim.proof).unwrap_or(claim.proof.to_string());
+                    return Err(format!("this isn't what {id} wants, which is {wanted}"));
                 }
                 (claim.by, claim.phase, claim.since) = (who.into(), Phase::Paid, self.day);
                 change.moves = hand_over(Place::Reward(id.into()), who, claim.reward).into();
