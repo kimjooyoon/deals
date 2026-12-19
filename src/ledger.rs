@@ -8,8 +8,9 @@
 //! offer NAME WHO N         sets a reward aside for some work
 //! cancel NAME WHO          takes back an offer that nobody has claimed
 //! claim NAME WHO           says that the work is done, and sets a bond aside
-//! dispute NAME WHO         stops the payment of a claim
-//! clear NAME WHO           a judge finds the claim right, and its window starts again
+//! judge WHO                they may decide disputes from now on
+//! dispute NAME WHO         stops the payment of a claim, and sets as much as the reward aside
+//! clear NAME WHO           a judge finds the claim right: it gets what the dispute set aside, and its window starts again
 //! refute NAME WHO          a judge finds the claim wrong: the bond goes to the payer
 //! settle NAME              pays a claim whose window has passed
 //! day                      a day has passed
@@ -17,11 +18,14 @@
 //! # a comment              until the end of the line
 //! ```
 //!
+//! In a document with keys, people sign what they do themselves, judges sign what they decide, and
+//! the admin signs the rest. Anybody can settle a claim that is due.
+//!
 //! Every event only moves tokens from one place to another, so that none appear or vanish.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use lines::Text;
+use lines::{Signer, Text};
 
 use crate::rules::{BOND_MULTIPLE, FEE_PERCENT, WINDOW};
 
@@ -54,6 +58,8 @@ pub enum Place {
     Reward(String),
     /// What the claimant loses if the claim is refuted.
     Bond(String),
+    /// What the one who disputes this claim loses if a judge clears it.
+    Stake(String),
     Fees,
     Expired,
     Withdrawn,
@@ -89,6 +95,7 @@ pub struct Ledger {
     /// All tokens that ever came in.
     pub issued: Purse,
     pub places: BTreeMap<Place, Purse>,
+    pub judges: BTreeSet<String>,
     pub claims: BTreeMap<String, Claim>,
 }
 
@@ -98,6 +105,7 @@ struct Change {
     issued: Option<(Place, Purse)>,
     moves: Vec<(Place, Place, Purse)>,
     claim: Option<(String, Claim)>,
+    judge: Option<String>,
     day: bool,
 }
 
@@ -113,7 +121,7 @@ impl Ledger {
 
     /// What the event on this line does, if it can happen now.
     fn change(&self, line: &str) -> Result<Change, String> {
-        let words: Vec<&str> = line.split('#').next().unwrap_or("").split_whitespace().collect();
+        let words = words(line);
         let person = |who: &str| Place::Person(who.to_string());
         let spend = |who: &str, amount: u64| {
             let mut purse = self.purse(&person(who));
@@ -174,6 +182,7 @@ impl Ledger {
                 (claim.by, claim.phase, claim.since) = (who.into(), Phase::Open, self.day);
                 change.claim = Some((id.into(), claim));
             }
+            ["judge", who] => change.judge = Some(name(who)?.into()),
             [event @ ("dispute" | "clear" | "refute"), id, who] => {
                 let wanted = if event == "dispute" { Phase::Open } else { Phase::Disputed };
                 let mut claim = self.claim(id, wanted)?;
@@ -182,12 +191,28 @@ impl Ledger {
                 {
                     return Err(format!("{who} has a part in {id}, and can't {event} it"));
                 }
+                if event != "dispute" && !self.judges.contains(who) {
+                    return Err(format!("{who} isn't a judge"));
+                }
                 match event {
-                    "dispute" => (claim.phase, claim.disputed_by) = (Phase::Disputed, who.into()),
-                    "clear" => (claim.phase, claim.since) = (Phase::Open, self.day),
+                    "dispute" => {
+                        (claim.phase, claim.disputed_by) = (Phase::Disputed, who.into());
+                        change.moves = vec![(person(who), Place::Stake(id.into()), spend(who, claim.amount)?)];
+                    }
+                    "clear" => {
+                        (claim.phase, claim.since) = (Phase::Open, self.day);
+                        let stake = Place::Stake(id.into());
+                        change.moves = hand_over(stake.clone(), &claim.by, self.purse(&stake)).into();
+                    }
                     _ => {
                         claim.phase = Phase::Refuted;
                         change.moves = self.release(id, &claim.payer, &claim.by);
+                        let stake = Place::Stake(id.into());
+                        change.moves.push((
+                            stake.clone(),
+                            Place::Person(claim.disputed_by.clone()),
+                            self.purse(&stake),
+                        ));
                     }
                 }
                 change.claim = Some((id.into(), claim));
@@ -250,6 +275,15 @@ impl lines::Document for Ledger {
         self.change(line).map(|_| ())
     }
 
+    fn signer<'a>(&self, line: &'a str) -> Signer<'a> {
+        match words(line)[..] {
+            ["settle", ..] | [] => Signer::Nobody,
+            ["pay" | "withdraw", who, ..] => Signer::Name(who),
+            ["offer" | "cancel" | "claim" | "dispute" | "clear" | "refute", _, who, ..] => Signer::Name(who),
+            _ => Signer::Admin,
+        }
+    }
+
     fn add(&mut self, _: u64, line: &str) -> Result<(), String> {
         let change = self.change(line)?;
         if let Some((place, purse)) = change.issued {
@@ -265,12 +299,17 @@ impl lines::Document for Ledger {
             add(self.places.entry(to).or_default(), part);
         }
         self.claims.extend(change.claim);
+        self.judges.extend(change.judge);
         self.day += u64::from(change.day);
         Ok(())
     }
 }
 
-pub const EVENTS: &str = "grant WHO N, deposit WHO N, pay FROM TO N, withdraw WHO N, offer NAME PAYER N, cancel NAME PAYER, claim NAME WHO, dispute NAME WHO, clear NAME JUDGE, refute NAME JUDGE, settle NAME, day, or season";
+fn words(line: &str) -> Vec<&str> {
+    line.split('#').next().unwrap_or("").split_whitespace().collect()
+}
+
+pub const EVENTS: &str = "grant WHO N, deposit WHO N, pay FROM TO N, withdraw WHO N, offer NAME PAYER N, cancel NAME PAYER, claim NAME WHO, judge WHO, dispute NAME WHO, clear NAME JUDGE, refute NAME JUDGE, settle NAME, day, or season";
 
 /// The fee on this many tokens. It is rounded up, or else many small payments would cost nothing.
 pub fn fee(amount: u64) -> u64 {

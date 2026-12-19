@@ -46,6 +46,7 @@ fn show_claim(ledger: &Ledger, id: &str, claim: &Claim) -> Value {
         "claim": id, "by": claim.by, "payer": claim.payer, "phase": format!("{:?}", claim.phase).to_lowercase(),
         "due_on_day": (claim.phase == Phase::Open).then(|| Ledger::due(claim)), "today": ledger.day,
         "reward": show(ledger.purse(&Place::Reward(id.into()))), "bond": show(ledger.purse(&Place::Bond(id.into()))),
+        "stake": show(ledger.purse(&Place::Stake(id.into()))),
     })
 }
 
@@ -76,7 +77,7 @@ fn audit(ledger: &Ledger, _: &str) -> Result<Value, String> {
     for (place, purse) in &ledger.places {
         let kind = match place {
             Place::Person(_) => 0,
-            Place::Reward(_) | Place::Bond(_) => 1,
+            Place::Reward(_) | Place::Bond(_) | Place::Stake(_) => 1,
             Place::Fees => 2,
             Place::Expired => 3,
             Place::Withdrawn => 4,

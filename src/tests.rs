@@ -1,6 +1,6 @@
 //! Attacks on the ledger.
 
-use lines::{Document, Text, Value};
+use lines::{Document, Store, Text, Value};
 
 use crate::ask::TOOL;
 use crate::ledger::{Ledger, Phase, Place, Purse, fee};
@@ -12,6 +12,7 @@ fn ledger() -> Ledger {
 
 fn run(text: &str) -> Ledger {
     let mut ledger = ledger();
+    _ = ["judge carl", "deposit dan 1000"].map(|line| ledger.add(0, line).unwrap());
     text.lines().for_each(|line| ledger.add(0, line.trim()).unwrap_or_else(|e| panic!("{line}: {e}")));
     ledger
 }
@@ -43,8 +44,9 @@ impl Dice {
 fn no_order_of_events_makes_tokens_or_pays_early() {
     let mut dice = Dice(11);
     let (mut paid, mut refuted, mut ended) = (0, 0, 0);
-    for _ in 0..6_000 {
+    for _ in 0..10_000 {
         let mut ledger = ledger();
+        _ = ["judge u3", "judge u4"].map(|line| ledger.add(0, line).unwrap());
         // The day on which each claim was last made or cleared, kept apart from the ledger's own.
         let (mut started, mut today) = ([0; 200], 0);
         for _ in 0..120 {
@@ -92,8 +94,8 @@ fn no_order_of_events_makes_tokens_or_pays_early() {
             assert_eq!(sum(|p| p.earned), ledger.issued.earned, "{line}");
             assert_eq!(ledger.purse(&Place::Withdrawn).free, 0);
             for (id, claim) in &ledger.claims {
-                let held =
-                    ledger.purse(&Place::Reward(id.clone())).sum() + ledger.purse(&Place::Bond(id.clone())).sum();
+                let places = [Place::Reward, Place::Bond, Place::Stake].map(|place| place(id.clone()));
+                let held: u64 = places.iter().map(|place| ledger.purse(place).sum()).sum();
                 assert!(held == 0 || [Phase::Offered, Phase::Open, Phase::Disputed].contains(&claim.phase), "{line}");
             }
         }
@@ -109,7 +111,7 @@ fn free_tokens_cant_be_cashed_out() {
     refused(&ledger, "withdraw bob 1");
     // Neither through a claim, whoever wins it.
     let days = "day\n".repeat(WINDOW as usize);
-    for end in [format!("{days}settle c"), "dispute c bob\nrefute c carl".into()] {
+    for end in [format!("{days}settle c"), "dispute c dan\nrefute c carl".into()] {
         ledger = run(&format!("grant ann 1000\ngrant bob 1000\noffer c bob 100\nclaim c ann\n{end}"));
         refused(&ledger, "withdraw ann 1");
         refused(&ledger, "withdraw bob 1");
@@ -119,7 +121,7 @@ fn free_tokens_cant_be_cashed_out() {
 #[test]
 fn free_tokens_cant_be_saved_from_the_end_of_the_season() {
     let ledger =
-        run("grant ann 1000\ngrant bob 100\noffer c bob 100\nclaim c ann\nseason\ndispute c bob\nrefute c carl");
+        run("grant ann 1000\ngrant bob 100\noffer c bob 100\nclaim c ann\nseason\ndispute c dan\nrefute c carl");
     assert_eq!((has(&ledger, "ann"), has(&ledger, "bob")), ((0, 0), (0, 0)));
 }
 
@@ -133,7 +135,7 @@ fn no_way_around_the_fee() {
     let days = "day\n".repeat(WINDOW as usize);
     let paid = run(&format!("deposit ann 400\ndeposit bob 100\noffer c bob 100\nclaim c ann\n{days}settle c"));
     assert_eq!((has(&paid, "ann"), has(&paid, "bob")), ((0, 495), (0, 0)));
-    let refuted = run("deposit ann 400\ndeposit bob 100\noffer c bob 100\nclaim c ann\ndispute c bob\nrefute c carl");
+    let refuted = run("deposit ann 400\ndeposit bob 100\noffer c bob 100\nclaim c ann\ndispute c dan\nrefute c carl");
     assert_eq!((has(&refuted, "ann"), has(&refuted, "bob")), ((0, 0), (0, 480)));
 }
 
@@ -177,6 +179,51 @@ fn nobody_is_made_to_pay() {
     ledger.add(0, "cancel c bob").unwrap();
     assert_eq!((has(&ledger, "ann"), has(&ledger, "bob")), ((0, 500), (0, 500)));
     refused(&ledger, "claim c ann");
+}
+
+#[test]
+fn a_dispute_costs_the_one_who_is_wrong() {
+    let disputed = "deposit ann 500\ndeposit bob 500\noffer c bob 100\nclaim c ann\ndispute c dan";
+    let ledger = run(disputed);
+    assert_eq!(has(&ledger, "dan"), (0, 900));
+    for judge in ["eve", "ann"] {
+        refused(&ledger, &format!("clear c {judge}"));
+    }
+    assert_eq!(has(&run(&format!("{disputed}\nrefute c carl")), "dan"), (0, 1000));
+    let cleared = run(&format!("{disputed}\nclear c carl"));
+    assert_eq!((has(&cleared, "dan"), has(&cleared, "ann")), ((0, 900), (0, 100 + 95)));
+    // So payment can't be put off for nothing, again and again.
+    let again = run(&format!("{disputed}{}", "\nclear c carl\ndispute c dan".repeat(9)));
+    assert_eq!(has(&again, "dan"), (0, 0));
+    refused(&run(&format!("{disputed}{}\nclear c carl", "\nclear c carl\ndispute c dan".repeat(9))), "dispute c dan");
+}
+
+#[test]
+fn everyone_signs_what_is_theirs() {
+    let file = std::env::temp_dir().join(format!("deals-{}", std::process::id()));
+    let (path, ours) = (file.to_str().unwrap(), file.with_extension("keys"));
+    let theirs = file.with_extension("eve");
+    let mut store = Store::<Ledger>::with_keys(path, ours.clone());
+    assert!(store.key("bank").unwrap().1);
+    for who in ["ann", "bob"] {
+        let (statement, _) = store.key(who).unwrap();
+        store.add(&statement).unwrap();
+    }
+    let mut eve = Store::<Ledger>::with_keys(path, theirs.clone());
+    let (statement, _) = eve.key("eve").unwrap();
+    store.add(&statement).unwrap();
+    _ = ["grant ann 100", "judge bob", "pay ann eve 50"].map(|line| store.add(line).unwrap());
+    for line in ["grant eve 100", "judge eve", "pay ann eve 5", "season", "day", "offer x ann 5", "withdraw ann 1"] {
+        assert!(eve.add(line).unwrap_err().contains("has to sign this") || line.starts_with("withdraw"), "{line}");
+    }
+    eve.add("pay eve bob 20").unwrap();
+    // Eve copies the line by which she was paid.
+    let text = std::fs::read_to_string(&file).unwrap();
+    let paid = text.lines().find(|line| line.starts_with("pay ann")).unwrap();
+    std::fs::write(&file, format!("{text}{paid}\n")).unwrap();
+    assert!(store.read().is_err());
+    std::fs::remove_file(&file).unwrap();
+    _ = [ours, theirs].map(|folder| std::fs::remove_dir_all(folder).unwrap());
 }
 
 #[test]
