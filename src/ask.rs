@@ -11,9 +11,6 @@ use lines::Document;
 /// How many claims or events an answer shows.
 const SHOWN: usize = 50;
 
-/// How many records are.
-const RECORDS: usize = 1000;
-
 pub const TOOL: Tool<Ledger> = Tool {
     name: "deals",
     statement: || lines::events::usage(&EVENTS),
@@ -63,12 +60,6 @@ pub const TOOL: Tool<Ledger> = Tool {
                 let events = todo(ledger, who).take(SHOWN);
                 Ok(events.map(|(event, why)| json!({"do": event, "why": why})).collect())
             },
-        ),
-        Question::new(
-            "records",
-            "who",
-            "what somebody bought, as evidence and complaints to `add` to a document of `needs`; WHO DAY for what ended since a day",
-            records,
         ),
         Question::new("audit", "", "where all tokens are, and if they add up", audit),
     ],
@@ -171,21 +162,6 @@ fn own_todo(ledger: &Ledger, who: &str, id: &str, claim: &Claim) -> Option<(Stri
         }
         _ => None,
     }
-}
-
-/// Only days that are over count, so that asking from the day in the first line on gives each record once.
-fn records(ledger: &Ledger, argument: &str) -> Result<Value, String> {
-    let (who, since) = argument.split_once(' ').unwrap_or((argument, "0"));
-    let since: u64 = since.trim().parse().map_err(|_| format!("{since} isn't a day"))?;
-    let mut lines = vec![format!("# the next time, ask for `records {who} {}`", ledger.day)];
-    let mut ended: Vec<_> = ended(ledger, who, since..ledger.day).collect();
-    ended.sort();
-    let more = ended.len().saturating_sub(RECORDS);
-    lines.extend(ended.into_iter().take(RECORDS).map(|(_, line)| line));
-    if more > 0 {
-        lines.push(format!("# and {more} more: ask from a later day on"));
-    }
-    Ok(lines.join("\n").into())
 }
 
 /// How the records of purchases end: what was paid, what a judge found wrong, and what nobody took.

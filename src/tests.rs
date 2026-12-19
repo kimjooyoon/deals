@@ -351,30 +351,23 @@ fn an_offer_can_be_for_one_only() {
 }
 
 #[test]
-fn records_have_an_end() {
-    let deals: String = (0..1003).map(|i| format!("offer x{i}.p ann 2\nclaim x{i}.p bob\n")).collect();
-    let ledger = run(&format!("deposit ann 9000\ndeposit bob 90000\n{deals}{}", "day\n".repeat(9)));
-    let said = ask(&ledger, "records", "ann");
-    let said = said.as_str().unwrap();
-    assert_eq!((said.lines().count(), said.lines().last()), (1002, Some("# and 3 more: ask from a later day on")));
-}
-
-#[test]
 fn records_tell_each_purchase_once() {
     let deal = |id: &str| format!("offer {id} bob 100 ann\nclaim {id} ann\n");
     let week = "day\n".repeat(WINDOW as usize);
     let mut ledger = run(&format!("deposit ann 900\ndeposit bob 500\n{}{week}", deal("n.p")));
-    assert_eq!(ask(&ledger, "records", "bob").as_str().unwrap().lines().count(), 1, "the day isn't over");
+    assert_eq!(crate::ended(&ledger, "bob", 0..ledger.day).count(), 0, "the day isn't over");
     format!("day\n{}dispute n.q dan\nrefute n.q carl\nday", deal("n.q"))
         .lines()
         .for_each(|l| add(&mut ledger, l).unwrap());
-    let lines = |argument: &str| -> Vec<String> {
-        ask(&ledger, "records", argument).as_str().unwrap().lines().skip(1).map(String::from).collect()
+    let lines = |who: &str, since: u64| -> Vec<String> {
+        let mut ended: Vec<_> = crate::ended(&ledger, who, since..ledger.day).collect();
+        ended.sort();
+        ended.into_iter().map(|(_, line)| line).collect()
     };
-    assert_eq!(lines("bob").len(), 2);
-    assert!(lines("bob 7")[0].starts_with("evidence n.p.paid by bob about p level=purchased"));
-    assert!(lines("bob 8")[0].starts_with("complaint n.q.refuted by bob about q"));
-    assert_eq!((lines("bob 9").len(), lines("ann").len()), (0, 0));
+    assert_eq!(lines("bob", 0).len(), 2);
+    assert!(lines("bob", 7)[0].starts_with("evidence n.p.paid by bob about p level=purchased"));
+    assert!(lines("bob", 8)[0].starts_with("complaint n.q.refuted by bob about q"));
+    assert_eq!((lines("bob", 9).len(), lines("ann", 0).len()), (0, 0));
 }
 
 #[test]
@@ -431,7 +424,7 @@ fn what_ended_unpaid_is_no_evidence() {
     let bought = |season: &str| {
         let days = "day\n".repeat(WINDOW as usize);
         let events = format!("grant bob 100\ndeposit ann 500\noffer c.p bob 100\nclaim c.p ann\n{season}{days}");
-        ask(&run(&format!("{events}day")), "records", "bob").to_string()
+        crate::ended(&run(&events), "bob", 0..99).map(|(_, line)| line).collect::<String>()
     };
     assert!(bought("").contains("Paid 100"));
     assert!(!bought("season\n").contains("evidence"));
