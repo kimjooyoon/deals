@@ -422,7 +422,10 @@ impl Ledger {
 
     /// The content that came for an offer, if it is text, or else its digits.
     pub fn content(&self, id: &str) -> Result<String, String> {
-        let at = self.find(id).and_then(|claim| claim.content).ok_or(format!("no content came for {id}"))?;
+        let at = self
+            .find(id)
+            .and_then(|claim| claim.content)
+            .ok_or(format!("{id} brought no text: `claim {id}` says what became of it"))?;
         let line = self.text.as_ref().ok_or("no document")?.line(at).map_err(|e| e.to_string())?;
         let digits = events::words(&EVENTS, &line)?.get(3).map(|digits| digits.to_string()).unwrap_or_default();
         Ok(String::from_utf8(check::bytes(&digits)?).unwrap_or(digits))
