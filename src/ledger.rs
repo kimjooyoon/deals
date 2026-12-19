@@ -704,7 +704,11 @@ pub const EVENTS: [Event; 15] = [
     ),
     Event("prove NAME WHO HEX", By::Word(2), "gives the content of an offer, for all to read, and is paid at once"),
     Event("judge WHO", By::Admin, "they may decide disputes from now on"),
-    Event("dispute NAME WHO", By::Word(2), "stops the payment of a claim, and sets as much as the reward aside"),
+    Event(
+        "dispute NAME WHO",
+        By::Word(2),
+        "stops the payment of a claim, and sets as much as the reward aside; `next` then asks both sides why",
+    ),
     Event(
         "clear NAME WHO",
         By::Word(2),

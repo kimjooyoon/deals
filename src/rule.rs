@@ -22,10 +22,15 @@ pub fn accept(rules: &str, content: &str) -> Result<bool, String> {
 
 fn holds(rule: &str, content: &str) -> Result<bool, String> {
     let wrong = || format!("`{}` isn't a rule: {RULES}", rule.trim());
-    let (what, rest) = rule.trim().split_once(' ').ok_or_else(wrong)?;
+    let rule = rule.trim();
+    let (what, rest) = rule.split_at(rule.find([' ', '<', '>', '=']).ok_or_else(wrong)?);
+    let is_count = ["bytes", "words", "lines"].contains(&what);
+    if !is_count && !rest.starts_with(' ') {
+        return Err(wrong());
+    }
     let rest = rest.trim();
     let count = |count: usize| {
-        let (how, number) = rest.split_once(' ').ok_or_else(wrong)?;
+        let (how, number) = rest.split_at(rest.find(|c| !"<>=".contains(c)).ok_or_else(wrong)?);
         let number: usize = number.trim().parse().map_err(|_| wrong())?;
         match how {
             ">=" => Ok(count >= number),

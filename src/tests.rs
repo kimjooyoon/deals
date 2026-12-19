@@ -265,7 +265,9 @@ fn it_takes_two_judges_to_take_a_bond() {
     let doubted = run(&format!("{two}refute c carl"));
     refused(&doubted, "refute c carl");
     refused(&doubted, "clear c carl");
-    assert_eq!(ask(&doubted, "claim", "c")["phase"], "doubted");
+    for (said, phase) in [("", "disputed"), ("refute c carl", "doubted"), ("refute c carl\nrefute c jo", "refuted")] {
+        assert_eq!(ask(&run(&format!("{two}{said}")), "claim", "c")["phase"], phase);
+    }
     assert!(crate::todo(&doubted, "jo").all(|(_, why)| why.ends_with("before day 7; carl found it wrong")));
     assert!(crate::todo(&doubted, "carl").next().is_none());
     // Who found it right can't do so again at once.
@@ -810,6 +812,8 @@ fn rules_in_words_judge_text() {
         ("ends million", false),
         ("bytes = 37", true),
         ("bytes <= 36", false),
+        ("bytes<=37; words >=7;lines= 3", true),
+        ("has=Costs", false),
         ("words >= 7; words <= 7", true),
         ("lines = 3", true),
         ("lines >= 4", false),

@@ -30,7 +30,12 @@ pub const TOOL: Tool<Ledger> = Tool {
             "what somebody has, what they can withdraw, and what their claims hold; `balance WHO PLACE` goes on from there",
             balance,
         ),
-        Question::new("claim", "name", "a claim, its phase, and when it is paid", claim),
+        Question::new(
+            "claim",
+            "name",
+            "a claim, when it is paid, and its phase: offered, open (claimed, and can be disputed), disputed, doubted (one judge found it wrong), paid, refuted (the payer won), ..",
+            claim,
+        ),
         Question::new("rules", "check-hash", "the rules in words that this stands for", |ledger, proof| {
             Ok(ledger.rules(proof).ok_or(format!("{proof} has no rules in words"))?.into())
         }),
@@ -56,7 +61,7 @@ fn show(purse: Purse) -> Value {
 
 fn show_claim(ledger: &Ledger, id: &str, claim: &Claim) -> Value {
     json!({
-        "claim": id, "by": claim.by, "payer": claim.payer, "phase": if claim.is_doubted { "doubted".into() } else { format!("{:?}", claim.phase).to_lowercase() },
+        "claim": id, "by": claim.by, "payer": claim.payer, "phase": if claim.is_doubted && claim.phase == Phase::Disputed { "doubted".into() } else { format!("{:?}", claim.phase).to_lowercase() },
         "due_on_day": matches!(claim.phase, Phase::Open | Phase::Disputed).then(|| Ledger::due(claim)), "today": ledger.day,
         "reward": show(claim.reward), "bond": show(claim.bond),
         "stake": show(claim.stake),
