@@ -169,12 +169,16 @@ impl Ledger {
         self.open.has(id) || self.over.has(id)
     }
 
-    /// Who has tokens here and a name that this new one can be mistaken for: two letters in another order, signs that
+    /// Has this one tokens here, or are they a judge?
+    pub fn knows(&self, who: &str) -> bool {
+        self.judges.contains(who) || self.purse(&Place::Person(who.into())).sum() > 0
+    }
+
+    /// Who is known here by a name that this one can be mistaken for: two letters in another order, signs that
     /// look alike, or in a longer name one letter too many, too few, or another one. Numbers tell people apart, and so do
     /// letters that stand alone, as in `worker-b`.
     pub fn like(&self, who: &str) -> Option<String> {
-        let is_here = |who: &str| self.judges.contains(who) || self.purse(&Place::Person(who.into())).sum() > 0;
-        if who.len() > events::NAME || is_here(who) {
+        if who.len() > events::NAME {
             return None;
         }
         let signs: Vec<char> = who.chars().collect();
@@ -201,7 +205,7 @@ impl Ledger {
                 }
             }
         }
-        all.into_iter().find(|other| is_here(other))
+        all.into_iter().find(|other| other != who && self.knows(other))
     }
 
     /// Where tokens are.

@@ -1036,8 +1036,10 @@ fn a_new_name_can_look_like_another() {
         ("workera", "worker-a"),
         ("Bob", "bob"),
         ("judy", ""),
+        ("bob", ""),
         ("u", ""),
     ] {
+        assert_eq!(ledger.knows(new), ["judy", "bob"].contains(&new));
         assert_eq!(ledger.like(new).unwrap_or_default(), other, "{new}");
     }
     assert_eq!(ledger.like(&format!("{}bbo", "x".repeat(1_000_000))), None, "that would take for ever");
