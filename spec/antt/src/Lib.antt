@@ -1,0 +1,45 @@
+mod Deals
+
+--@doc README.md 10
+-- # deals
+--
+-- 무료 지급, 지불, 작업 보상, 분쟁을 한 줄에 하나씩 적으면 정산해 주는 언어입니다. [WTN](https://github.com/kimjooyoon/wtn) 계획서의 정산 규칙을 실행합니다. 실제 돈은 다루지 않습니다.
+--
+-- ```text
+-- grant ann 1000          # 무료 토큰
+-- deposit bob 500         # 밖에서 들어온 토큰
+-- offer report ann 50     # ann이 보상을 걸어 둔다
+-- claim report bob        # bob이 일을 마쳤다고 하고 담보를 맡긴다
+-- dispute report carol    # carol이 이의를 낸다
+-- clear report judge      # 판정자가 bob의 손을 든다
+-- ```
+--
+-- ```sh
+-- cargo run --release -- examples/season.deals balance bob
+-- cargo run --release -- examples/season.deals audit
+-- cargo run --release -- examples/season.deals mcp     # 에이전트용 MCP 서버
+-- ```
+--
+-- ## 규칙
+--
+-- - 모든 사건은 토큰을 한 곳에서 다른 곳으로 옮기기만 합니다. 그래서 토큰이 새로 생기거나 사라지지 않고, 무료 토큰이 출금 가능한 토큰으로 바뀌지도 않습니다({{def Deals.a_move_keeps_free}}, {{def Deals.a_move_keeps_earned}}).
+-- - 사람 사이를 오가는 토큰에는 수수료 {{value Deals.fee_percent}}%를 올림해서 뗍니다. 나눠 내도 줄어들지 않습니다({{def Deals.splitting_saves_nothing}}).
+-- - 지불할 사람이 먼저 보상을 걸어 둬야 청구할 수 있습니다. 동의 없이 남의 토큰을 묶을 수 없습니다.
+-- - 보상을 청구하는 사람은 보상의 {{value Deals.bond_multiple}}배를 담보로 맡깁니다. {{value Deals.window}}일 안에 이의가 없으면 지급됩니다.
+-- - 청구가 반박되면 담보는 지불하려던 사람에게 갑니다. 청구자, 지불자, 이의를 낸 사람은 판정할 수 없습니다.
+-- - 시즌이 끝나면 맡겨 둔 것까지 무료 토큰이 모두 만료됩니다. 그래서 무료 토큰으로 약속한 보상은 시즌이 끝나면 사라집니다.
+--
+-- ## 아직 막지 못하는 것
+--
+-- - 사건을 적는 사람의 신원을 확인하지 않습니다. 한 사람이 여러 이름을 쓰거나 판정자를 사칭할 수 있습니다.
+-- - 이의 제기에는 비용이 없어서, 지급을 계속 미루게 할 수 있습니다.
+--
+-- 규칙의 수식은 AnTT로 증명했습니다. Rust 프로그램은 증명한 것이 아니라 무작위 사건으로 시험했습니다({{file src/tests.rs}}).
+
+--@doc AGENTS.md 10
+-- Run `cargo formal status`, and do what it says under `next`.
+--
+-- Files that say "Generated" on top come from the formal sources that they name. Write tools in Rust.
+
+--@doc CLAUDE.md 10
+-- @AGENTS.md

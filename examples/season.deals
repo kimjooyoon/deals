@@ -1,0 +1,9 @@
+# Ann gets free tokens, and Bob brings his own.
+grant ann 1000
+deposit bob 500
+pay ann carol 100
+offer report ann 50
+claim report bob
+day
+dispute report carol
+clear report judge

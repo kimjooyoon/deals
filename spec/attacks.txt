@@ -1,0 +1,12 @@
+attack spec/antt/src/Deals.antt: round the fee down
+- fee n = (n * 5 + 99) / 100
++ fee n = (n * 5) / 100
+attack spec/antt/src/Deals.antt: turn free tokens into others
+- free = p.free + part.free; earned = p.earned + part.earned
++ free = p.free; earned = p.earned + part.earned + part.free
+attack src/rules.rs: shorten the window in the program only
+- WINDOW: u64 = 7
++ WINDOW: u64 = 1
+attack README.md: edit a generated document
+- # deals
++ # deal

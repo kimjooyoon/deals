@@ -1,0 +1,306 @@
+//! The Deals Language: one event on a line, in the order in which they happened.
+//!
+//! ```text
+//! grant WHO N              free tokens, which end with the season
+//! deposit WHO N            tokens from outside
+//! pay WHO WHO N            the payer's free tokens go first, and stay free
+//! withdraw WHO N           only tokens that aren't free can leave
+//! offer NAME WHO N         sets a reward aside for some work
+//! cancel NAME WHO          takes back an offer that nobody has claimed
+//! claim NAME WHO           says that the work is done, and sets a bond aside
+//! dispute NAME WHO         stops the payment of a claim
+//! clear NAME WHO           a judge finds the claim right, and its window starts again
+//! refute NAME WHO          a judge finds the claim wrong: the bond goes to the payer
+//! settle NAME              pays a claim whose window has passed
+//! day                      a day has passed
+//! season                   all free tokens end, wherever they are
+//! # a comment              until the end of the line
+//! ```
+//!
+//! Every event only moves tokens from one place to another, so that none appear or vanish.
+
+use std::collections::BTreeMap;
+
+use lines::Text;
+
+use crate::rules::{BOND_MULTIPLE, FEE_PERCENT, WINDOW};
+
+/// Free tokens, and the others.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct Purse {
+    pub free: u64,
+    pub earned: u64,
+}
+
+impl Purse {
+    pub fn sum(self) -> u64 {
+        self.free + self.earned
+    }
+
+    /// Takes tokens out, free ones first.
+    fn take(&mut self, amount: u64) -> Option<Purse> {
+        let free = amount.min(self.free);
+        let part = Purse { free, earned: amount - free };
+        *self = Purse { free: self.free - free, earned: self.earned.checked_sub(part.earned)? };
+        Some(part)
+    }
+}
+
+/// Where tokens can be.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Place {
+    Person(String),
+    /// What the payer of this claim has set aside for it.
+    Reward(String),
+    /// What the claimant loses if the claim is refuted.
+    Bond(String),
+    Fees,
+    Expired,
+    Withdrawn,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Phase {
+    Offered,
+    Cancelled,
+    Open,
+    Disputed,
+    Paid,
+    Refuted,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Claim {
+    /// Nobody, as long as it is only offered.
+    pub by: String,
+    pub payer: String,
+    /// The reward that was offered.
+    pub amount: u64,
+    pub disputed_by: String,
+    pub phase: Phase,
+    /// The day on which its window started.
+    pub since: u64,
+}
+
+#[derive(Default)]
+pub struct Ledger {
+    text: Option<Text>,
+    pub day: u64,
+    /// All tokens that ever came in.
+    pub issued: Purse,
+    pub places: BTreeMap<Place, Purse>,
+    pub claims: BTreeMap<String, Claim>,
+}
+
+/// What an event does.
+#[derive(Default)]
+struct Change {
+    issued: Option<(Place, Purse)>,
+    moves: Vec<(Place, Place, Purse)>,
+    claim: Option<(String, Claim)>,
+    day: bool,
+}
+
+impl Ledger {
+    pub fn purse(&self, place: &Place) -> Purse {
+        self.places.get(place).copied().unwrap_or_default()
+    }
+
+    /// The first day on which an open claim can be settled.
+    pub fn due(claim: &Claim) -> u64 {
+        claim.since + WINDOW
+    }
+
+    /// What the event on this line does, if it can happen now.
+    fn change(&self, line: &str) -> Result<Change, String> {
+        let words: Vec<&str> = line.split('#').next().unwrap_or("").split_whitespace().collect();
+        let person = |who: &str| Place::Person(who.to_string());
+        let spend = |who: &str, amount: u64| {
+            let mut purse = self.purse(&person(who));
+            purse.take(amount).ok_or(format!("{who} has only {}", self.purse(&person(who)).sum()))
+        };
+        let mut change = Change::default();
+        match words[..] {
+            [] => {}
+            ["grant", who, n] => {
+                change.issued = Some((person(name(who)?), Purse { free: amount(n)?, earned: 0 }));
+            }
+            ["deposit", who, n] => {
+                change.issued = Some((person(name(who)?), Purse { free: 0, earned: amount(n)? }));
+            }
+            ["pay", from, to, n] => {
+                if name(from)? == name(to)? {
+                    return Err(format!("{from} can't pay themself"));
+                }
+                let paid = spend(from, more_than_fee(n)?)?;
+                change.moves = hand_over(person(from), to, paid).into();
+            }
+            ["withdraw", who, n] => {
+                let (has, part) = (self.purse(&person(who)), Purse { free: 0, earned: amount(n)? });
+                if part.earned > has.earned {
+                    return Err(format!("{who} can withdraw only {}; {} are free tokens", has.earned, has.free));
+                }
+                change.moves = vec![(person(who), Place::Withdrawn, part)];
+            }
+            ["offer", id, payer, n] => {
+                if self.claims.contains_key(name(id)?) {
+                    return Err(format!("there is a claim {id} already"));
+                }
+                let reward = spend(name(payer)?, more_than_fee(n)?)?;
+                change.moves = vec![(person(payer), Place::Reward(id.into()), reward)];
+                let (by, payer, disputed_by) = (String::new(), payer.to_string(), String::new());
+                let amount = reward.sum();
+                let claim = Claim { by, payer, amount, disputed_by, phase: Phase::Offered, since: self.day };
+                change.claim = Some((id.into(), claim));
+            }
+            ["cancel", id, who] => {
+                let mut claim = self.claim(id, Phase::Offered)?;
+                if who != claim.payer {
+                    return Err(format!("only {} can cancel {id}", claim.payer));
+                }
+                claim.phase = Phase::Cancelled;
+                let place = Place::Reward(id.into());
+                change.moves = vec![(place.clone(), person(who), self.purse(&place))];
+                change.claim = Some((id.into(), claim));
+            }
+            ["claim", id, who] => {
+                let mut claim = self.claim(id, Phase::Offered)?;
+                if name(who)? == claim.payer {
+                    return Err(format!("{who} can't claim their own offer"));
+                }
+                let bond = claim.amount * BOND_MULTIPLE;
+                let bond = spend(who, bond).map_err(|e| format!("{e}, and the bond is {bond}"))?;
+                change.moves = vec![(person(who), Place::Bond(id.into()), bond)];
+                (claim.by, claim.phase, claim.since) = (who.into(), Phase::Open, self.day);
+                change.claim = Some((id.into(), claim));
+            }
+            [event @ ("dispute" | "clear" | "refute"), id, who] => {
+                let wanted = if event == "dispute" { Phase::Open } else { Phase::Disputed };
+                let mut claim = self.claim(id, wanted)?;
+                if name(who)? == claim.by
+                    || event != "dispute" && [&claim.payer, &claim.disputed_by].contains(&&who.to_string())
+                {
+                    return Err(format!("{who} has a part in {id}, and can't {event} it"));
+                }
+                match event {
+                    "dispute" => (claim.phase, claim.disputed_by) = (Phase::Disputed, who.into()),
+                    "clear" => (claim.phase, claim.since) = (Phase::Open, self.day),
+                    _ => {
+                        claim.phase = Phase::Refuted;
+                        change.moves = self.release(id, &claim.payer, &claim.by);
+                    }
+                }
+                change.claim = Some((id.into(), claim));
+            }
+            ["settle", id] => {
+                let mut claim = self.claim(id, Phase::Open)?;
+                if self.day < Self::due(&claim) {
+                    return Err(format!(
+                        "{id} can be settled on day {}, and this is day {}",
+                        Self::due(&claim),
+                        self.day
+                    ));
+                }
+                claim.phase = Phase::Paid;
+                change.moves = self.release(id, &claim.by, &claim.payer);
+                change.claim = Some((id.into(), claim));
+            }
+            ["day"] => change.day = true,
+            ["season"] => {
+                let free = self.places.iter().filter(|(place, purse)| **place != Place::Expired && purse.free > 0);
+                let ended = free.map(|(place, p)| (place.clone(), Place::Expired, Purse { free: p.free, earned: 0 }));
+                change.moves = ended.collect();
+            }
+            [first, ..] => return Err(format!("no event {first} with {} words after it: {EVENTS}", words.len() - 1)),
+        }
+        Ok(change)
+    }
+
+    /// The claim, if it is in this phase.
+    fn claim(&self, id: &str, wanted: Phase) -> Result<Claim, String> {
+        let claim = self.claims.get(id).ok_or(format!("there is no claim {id}"))?;
+        if claim.phase == wanted {
+            Ok(claim.clone())
+        } else {
+            Err(format!("{id} is {:?}, not {wanted:?}", claim.phase))
+        }
+    }
+
+    /// Ends a claim: all that was set aside for it goes to the winner. There is a fee on what was the loser's.
+    fn release(&self, id: &str, winner: &str, loser: &str) -> Vec<(Place, Place, Purse)> {
+        let (reward, bond) = (Place::Reward(id.into()), Place::Bond(id.into()));
+        let loser_is_payer = self.claims.get(id).is_some_and(|claim| claim.payer == loser);
+        let (back, won) = if loser_is_payer { (bond, reward) } else { (reward, bond) };
+        let mut moves = vec![(back.clone(), Place::Person(winner.into()), self.purse(&back))];
+        moves.extend(hand_over(won.clone(), winner, self.purse(&won)));
+        moves
+    }
+}
+
+impl lines::Document for Ledger {
+    fn new(text: Text) -> Self {
+        Ledger { text: Some(text), ..Ledger::default() }
+    }
+
+    fn text(&mut self) -> &mut Text {
+        self.text.get_or_insert(Text::Memory(String::new()))
+    }
+
+    fn check(&self, line: &str) -> Result<(), String> {
+        self.change(line).map(|_| ())
+    }
+
+    fn add(&mut self, _: u64, line: &str) -> Result<(), String> {
+        let change = self.change(line)?;
+        if let Some((place, purse)) = change.issued {
+            add(&mut self.issued, purse);
+            add(self.places.entry(place).or_default(), purse);
+        }
+        for (from, to, part) in change.moves {
+            let purse = self.places.entry(from.clone()).or_default();
+            *purse = Purse { free: purse.free - part.free, earned: purse.earned - part.earned };
+            if purse.sum() == 0 {
+                self.places.remove(&from);
+            }
+            add(self.places.entry(to).or_default(), part);
+        }
+        self.claims.extend(change.claim);
+        self.day += u64::from(change.day);
+        Ok(())
+    }
+}
+
+pub const EVENTS: &str = "grant WHO N, deposit WHO N, pay FROM TO N, withdraw WHO N, offer NAME PAYER N, cancel NAME PAYER, claim NAME WHO, dispute NAME WHO, clear NAME JUDGE, refute NAME JUDGE, settle NAME, day, or season";
+
+/// The fee on this many tokens. It is rounded up, or else many small payments would cost nothing.
+pub fn fee(amount: u64) -> u64 {
+    (amount * FEE_PERCENT).div_ceil(100)
+}
+
+/// The only way for tokens to get from one person to another.
+fn hand_over(from: Place, to: &str, mut part: Purse) -> [(Place, Place, Purse); 2] {
+    let fee = part.take(fee(part.sum())).unwrap_or_default();
+    [(from.clone(), Place::Fees, fee), (from, Place::Person(to.into()), part)]
+}
+
+fn more_than_fee(digits: &str) -> Result<u64, String> {
+    amount(digits).and_then(|n| if n > fee(n) { Ok(n) } else { Err(format!("all of {n} would go to the fee")) })
+}
+
+fn add(purse: &mut Purse, part: Purse) {
+    *purse = Purse { free: purse.free + part.free, earned: purse.earned + part.earned };
+}
+
+/// Letters, digits, dashes and dots.
+fn name(word: &str) -> Result<&str, String> {
+    if word.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '.') {
+        return Ok(word);
+    }
+    Err(format!("{word} isn't a name: use letters, digits, `-` and `.`"))
+}
+
+fn amount(digits: &str) -> Result<u64, String> {
+    // (small enough that sums can't overflow)
+    let wrong = || format!("{digits} isn't a whole number from 1 to 1000000000");
+    digits.parse().ok().filter(|n| (1..=1_000_000_000).contains(n)).ok_or_else(wrong)
+}

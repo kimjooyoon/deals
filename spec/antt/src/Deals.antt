@@ -1,0 +1,53 @@
+-- The numbers and the promises of the Deals Language.
+--@rust src/rules.rs
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌≤◌
+from std.Path use refl, ◌≡◌
+
+-- Of every hundred tokens that change hands, how many are the fee.
+abbrev pub fee_percent : ℕ
+fee_percent = 5
+
+-- For how many days a claim can be disputed before it is paid. The plan gives no number.
+abbrev pub window : ℕ
+window = 7
+
+-- A claimant sets aside this many times the reward.
+abbrev pub bond_multiple : ℕ
+bond_multiple = 4
+
+-- The fee, rounded up.
+abbrev pub fee : ℕ → ℕ
+fee n = (n * 5 + 99) / 100
+
+pub the_fee_is_the_percentage : fee 100 ≡ fee_percent
+the_fee_is_the_percentage = refl
+
+-- Two small payments never cost less than one large one.
+pub splitting_saves_nothing : (a b : ℕ) → fee (a + b) ≤ fee a + fee b
+splitting_saves_nothing a b = omega
+
+-- Rounded down, a fee can be avoided: nineteen tokens at a time pay nothing.
+pub rounding_down_is_free : (19 * 5) / 100 ≡ 0
+rounding_down_is_free = refl
+
+-- Free tokens, and the others.
+pub record Purse : Type 0 where
+  pub free : ℕ
+  pub earned : ℕ
+
+abbrev pub less : Purse → Purse → Purse
+less part p = record p { free = p.free - part.free; earned = p.earned - part.earned }
+
+abbrev pub more : Purse → Purse → Purse
+more part p = record p { free = p.free + part.free; earned = p.earned + part.earned }
+
+-- Every event is made of moves from one place to another. A move keeps the sum of
+-- the free tokens, and that of the others, so free ones never turn into others.
+pub a_move_keeps_free : (part a b : Purse) → part.free ≤ a.free
+    → (less part a).free + (more part b).free ≡ a.free + b.free
+a_move_keeps_free part a b enough = omega enough
+
+pub a_move_keeps_earned : (part a b : Purse) → part.earned ≤ a.earned
+    → (less part a).earned + (more part b).earned ≡ a.earned + b.earned
+a_move_keeps_earned part a b enough = omega enough

@@ -1,0 +1,18 @@
+[package]
+name = "deals"
+version = "0.1.0"
+edition = "2024"
+publish = false
+default-run = "deals"
+description = "A language for grants, payments, claims and disputes, and a program that settles them"
+
+[[bin]]
+name = "formal"
+path = "tools/formal.rs"
+
+[dependencies]
+formal = { git = "https://github.com/kimjooyoon/formal" }
+lines = { git = "https://github.com/kimjooyoon/lines" }
+
+[profile.release]
+overflow-checks = true
