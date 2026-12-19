@@ -5,7 +5,6 @@
 //!
 //! Every event only moves tokens from one place to another, so that none appear or vanish.
 
-use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Mutex;
 
@@ -285,6 +284,11 @@ impl Ledger {
 
     /// The claims in a list, from a place in it on, each with its place.
     pub fn list<'a>(&'a self, list: &str, from: &str) -> impl Iterator<Item = (Name, Name, Claim)> + use<'a> {
+        let checked = list.strip_prefix("for ").map(|who| self.index(&format!("verify {who}"), from));
+        merge(self.index(list, from), checked.into_iter().flatten(), |a, b| a.0 <= b.0)
+    }
+
+    pub(crate) fn index<'a>(&'a self, list: &str, from: &str) -> impl Iterator<Item = (Name, Name, Claim)> + use<'a> {
         debug_assert!(list == "due" || self.changed.is_empty(), "the lists are behind: settle first");
         let list = format!("{list} ");
         let start = list.len();
@@ -298,15 +302,29 @@ impl Ledger {
     /// The offers that somebody can take, the best paid ones first: those for them alone, and those for all that pay no
     /// more than this.
     pub fn offers(&self, who: &str, proof: bool, most: u64) -> impl Iterator<Item = (Name, Claim)> {
-        let is_theirs = move |claim: &Claim| claim.payer != who && claim.proof.is_empty() != proof;
-        let mut own = self.list(&format!("for {who}"), "").filter(move |(.., claim)| is_theirs(claim)).peekable();
-        let all = self.list(if proof { "proof" } else { "work" }, &dear(most));
-        let mut all = all.filter(move |(.., claim)| is_theirs(claim)).peekable();
-        std::iter::from_fn(move || {
-            let amount = |offer: Option<&(Name, Name, Claim)>| Reverse(offer.map(|(.., claim)| claim.amount));
-            let next = if amount(own.peek()) <= amount(all.peek()) { own.next() } else { all.next() };
-            next.map(|(_, id, claim)| (id, claim))
-        })
+        self.ranked(who, proof, most, u64::MAX)
+    }
+
+    /// Available jobs, highest reward first. Prefer proof jobs on ties, then assignments within each kind.
+    /// Each judged job must fit the current balance individually.
+    pub fn work(&self, who: &str) -> impl Iterator<Item = (Name, Claim)> {
+        let most = self.purse(&Place::Person(who.into())).sum() / bond(1);
+        let checked = self.offers(who, true, u64::MAX);
+        let judged = self.ranked(who, false, most, most);
+        merge(checked, judged, |a, b| a.1.amount >= b.1.amount)
+    }
+
+    pub(crate) fn ranked(
+        &self,
+        who: &str,
+        proof: bool,
+        public: u64,
+        assigned: u64,
+    ) -> impl Iterator<Item = (Name, Claim)> {
+        let (kind, target) = if proof { ("proof", "verify") } else { ("work", "for") };
+        let own = self.index(&format!("{target} {who}"), &dear(assigned));
+        let all = self.index(kind, &dear(public)).filter(move |(.., c)| c.payer != who);
+        merge(own, all, |a, b| a.2.amount >= b.2.amount).map(|(_, id, claim)| (id, claim))
     }
 
     /// All claims that there ever were. For one of them, or those of somebody, there are faster ways.
@@ -865,7 +883,8 @@ impl Claim {
                 match (&*self.by, &*self.proof) {
                     ("", "") => push(&["work", dear]),
                     ("", _) => push(&["proof", dear]),
-                    (by, _) => push(&["for", by, dear]),
+                    (by, "") => push(&["for", by, dear]),
+                    (by, _) => push(&["verify", by, dear]),
                 }
             }
             Phase::Open => push(&["mine", &self.payer, &day(0)]),
@@ -881,6 +900,19 @@ impl Claim {
         }
         lists
     }
+}
+
+fn merge<T>(
+    a: impl Iterator<Item = T>,
+    b: impl Iterator<Item = T>,
+    first: impl Fn(&T, &T) -> bool,
+) -> impl Iterator<Item = T> {
+    let (mut a, mut b) = (a.peekable(), b.peekable());
+    std::iter::from_fn(move || match (a.peek(), b.peek()) {
+        (Some(x), Some(y)) if first(x, y) => a.next(),
+        (_, Some(_)) => b.next(),
+        _ => a.next(),
+    })
 }
 
 /// Sorts large amounts before small ones. (No amount is larger than 1000000000.)

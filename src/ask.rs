@@ -122,7 +122,7 @@ pub fn todo(ledger: &Ledger, who: &str) -> impl Iterator<Item = (String, String)
             )
         })
     });
-    let offers = ledger.offers(who, false, most).map(move |(id, claim)| {
+    let offers = ledger.ranked(who, false, most, most).map(move |(id, claim)| {
         let reward = claim.reward.sum();
         // (free tokens go to the fee first)
         let free = match claim.reward.free.saturating_sub(fee(reward)) {
@@ -146,8 +146,7 @@ pub fn todo(ledger: &Ledger, who: &str) -> impl Iterator<Item = (String, String)
         };
         (format!("claim {id} {who}"), why)
     });
-    let theirs = ledger.list(&format!("for {who}"), "");
-    let theirs = theirs.filter(move |(_, id, _)| ledger.check(&format!("claim {id} {who}")).is_err());
+    let theirs = ledger.index(&format!("for {who}"), "").take_while(move |(.., c)| c.amount > most);
     let theirs = theirs.map(move |(_, id, claim)| {
         (format!("cancel {id} {who}"), format!("{who} lacks the bond of {} for it now", bond(claim.amount)))
     });

@@ -1301,3 +1301,61 @@ fn usage_follows_other_writers_eviction_and_replacement() {
     drop(reader);
     std::fs::remove_dir_all(folder).unwrap();
 }
+
+#[test]
+fn work_matches_a_full_scan_as_funds_and_claims_change() {
+    let proof = format!("sha256-{}", sha(b"a"));
+    let mut ledger = run("deposit ann 50000\ndeposit bob 1000\ndeposit eve 100");
+    for i in 0..300 {
+        let maker = ["", " bob", " eve"][i % 3];
+        let rule = if i % 2 == 0 { format!(" {proof}") } else { String::new() };
+        add(&mut ledger, &format!("offer job{i} ann {}{maker}{rule}", 2 + i % 7)).unwrap();
+    }
+    for line in [
+        "offer self bob 12",
+        "withdraw bob 976",
+        "claim job1 bob",
+        "prove job4 bob 61",
+        "cancel job10 ann",
+        "deposit bob 32",
+        "day",
+    ] {
+        add(&mut ledger, line).unwrap();
+        let claims = ledger.claims();
+        for who in ["bob", "eve", "ann", "new"] {
+            let mut expected = claims
+                .iter()
+                .filter(|(id, c)| {
+                    if c.proof.is_empty() {
+                        ledger.check(&format!("claim {id} {who}")).is_ok()
+                    } else {
+                        ledger.check(&format!("prove {id} {who} 61")).is_ok()
+                    }
+                })
+                .collect::<Vec<_>>();
+            expected.sort_by_key(|(_, c)| (std::cmp::Reverse(c.amount), c.proof.is_empty(), c.by.is_empty()));
+            let actual = ledger.work(who).map(|(id, _)| id.to_string()).collect::<Vec<_>>();
+            assert!(actual.iter().eq(expected.iter().map(|(id, _)| *id)), "{who} after {line}");
+        }
+    }
+}
+
+#[test]
+fn assigned_jobs_keep_their_combined_cursor_and_public_price_cutoff() {
+    let proof = format!("sha256-{}", sha(b"a"));
+    let ledger = run(&format!(
+        "deposit ann 200\noffer a ann 10 bob\noffer b ann 10 bob {proof}\noffer c ann 9 bob\noffer d ann 8 bob {proof}\noffer e ann 7"
+    ));
+    let all = ledger.list("for bob", "").collect::<Vec<_>>();
+    assert_eq!(all.iter().map(|(_, id, _)| id.as_str()).collect::<String>(), "abcd");
+    for (i, (cursor, ..)) in all.iter().enumerate() {
+        let rest = ledger.list("for bob", cursor).map(|(_, id, _)| id).collect::<String>();
+        assert_eq!(rest, &"abcd"[i..]);
+    }
+    assert_eq!(ledger.offers("bob", false, 0).map(|(id, _)| id).collect::<String>(), "ac");
+    assert_eq!(ledger.work("bob").map(|(id, _)| id).collect::<String>(), "bd");
+    assert_eq!(
+        crate::todo(&ledger, "bob").map(|(event, _)| event).collect::<Vec<_>>(),
+        ["cancel a bob", "cancel c bob"]
+    );
+}
