@@ -169,6 +169,41 @@ impl Ledger {
         self.open.has(id) || self.over.has(id)
     }
 
+    /// Who has tokens here and a name that this new one can be mistaken for: two letters in another order, signs that
+    /// look alike, or in a longer name one letter too many, too few, or another one. Numbers tell people apart, and so do
+    /// letters that stand alone, as in `worker-b`.
+    pub fn like(&self, who: &str) -> Option<String> {
+        let is_here = |who: &str| self.judges.contains(who) || self.purse(&Place::Person(who.into())).sum() > 0;
+        if who.len() > events::NAME || is_here(who) {
+            return None;
+        }
+        let signs: Vec<char> = who.chars().collect();
+        let with = |from: usize, to: usize, middle: &[char]| -> String {
+            signs[..from].iter().chain(middle).chain(&signs[to..]).collect()
+        };
+        let mut all = vec![who.to_lowercase(), who.to_uppercase()];
+        for at in 0..=signs.len() {
+            if let [a, b, ..] = signs[at..] {
+                all.push(with(at, at + 2, &[b, a]));
+            }
+            let sign = signs.get(at).copied();
+            let alike = ["0oO", "1lIi"].into_iter().filter(|alike| sign.is_some_and(|sign| alike.contains(sign)));
+            all.extend(alike.flat_map(str::chars).map(|other| with(at, at + 1, &[other])));
+            if signs.len() > 4 {
+                let letters = || ('a'..='z').chain(['-', '.']);
+                all.extend(letters().map(|more| with(at, at, &[more])));
+                let is_end =
+                    |at: Option<usize>| at.and_then(|at| signs.get(at)).is_none_or(|sign| ['-', '.'].contains(sign));
+                let is_alone = is_end(at.checked_sub(1)) && is_end(Some(at + 1));
+                if sign.is_some_and(|sign| !sign.is_ascii_digit()) && !is_alone {
+                    all.push(with(at, at + 1, &[]));
+                    all.extend(letters().map(|other| with(at, at + 1, &[other])));
+                }
+            }
+        }
+        all.into_iter().find(|other| is_here(other))
+    }
+
     /// Where tokens are.
     pub fn places(&self) -> impl Iterator<Item = (Place, Purse)> {
         let held = self.open.from("").flat_map(|(id, claim)| claim.places(id));

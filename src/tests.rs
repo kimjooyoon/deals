@@ -1007,3 +1007,38 @@ fn what_has_a_name_happens_once() {
     assert_eq!((has(&ledger, "ann"), has(&ledger, "bob")), ((0, 35), (0, 46)));
     assert!(crate::ended(&ledger, "ann", 0..9).next().is_none(), "it says nothing about any work");
 }
+
+/// Whoever pays a wrong name never sees the tokens again.
+#[test]
+fn a_new_name_can_look_like_another() {
+    let people = ["bob", "charlie", "u1", "ann", "worker-a"].map(|who| format!("deposit {who} 100\n")).concat();
+    let ledger = run(&format!("{people}judge judy"));
+    for (new, other) in [
+        ("bbo", "bob"),
+        ("b0b", "bob"),
+        ("BOB", "bob"),
+        ("charly", ""),
+        ("charli", "charlie"),
+        ("charliie", "charlie"),
+        ("charlle", "charlie"),
+        ("jduy", "judy"),
+        ("u2", ""),
+        ("rob", ""),
+        ("anna", ""),
+        ("", ""),
+        ("harlie", "charlie"),
+        ("xharlie", "charlie"),
+        ("charliex", "charlie"),
+        ("charlei", "charlie"),
+        ("char1ie", "charlie"),
+        ("charlie1", ""),
+        ("worker-b", ""),
+        ("workera", "worker-a"),
+        ("Bob", "bob"),
+        ("judy", ""),
+        ("u", ""),
+    ] {
+        assert_eq!(ledger.like(new).unwrap_or_default(), other, "{new}");
+    }
+    assert_eq!(ledger.like(&format!("{}bbo", "x".repeat(1_000_000))), None, "that would take for ever");
+}
