@@ -700,7 +700,11 @@ pub const EVENTS: [Event; 15] = [
         By::Word(2),
         "takes back an offer that nobody has claimed; whom it is for can do so too if they lack the bond, or WHO left disputes undecided",
     ),
-    Event("claim NAME WHO", By::Word(2), "says that the work is done, and sets a bond aside"),
+    Event(
+        "claim NAME WHO",
+        By::Word(2),
+        "says that the work is done, and sets a bond aside; on `due_on_day` it is paid, unless somebody disputes it",
+    ),
     Event(
         "check HEX",
         By::Nobody,
