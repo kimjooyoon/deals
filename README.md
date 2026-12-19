@@ -2,49 +2,25 @@
 
 # deals
 
-무료 지급, 지불, 작업 보상, 분쟁을 한 줄에 하나씩 적으면 정산해 주는 언어입니다. [WTN](https://github.com/kimjooyoon/wtn) 계획서의 정산 규칙을 실행합니다. 실제 돈은 다루지 않습니다.
+Settles payments, rewards and disputes, one event on a line. Part of [WTN](https://github.com/kimjooyoon/wtn). No real money.
 
 ```text
-grant ann 1000          # 무료 토큰
-deposit bob 500         # 밖에서 들어온 토큰
+grant ann 1000
+deposit bob 500
 deposit carol 100
-offer report ann 50     # ann이 보상을 걸어 둔다
-claim report bob        # bob이 일을 마쳤다고 하고 담보를 맡긴다
-judge dave              # dave를 판정자로 임명한다
-dispute report carol    # carol이 자기 토큰을 걸고 이의를 낸다
-clear report dave       # dave가 bob의 손을 든다
+offer report ann 50
+claim report bob
+judge dave
+dispute report carol
+clear report dave
 ```
 
-```sh
-cargo run --release -- examples/season.deals balance bob
-cargo run --release -- examples/season.deals audit
-cargo run --release -- examples/season.deals mcp     # 에이전트용 MCP 서버
-```
+`deals` prints the questions as JSON, `deals FILE balance bob` answers one, `deals FILE batch -` many, and `deals FILE mcp` serves them. `records` gives evidence for [needs](https://github.com/kimjooyoon/needs).
 
-## 규칙
+- Events only move tokens, and free ones stay free: [`a_move_keeps_free`](spec/antt/src/Deals.antt), [`a_move_keeps_earned`](spec/antt/src/Deals.antt). At the end of a season all free tokens end, also those in an offer.
+- The fee is 5%, rounded up, so splitting saves nothing: [`splitting_saves_nothing`](spec/antt/src/Deals.antt).
+- A claim needs an offer and a bond of 4 times the reward. It is paid after 7 days without a dispute. If refuted, the bond goes to the payer.
+- A dispute costs a stake as large as the reward, which goes to the claimer if the dispute is wrong. Only a judge who has no part in it decides. Without a decision in 14 days, all get back what they put in.
+- In a signed document (`deals FILE key bank`) people sign their own events, and only the first key grants, deposits, sets the day and names judges. It has to be trusted with these, and to refuse one person with several names.
 
-- 모든 사건은 토큰을 한 곳에서 다른 곳으로 옮기기만 합니다. 그래서 토큰이 새로 생기거나 사라지지 않고, 무료 토큰이 출금 가능한 토큰으로 바뀌지도 않습니다([`a_move_keeps_free`](spec/antt/src/Deals.antt), [`a_move_keeps_earned`](spec/antt/src/Deals.antt)).
-- 사람 사이를 오가는 토큰에는 수수료 5%를 올림해서 뗍니다. 나눠 내도 줄어들지 않습니다([`splitting_saves_nothing`](spec/antt/src/Deals.antt)).
-- 지불할 사람이 먼저 보상을 걸어 둬야 청구할 수 있습니다. 동의 없이 남의 토큰을 묶을 수 없습니다.
-- 보상을 청구하는 사람은 보상의 4배를 담보로 맡깁니다. 7일 안에 이의가 없으면 지급됩니다.
-- 청구가 반박되면 담보는 지불하려던 사람에게 갑니다. 임명된 판정자만 판정할 수 있고, 청구자, 지불자, 이의를 낸 사람은 자기 일을 판정할 수 없습니다.
-- 이의를 내려면 보상만큼 걸어야 합니다. 이의가 틀리면 그 토큰은 청구자에게 갑니다. 그래서 남의 지급을 공짜로 미룰 수 없습니다.
-- 14일 안에 판정이 없으면 세 사람 모두 걸어 둔 것을 돌려받습니다.
-- 보상을 걸 때 받을 사람을 정해 두면 그 사람만 청구할 수 있습니다.
-- 시즌이 끝나면 맡겨 둔 것까지 무료 토큰이 모두 만료됩니다. 그래서 무료 토큰으로 약속한 보상은 시즌이 끝나면 사라집니다.
-
-## 평판
-
-`records WHO`는 그 사람이 산 것의 결과를 [needs](https://github.com/kimjooyoon/needs) 문서에 넣을 문장으로 바꿉니다. 지급된 일은 추천이 되고, 반박된 일은 반대가 됩니다.
-
-## 서명
-
-새 문서를 `deals FILE key bank`로 시작하면 bank가 관리자가 되고, 모든 사건에 서명이 붙습니다. 지불, 보상, 청구, 이의, 판정은 본인만, 무료 지급과 입금, 날짜, 임명은 관리자만 적을 수 있습니다. 첫 줄에 키가 없는 문서에는 누구나 무엇이든 적을 수 있습니다. 서명 방식은 [lines](https://github.com/kimjooyoon/lines)에 있습니다.
-
-## 아직 막지 못하는 것
-
-- 한 사람이 여러 이름으로 키를 받을 수 있습니다. 관리자가 확인하고 키를 추가해야 합니다.
-- 기한 안에 판정이 없으면 일을 마친 사람도 보상을 받지 못합니다. 관리자는 판정자를 넉넉히 임명해야 합니다.
-- 무료 지급, 입금 기록, 날짜, 판정자 임명은 관리자를 믿어야 합니다.
-
-규칙의 수식은 AnTT로 증명했습니다. Rust 프로그램은 증명한 것이 아니라 무작위 사건으로 시험했습니다([src/tests.rs](src/tests.rs)).
+The rules are proved, the program is tested with random events: [src/tests.rs](src/tests.rs).
