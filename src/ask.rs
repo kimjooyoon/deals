@@ -134,7 +134,10 @@ pub fn todo(ledger: &Ledger, who: &str) -> impl Iterator<Item = (String, String)
         let why = if is_judged { why } else { why + "; nobody could judge a dispute, and it would stay unpaid" };
         (format!("claim {id} {who}"), why)
     });
-    own.chain(judged).chain(offers).filter(|(event, _)| ledger.check(event).is_ok())
+    let theirs = ledger.list(&format!("for {who}"), "").map(move |(_, id, claim)| {
+        (format!("cancel {id} {who}"), format!("{who} lacks the bond of {} for it now", bond(claim.amount)))
+    });
+    own.chain(judged).chain(offers).chain(theirs).filter(|(event, _)| ledger.check(event).is_ok())
 }
 
 fn own_todo(ledger: &Ledger, who: &str, id: &str, claim: &Claim) -> Option<(String, String)> {

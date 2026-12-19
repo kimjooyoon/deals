@@ -290,12 +290,17 @@ impl Ledger {
             }
             ["cancel", id, who] => {
                 let mut claim = self.claim(id, Phase::Offered)?;
-                if who != claim.payer {
-                    return Err(format!("only {} can cancel {id}", claim.payer));
+                // Else a rival could order more than the maker has bonds for, and complain of what they didn't take.
+                let lacks_bond = claim.proof.is_empty() && spend(&claim.by, bond(claim.amount)).is_err();
+                if who != claim.payer && !(who == claim.by && lacks_bond) {
+                    return Err(format!(
+                        "only {} can cancel {id}, or whom it is for if they lack the bond",
+                        claim.payer
+                    ));
                 }
-                let is_late = !claim.by.is_empty() && self.day > claim.since;
+                let is_late = !claim.by.is_empty() && !lacks_bond && self.day > claim.since;
                 (claim.phase, claim.since) = (if is_late { Phase::Ignored } else { Phase::Cancelled }, self.day);
-                change.moves = vec![(Place::Reward(id.into()), person(who), claim.reward)];
+                change.moves = vec![(Place::Reward(id.into()), person(&claim.payer), claim.reward)];
                 change.claim = Some((id.into(), claim));
             }
             ["claim", id, who] => {
@@ -646,7 +651,11 @@ pub const EVENTS: [Event; 15] = [
         "sets a reward aside for some work, which only the second one can claim; or for content that has this hash or \
          that the program with this hash accepts: no bond, no days to wait, and nobody judges",
     ),
-    Event("cancel NAME WHO", By::Word(2), "takes back an offer that nobody has claimed"),
+    Event(
+        "cancel NAME WHO",
+        By::Word(2),
+        "takes back an offer that nobody has claimed; whom it is for can do so too if they lack the bond",
+    ),
     Event("claim NAME WHO", By::Word(2), "says that the work is done, and sets a bond aside"),
     Event(
         "check HEX",

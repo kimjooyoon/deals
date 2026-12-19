@@ -235,6 +235,23 @@ fn nobody_is_made_to_pay() {
     refused(&ledger, "claim c ann");
 }
 
+/// A rival can order more than somebody has bonds for. That is no reason to complain of them.
+#[test]
+fn who_lacks_the_bond_sends_an_offer_back() {
+    let start = "deposit ann 500\ndeposit bob 500\noffer c bob 100 ann\noffer d bob 100 ann\n";
+    refused(&run(start), "cancel c ann");
+    let ledger = run(&format!("{start}claim c ann\nday\nday"));
+    let todo: Vec<String> = crate::todo(&ledger, "ann").map(|(event, _)| event).collect();
+    assert_eq!(todo, ["cancel d ann"]);
+    refused(&ledger, "cancel d dan");
+    for who in ["ann", "bob"] {
+        let ledger = run(&format!("{start}claim c ann\nday\nday\ncancel d {who}"));
+        assert_eq!((ledger.claims()["d"].phase, has(&ledger, "bob")), (Phase::Cancelled, (0, 400)));
+    }
+    let proof = format!("deposit bob 9\noffer c bob 2 ann sha256-{}", "0".repeat(64));
+    refused(&run(&proof), "cancel c ann");
+}
+
 #[test]
 fn a_dispute_costs_the_one_who_is_wrong() {
     let disputed = "deposit ann 500\ndeposit bob 500\noffer c bob 100\nclaim c ann\ndispute c dan";
@@ -696,7 +713,7 @@ fn nothing_that_can_be_done_is_left_out() {
                     (format!("clear {id} {who}"), true),
                     (format!("refute {id} {who}"), true),
                     (format!("dispute {id} {who}"), is_payer),
-                    (format!("cancel {id} {who}"), is_payer && is_late),
+                    (format!("cancel {id} {who}"), is_payer && is_late || claim.by == who),
                 ] {
                     let can = ledger.check(&event).is_ok();
                     assert_eq!(said.contains(&event), can && is_wanted, "{event} for {who}: {claim:?}");
