@@ -994,6 +994,8 @@ fn what_has_a_name_happens_once() {
     ] {
         assert_eq!(ledger.check(line).unwrap_err(), why, "{line}");
     }
+    let claim = |id| ask(&ledger, "claim", id);
+    assert_eq!((claim("rent")["amount"].clone(), claim("rent")["phase"].clone()), (40.into(), "given".into()));
     // Nobody can take it for an offer, or the other way round.
     refused(&ledger, "offer rent ann 5");
     refused(&ledger, "claim rent bob");
