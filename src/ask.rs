@@ -33,6 +33,12 @@ pub const TOOL: Tool<Ledger> = Tool {
             help: "the claims that wait for a judge",
             answer: |ledger, _| Ok(list(ledger, |claim| claim.phase == Phase::Disputed)),
         },
+        Question {
+            name: "records",
+            argument: Some("who"),
+            help: "what somebody bought, as evidence and complaints to `add` to a document of `needs`; WHO DAY for what ended since a day",
+            answer: records,
+        },
         Question { name: "audit", argument: None, help: "where all tokens are, and if they add up", answer: audit },
     ],
 };
@@ -70,6 +76,32 @@ fn claim(ledger: &Ledger, id: &str) -> Result<Value, String> {
 
 fn due(ledger: &Ledger, _: &str) -> Result<Value, String> {
     Ok(list(ledger, |claim| matches!(claim.phase, Phase::Open | Phase::Disputed) && Ledger::due(claim) <= ledger.day))
+}
+
+/// Only days that are over count, so that asking from the day in the first line on gives each record once.
+fn records(ledger: &Ledger, argument: &str) -> Result<Value, String> {
+    let (who, since) = argument.split_once(' ').unwrap_or((argument, "0"));
+    let since: u64 = since.trim().parse().map_err(|_| format!("{since} isn't a day"))?;
+    let mut lines = vec![format!("# the next time, ask for `records {who} {}`", ledger.day)];
+    let bought =
+        ledger.claims.iter().filter(|(_, claim)| claim.payer == who && (since..ledger.day).contains(&claim.since));
+    for (id, claim) in bought {
+        // (an order of `needs` calls its offers NEED.PRODUCT)
+        let Some((_, product)) = id.rsplit_once('.') else { continue };
+        match claim.phase {
+            Phase::Paid => lines.push(format!(
+                "evidence {id}.paid by {who} about {product} level=purchased \"Paid {} on day {}\"",
+                claim.amount, claim.since
+            )),
+            Phase::Refuted => {
+                lines.push(format!(
+                    "complaint {id}.refuted by {who} about {product} \"A judge found that it wasn't done\""
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(lines.join("\n").into())
 }
 
 fn audit(ledger: &Ledger, _: &str) -> Result<Value, String> {

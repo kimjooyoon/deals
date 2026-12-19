@@ -224,6 +224,24 @@ fn an_offer_can_be_for_one_only() {
 }
 
 #[test]
+fn records_tell_each_purchase_once() {
+    let deal = |id: &str| format!("offer {id} bob 100 ann\nclaim {id} ann\n");
+    let week = "day\n".repeat(WINDOW as usize);
+    let mut ledger = run(&format!("deposit ann 900\ndeposit bob 500\n{}{week}settle n.p", deal("n.p")));
+    assert_eq!(ask(&ledger, "records", "bob").as_str().unwrap().lines().count(), 1, "the day isn't over");
+    format!("day\n{}dispute n.q dan\nrefute n.q carl\nday", deal("n.q"))
+        .lines()
+        .for_each(|l| ledger.add(0, l).unwrap());
+    let lines = |argument: &str| -> Vec<String> {
+        ask(&ledger, "records", argument).as_str().unwrap().lines().skip(1).map(String::from).collect()
+    };
+    assert_eq!(lines("bob").len(), 2);
+    assert!(lines("bob 7")[0].starts_with("evidence n.p.paid by bob about p level=purchased"));
+    assert!(lines("bob 8")[0].starts_with("complaint n.q.refuted by bob about q"));
+    assert_eq!((lines("bob 9").len(), lines("ann").len()), (0, 0));
+}
+
+#[test]
 fn everyone_signs_what_is_theirs() {
     let file = std::env::temp_dir().join(format!("deals-{}", std::process::id()));
     let (path, ours) = (file.to_str().unwrap(), file.with_extension("keys"));

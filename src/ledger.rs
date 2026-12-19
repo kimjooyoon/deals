@@ -87,7 +87,7 @@ pub struct Claim {
     pub amount: u64,
     pub disputed_by: String,
     pub phase: Phase,
-    /// The day on which its window started, or that of the judges.
+    /// The day on which its window started, or that of the judges, or on which it ended.
     pub since: u64,
 }
 
@@ -215,7 +215,7 @@ impl Ledger {
                         change.moves = hand_over(stake.clone(), &claim.by, self.purse(&stake)).into();
                     }
                     _ => {
-                        claim.phase = Phase::Refuted;
+                        (claim.phase, claim.since) = (Phase::Refuted, self.day);
                         change.moves = self.release(id, &claim.payer, &claim.by);
                         let stake = Place::Stake(id.into());
                         change.moves.push((
@@ -254,7 +254,7 @@ impl Ledger {
                         self.day
                     ));
                 }
-                claim.phase = Phase::Paid;
+                (claim.phase, claim.since) = (Phase::Paid, self.day);
                 change.moves = self.release(id, &claim.by, &claim.payer);
                 change.claim = Some((id.into(), claim));
             }
