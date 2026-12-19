@@ -164,40 +164,32 @@ fn records(ledger: &Ledger, argument: &str) -> Result<Value, String> {
     let (who, since) = argument.split_once(' ').unwrap_or((argument, "0"));
     let since: u64 = since.trim().parse().map_err(|_| format!("{since} isn't a day"))?;
     let mut lines = vec![format!("# the next time, ask for `records {who} {}`", ledger.day)];
-    lines.extend(ended(ledger, who, since..ledger.day).into_iter().map(|(_, line)| line));
+    let mut ended: Vec<_> = ended(ledger, who, since..ledger.day).collect();
+    ended.sort();
+    lines.extend(ended.into_iter().map(|(_, line)| line));
     Ok(lines.join("\n").into())
 }
 
-/// What came of somebody's purchases in these days: the names of the claims, and statements for `needs`.
-pub fn ended(ledger: &Ledger, who: &str, days: Range<u64>) -> Vec<(String, String)> {
-    let mut lines = Vec::new();
-    let bought = ledger.bought(who).filter(|(_, claim)| days.contains(&claim.since));
-    for (id, claim) in bought {
+/// What came of somebody's purchases in these days, the last one first: the names of the claims, and statements for `needs`.
+pub fn ended<'a>(ledger: &'a Ledger, who: &'a str, days: Range<u64>) -> impl Iterator<Item = (String, String)> + 'a {
+    let bought = ledger.bought(who).filter(move |(_, claim)| days.contains(&claim.since));
+    bought.filter_map(move |(id, Claim { phase, amount, since, .. })| {
         // (an order of `needs` calls its offers NEED.PRODUCT)
-        let Some((_, product)) = id.rsplit_once('.') else { continue };
-        match claim.phase {
-            Phase::Paid if claim.amount > 0 => lines.push((
-                id.clone(),
-                format!(
-                    "evidence {id}.paid by {who} about {product} level=purchased \"Paid {} on day {}\"",
-                    claim.amount, claim.since
-                ),
-            )),
-            Phase::Refuted => {
-                lines.push((
-                    id.clone(),
-                    format!("complaint {id}.refuted by {who} about {product} \"A judge found that it wasn't done\""),
-                ));
+        let (_, product) = id.rsplit_once('.')?;
+        let line = match phase {
+            Phase::Paid if amount > 0 => {
+                format!("evidence {id}.paid by {who} about {product} level=purchased \"Paid {amount} on day {since}\"")
             }
-            Phase::Ignored => lines.push((
-                id.clone(),
-                format!("complaint {id}.ignored by {who} about {product} \"Offered, and not taken for days\""),
-            )),
-            _ => {}
-        }
-    }
-    lines.sort();
-    lines
+            Phase::Refuted => {
+                format!("complaint {id}.refuted by {who} about {product} \"A judge found that it wasn't done\"")
+            }
+            Phase::Ignored => {
+                format!("complaint {id}.ignored by {who} about {product} \"Offered, and not taken for days\"")
+            }
+            _ => return None,
+        };
+        Some((id, line))
+    })
 }
 
 fn audit(ledger: &Ledger, _: &str) -> Result<Value, String> {
