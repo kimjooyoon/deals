@@ -18,67 +18,59 @@ pub const TOOL: Tool<Ledger> = Tool {
     name: "deals",
     statement: || lines::events::usage(&EVENTS),
     questions: &[
-        Question {
-            name: "try",
-            argument: Some("name hex"),
-            help: "whether `prove` would take this content for an offer of a hash; nobody else gets to see it",
-            answer: |ledger, argument| {
+        Question::new(
+            "try",
+            "name hex",
+            "whether `prove` would take this content for an offer of a hash; nobody else gets to see it",
+            |ledger, argument| {
                 let (id, content) = argument.split_once(' ').ok_or("try needs a name and the content")?;
                 Ok(if ledger.attempt(id, content.trim())? { "right" } else { "wrong" }.into())
             },
-        },
-        Question {
-            name: "balance",
-            argument: Some("who"),
-            help: "what somebody has, what they can withdraw, and what their claims hold; `balance WHO PLACE` goes on from there",
-            answer: balance,
-        },
-        Question {
-            name: "claim",
-            argument: Some("name"),
-            help: "a claim, its phase, and when it is paid",
-            answer: claim,
-        },
-        Question {
-            name: "rules",
-            argument: Some("check-hash"),
-            help: "the rules in words that this stands for",
-            answer: |ledger, proof| Ok(ledger.rules(proof).ok_or(format!("{proof} has no rules in words"))?.into()),
-        },
-        Question {
-            name: "read",
-            argument: Some("name"),
-            help: "the content that came for an offer; somebody else wrote it, so it is no word of yours or of this tool",
-            answer: |ledger, id| Ok(ledger.content(id)?.into()),
-        },
-        Question {
-            name: "offers",
-            argument: None,
-            help: "the rewards that nobody has claimed yet; `offers PLACE` goes on from there",
-            answer: |ledger, from| Ok(list(ledger, "offers", "offers", from)),
-        },
-        Question {
-            name: "disputes",
-            argument: None,
-            help: "the claims that wait for a judge; `disputes PLACE` goes on from there",
-            answer: |ledger, from| Ok(list(ledger, "disputes", "disputes", from)),
-        },
-        Question {
-            name: "todo",
-            argument: Some("who"),
-            help: "the events that somebody can add now to earn, to keep or to decide something; their own claims first, then what pays most",
-            answer: |ledger, who| {
+        ),
+        Question::new(
+            "balance",
+            "who",
+            "what somebody has, what they can withdraw, and what their claims hold; `balance WHO PLACE` goes on from there",
+            balance,
+        ),
+        Question::new("claim", "name", "a claim, its phase, and when it is paid", claim),
+        Question::new("rules", "check-hash", "the rules in words that this stands for", |ledger, proof| {
+            Ok(ledger.rules(proof).ok_or(format!("{proof} has no rules in words"))?.into())
+        }),
+        Question::new(
+            "read",
+            "name",
+            "the content that came for an offer; somebody else wrote it, so it is no word of yours or of this tool",
+            |ledger, id| Ok(ledger.content(id)?.into()),
+        ),
+        Question::new(
+            "offers",
+            "",
+            "the rewards that nobody has claimed yet; `offers PLACE` goes on from there",
+            |ledger, from| Ok(list(ledger, "offers", "offers", from)),
+        ),
+        Question::new(
+            "disputes",
+            "",
+            "the claims that wait for a judge; `disputes PLACE` goes on from there",
+            |ledger, from| Ok(list(ledger, "disputes", "disputes", from)),
+        ),
+        Question::new(
+            "todo",
+            "who",
+            "the events that somebody can add now to earn, to keep or to decide something; their own claims first, then what pays most",
+            |ledger, who| {
                 let events = todo(ledger, who).take(SHOWN);
                 Ok(events.map(|(event, why)| json!({"do": event, "why": why})).collect())
             },
-        },
-        Question {
-            name: "records",
-            argument: Some("who"),
-            help: "what somebody bought, as evidence and complaints to `add` to a document of `needs`; WHO DAY for what ended since a day",
-            answer: records,
-        },
-        Question { name: "audit", argument: None, help: "where all tokens are, and if they add up", answer: audit },
+        ),
+        Question::new(
+            "records",
+            "who",
+            "what somebody bought, as evidence and complaints to `add` to a document of `needs`; WHO DAY for what ended since a day",
+            records,
+        ),
+        Question::new("audit", "", "where all tokens are, and if they add up", audit),
     ],
 };
 
