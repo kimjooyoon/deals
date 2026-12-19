@@ -235,6 +235,29 @@ fn nobody_is_made_to_pay() {
     refused(&ledger, "claim c ann");
 }
 
+/// Nobody knows who was right, so all get their own back. But nobody has to work for such a payer again.
+#[test]
+fn who_leaves_disputes_undecided_can_be_refused() {
+    let start = "deposit ann 900\ndeposit eve 500\ndeposit bob 900\noffer c eve 100 ann\nclaim c ann\n";
+    let offer = "offer d eve 100 ann\noffer e bob 100 ann\n";
+    let lapsed = format!("{start}dispute c eve\n{}", "day\n".repeat(JUDGE_WINDOW as usize));
+    for (before, is_undecided) in [
+        (start, false),
+        (&format!("{start}judge jo\ndispute c eve\nrefute c jo\n"), false),
+        (&format!("{start}dispute c eve\n"), true),
+        (&lapsed, true),
+    ] {
+        let mut ledger = run(&format!("{before}{offer}"));
+        assert_eq!((ledger.undecided("eve") == 1, ledger.undecided("bob")), (is_undecided, 0));
+        let hint = crate::todo(&ledger, "ann").find(|(event, _)| event == "claim d ann").unwrap().1;
+        assert_eq!(hint.contains("1 disputes of eve undecided: `add cancel d ann` refuses"), is_undecided, "{hint}");
+        refused(&ledger, "cancel e ann");
+        assert_eq!(add(&mut ledger, "cancel d ann").is_ok(), is_undecided);
+        let late = run(&format!("{before}{offer}day\ncancel d eve"));
+        assert_eq!(late.claims()["d"].phase, if is_undecided { Phase::Cancelled } else { Phase::Ignored });
+    }
+}
+
 /// A rival can order more than somebody has bonds for. That is no reason to complain of them.
 #[test]
 fn who_lacks_the_bond_sends_an_offer_back() {
@@ -596,12 +619,23 @@ fn what_is_over_is_known_for_ever() {
     let store = || lines::Store::<Ledger>::with_keys(&file, folder.join("keys")).with_cache(folder.join("cache"));
     let deals = |n: u32| format!("offer n.{n}.p ann 5 bob\noffer m.{n}.p eve 5 bob\ncancel n.{n}.p ann\n");
     let text: String = (0..1000).map(deals).collect();
-    std::fs::write(&file, format!("deposit ann 100\ndeposit eve 9000\n{text}")).unwrap();
+    std::fs::write(
+        &file,
+        format!(
+            "deposit ann 100\ndeposit bob 99\ndeposit eve 9000\noffer x eve 5 bob\nclaim x bob\ndispute x eve\n{text}"
+        ),
+    )
+    .unwrap();
     let claims = store().read().unwrap().claims();
     // (the second one starts from what the first one saved)
     let mut again = store();
     let ledger = again.read().unwrap();
-    assert!(claims.len() == 2000 && ledger.claims() == claims && ledger.list("offers", "").count() == 1000);
+    assert!(
+        claims.len() == 2001
+            && ledger.undecided("eve") == 1
+            && ledger.claims() == claims
+            && ledger.list("offers", "").count() == 1000
+    );
     assert_eq!(ledger.bought("ann").map(|(id, _)| id).next(), Some("n.999.p".into()));
     assert!(ledger.bought("eve").next().is_none());
     let called = |start: &str| ledger.called(start).count();
@@ -660,6 +694,8 @@ fn lists_are_right(ledger: &Ledger, line: &str) {
         same(&format!("of {who}"), &|claim| {
             [&claim.by, &claim.payer, &claim.disputed_by].iter().any(|name| **name == who)
         });
+        let undecided = |claim: &&crate::Claim| claim.payer == who && is(claim, &[Phase::Disputed, Phase::Lapsed]);
+        assert_eq!(ledger.undecided(who), claims.values().filter(undecided).count() as u64, "{who} after {line}");
     }
     assert!(
         claims
@@ -713,7 +749,10 @@ fn nothing_that_can_be_done_is_left_out() {
                     (format!("clear {id} {who}"), true),
                     (format!("refute {id} {who}"), true),
                     (format!("dispute {id} {who}"), is_payer),
-                    (format!("cancel {id} {who}"), is_payer && is_late || claim.by == who),
+                    (
+                        format!("cancel {id} {who}"),
+                        is_payer && is_late || claim.by == who && ledger.check(&format!("claim {id} {who}")).is_err(),
+                    ),
                 ] {
                     let can = ledger.check(&event).is_ok();
                     assert_eq!(said.contains(&event), can && is_wanted, "{event} for {who}: {claim:?}");

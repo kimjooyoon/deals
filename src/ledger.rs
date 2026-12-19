@@ -101,6 +101,7 @@ pub struct Ledger {
     state: Whole<State>,
     /// The tokens that aren't set aside for a claim.
     places: Map<Purse>,
+    undecided: Map<u64>,
     /// The claims that aren't over.
     open: Map<Claim>,
     /// In which lists those are, see [`Claim::lists`], and when they are due.
@@ -203,6 +204,11 @@ impl Ledger {
         self.over.of(0, payer)
     }
 
+    /// How many things that somebody bought were disputed without a decision, so that they paid nothing.
+    pub fn undecided(&self, payer: &str) -> u64 {
+        self.undecided.get(payer).unwrap_or(0)
+    }
+
     /// The claims that are called `START` or `START.ANYTHING`, also those that are over.
     pub fn called(&self, start: &str) -> impl Iterator<Item = (String, Claim)> {
         let is_called =
@@ -290,15 +296,15 @@ impl Ledger {
             }
             ["cancel", id, who] => {
                 let mut claim = self.claim(id, Phase::Offered)?;
-                // Else a rival could order more than the maker has bonds for, and complain of what they didn't take.
-                let lacks_bond = claim.proof.is_empty() && spend(&claim.by, bond(claim.amount)).is_err();
-                if who != claim.payer && !(who == claim.by && lacks_bond) {
-                    return Err(format!(
-                        "only {} can cancel {id}, or whom it is for if they lack the bond",
-                        claim.payer
-                    ));
+                // Else a rival could order more than the maker has bonds for, and complain of what they didn't take. Nor has
+                // anybody to work for who may take the work and not pay.
+                let may_refuse = claim.proof.is_empty()
+                    && (spend(&claim.by, bond(claim.amount)).is_err() || self.undecided(&claim.payer) > 0);
+                if who != claim.payer && !(who == claim.by && may_refuse) {
+                    let payer = claim.payer;
+                    return Err(format!("only {payer} can cancel {id}, or whom it is for if they lack the bond"));
                 }
-                let is_late = !claim.by.is_empty() && !lacks_bond && self.day > claim.since;
+                let is_late = !claim.by.is_empty() && !may_refuse && self.day > claim.since;
                 (claim.phase, claim.since) = (if is_late { Phase::Ignored } else { Phase::Cancelled }, self.day);
                 change.moves = vec![(Place::Reward(id.into()), person(&claim.payer), claim.reward)];
                 change.claim = Some((id.into(), claim));
@@ -480,6 +486,7 @@ impl lines::Document for Ledger {
     fn parts(&mut self) -> Vec<&mut dyn Part> {
         let mut parts = self.over.parts();
         parts.extend(self.places.parts());
+        parts.extend(self.undecided.parts());
         parts.extend(self.open.parts());
         parts.extend(self.lists.parts());
         parts.push(&mut self.state);
@@ -525,12 +532,19 @@ impl Ledger {
             self.put(&to, &mut change.claim, |purse| add(purse, part));
         }
         if let Some((id, claim)) = change.claim {
-            let (is_over, is_due) = (claim.phase.is_over(), claim.due(&id));
+            let is_undecided = |claim: &Claim| matches!(claim.phase, Phase::Disputed | Phase::Lapsed);
+            let (is_over, is_due, is_now) = (claim.phase.is_over(), claim.due(&id), is_undecided(&claim));
             if is_over {
                 self.over.push(&id, [&claim.payer, first(&id)], &claim)?;
             }
             let mut before = None;
             self.open.update(id.clone(), |there| before = std::mem::replace(there, (!is_over).then_some(claim)));
+            if let Some(before) = before.as_ref().filter(|before| is_undecided(before) != is_now) {
+                self.undecided.update(before.payer.clone(), |count| {
+                    let others = count.unwrap_or(0) - u64::from(!is_now);
+                    *count = Some(others + u64::from(is_now));
+                });
+            }
             // (every day asks for these)
             let was_due = before.as_ref().and_then(|claim| claim.due(&id));
             if was_due != is_due {
@@ -654,7 +668,7 @@ pub const EVENTS: [Event; 15] = [
     Event(
         "cancel NAME WHO",
         By::Word(2),
-        "takes back an offer that nobody has claimed; whom it is for can do so too if they lack the bond",
+        "takes back an offer that nobody has claimed; whom it is for can do so too if they lack the bond, or WHO left disputes undecided",
     ),
     Event("claim NAME WHO", By::Word(2), "says that the work is done, and sets a bond aside"),
     Event(

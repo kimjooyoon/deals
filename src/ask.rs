@@ -132,9 +132,18 @@ pub fn todo(ledger: &Ledger, who: &str) -> impl Iterator<Item = (String, String)
         let why = format!("if it is done: pays {}{free}, needs a bond of {}", reward - fee(reward), bond(claim.amount));
         let is_judged = ledger.judges.iter().any(|judge| judge != who && *judge != claim.payer);
         let why = if is_judged { why } else { why + "; nobody could judge a dispute, and it would stay unpaid" };
+        let why = match ledger.undecided(&claim.payer) {
+            0 => why,
+            n if claim.by == who => {
+                format!("{why}; {n} disputes of {} undecided: `add cancel {id} {who}` refuses", claim.payer)
+            }
+            n => format!("{why}; {n} disputes of {} undecided", claim.payer),
+        };
         (format!("claim {id} {who}"), why)
     });
-    let theirs = ledger.list(&format!("for {who}"), "").map(move |(_, id, claim)| {
+    let theirs = ledger.list(&format!("for {who}"), "");
+    let theirs = theirs.filter(move |(_, id, _)| ledger.check(&format!("claim {id} {who}")).is_err());
+    let theirs = theirs.map(move |(_, id, claim)| {
         (format!("cancel {id} {who}"), format!("{who} lacks the bond of {} for it now", bond(claim.amount)))
     });
     own.chain(judged).chain(offers).chain(theirs).filter(|(event, _)| ledger.check(event).is_ok())
