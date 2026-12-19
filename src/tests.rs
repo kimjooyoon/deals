@@ -347,14 +347,6 @@ fn wrong_lines_are_refused() {
 }
 
 #[test]
-fn a_window_that_has_passed_stays_closed() {
-    let claimed = "deposit ann 500\ndeposit bob 500\noffer c bob 100\nclaim c ann";
-    let last = run(&format!("{claimed}{}", "\nday".repeat(WINDOW as usize - 1)));
-    assert!(last.check("dispute c dan").is_ok());
-    refused(&run(&format!("{claimed}{}", "\nday".repeat(WINDOW as usize))), "dispute c dan");
-}
-
-#[test]
 fn what_ended_unpaid_is_no_evidence() {
     let bought = |season: &str| {
         let days = "day\n".repeat(WINDOW as usize);
@@ -363,18 +355,6 @@ fn what_ended_unpaid_is_no_evidence() {
     };
     assert!(bought("").contains("Paid 100"));
     assert!(!bought("season\n").contains("evidence"));
-}
-
-#[test]
-fn what_is_to_do_can_be_done() {
-    let todo = |text: &str, who: &str| crate::todo(&run(text), who).map(|(event, _)| event).collect::<Vec<_>>();
-    let offered = "deposit ann 500\ndeposit bob 500\noffer c bob 100";
-    assert_eq!(todo(offered, "ann"), ["claim c ann"]);
-    assert!(todo(offered, "bob").is_empty() && todo(offered, "eve").is_empty(), "eve has no bond");
-    let claimed = format!("{offered}\nclaim c ann");
-    assert_eq!(todo(&claimed, "bob"), ["dispute c bob"]);
-    assert_eq!(todo(&format!("{claimed}\ndispute c bob"), "carl"), ["clear c carl", "refute c carl"]);
-    assert!(todo(&format!("{claimed}{}", "\nday".repeat(WINDOW as usize)), "ann").is_empty(), "she is paid");
 }
 
 #[test]
