@@ -1,5 +1,7 @@
 //! The questions that people and agents can ask.
 
+use std::ops::Range;
+
 use lines::{Question, Tool, Value, json};
 
 use crate::ledger::{Claim, EVENTS, Ledger, Phase, Place, Purse, fee};
@@ -131,15 +133,14 @@ fn records(ledger: &Ledger, argument: &str) -> Result<Value, String> {
     let (who, since) = argument.split_once(' ').unwrap_or((argument, "0"));
     let since: u64 = since.trim().parse().map_err(|_| format!("{since} isn't a day"))?;
     let mut lines = vec![format!("# the next time, ask for `records {who} {}`", ledger.day)];
-    lines.extend(ended(ledger, who, since).into_iter().map(|(_, line)| line));
+    lines.extend(ended(ledger, who, since..ledger.day).into_iter().map(|(_, line)| line));
     Ok(lines.join("\n").into())
 }
 
-/// What came of somebody's purchases since a day: the names of the claims, and statements for `needs`.
-pub fn ended(ledger: &Ledger, who: &str, since: u64) -> Vec<(String, String)> {
+/// What came of somebody's purchases in these days: the names of the claims, and statements for `needs`.
+pub fn ended(ledger: &Ledger, who: &str, days: Range<u64>) -> Vec<(String, String)> {
     let mut lines = Vec::new();
-    let bought =
-        ledger.claims.iter().filter(|(_, claim)| claim.payer == who && (since..ledger.day).contains(&claim.since));
+    let bought = ledger.claims.iter().filter(|(_, claim)| claim.payer == who && days.contains(&claim.since));
     for (id, claim) in bought {
         // (an order of `needs` calls its offers NEED.PRODUCT)
         let Some((_, product)) = id.rsplit_once('.') else { continue };
