@@ -96,14 +96,12 @@ fn silence(claim: &Claim) -> String {
 pub fn todo(ledger: &Ledger, who: &str) -> impl Iterator<Item = (String, String)> {
     let tomorrow = format!("{:010}", ledger.day + 1);
     let own = ledger.list(&format!("mine {who}"), "").take_while(move |(from, ..)| **from < *tomorrow);
-    let own = own.map(|(_, id, claim)| (id, claim));
+    let own = own.flat_map(|(_, id, claim)| own_todo(ledger, who, &id, &claim));
     let judged = ledger.judges.contains(who).then(|| ledger.list("disputes", ""));
-    let judged = judged.into_iter().flatten().map(|(_, id, claim)| (id, claim));
-    let judged =
-        judged.filter(|(_, claim)| ![&claim.by, &claim.payer, &claim.disputed_by].iter().any(|name| **name == *who));
+    let judged = judged.into_iter().flatten();
+    let judged = judged.filter(|(.., claim)| !claim.people().iter().any(|name| **name == *who));
     let most = ledger.purse(&Place::Person(who.into())).sum() / bond(1);
-    let own = own.flat_map(|(id, claim)| own_todo(ledger, who, &id, &claim));
-    let judged = judged.flat_map(move |(id, claim)| {
+    let judged = judged.flat_map(move |(_, id, claim)| {
         let (pays, due) = (fee(claim.amount), Ledger::due(&claim));
         let doubt = if claim.is_doubted { format!("; {} found it wrong", claim.judged_by) } else { String::new() };
         let none = silence(&claim);
@@ -162,18 +160,17 @@ pub(crate) fn own_todo(ledger: &Ledger, who: &str, id: &str, claim: &Claim) -> O
 }
 
 fn audit(ledger: &Ledger, _: &str) -> Result<Value, String> {
-    let mut sums = [("people", 0), ("held", 0), ("fees", 0), ("expired", 0), ("withdrawn", 0)];
+    let (mut people, mut held) = (0, 0);
     for (place, purse) in ledger.places() {
-        let kind = match place {
-            Place::Person(_) => 0,
-            Place::Reward(_) | Place::Bond(_) | Place::Stake(_) => 1,
-            Place::Fees => 2,
-            Place::Expired => 3,
-            Place::Withdrawn => 4,
-        };
-        sums[kind].1 += purse.sum();
+        match place {
+            Place::Person(_) => people += purse.sum(),
+            Place::Reward(_) | Place::Bond(_) | Place::Stake(_) => held += purse.sum(),
+            Place::Fees | Place::Expired | Place::Withdrawn => {}
+        }
     }
-    let adds_up = sums.iter().map(|(_, sum)| sum).sum::<u64>() == ledger.issued.sum();
-    let places: Value = sums.into_iter().map(|(kind, sum)| (kind.to_string(), json!(sum))).collect();
-    Ok(json!({"issued": ledger.issued.sum(), "places": places, "adds_up": adds_up}))
+    let [issued, fees, expired, withdrawn] =
+        [ledger.issued, ledger.fees, ledger.expired, ledger.withdrawn].map(Purse::sum);
+    let places = json!({"people": people, "held": held, "fees": fees, "expired": expired, "withdrawn": withdrawn});
+    let adds_up = people + held + fees + expired + withdrawn == issued;
+    Ok(json!({"issued": issued, "places": places, "adds_up": adds_up}))
 }

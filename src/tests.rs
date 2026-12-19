@@ -719,7 +719,11 @@ fn what_is_over_is_known_for_ever() {
         ),
     )
     .unwrap();
-    let claims = store().read().unwrap().claims();
+    let (claims, places) = {
+        let mut first = store();
+        let ledger = first.read().unwrap();
+        (ledger.claims(), ledger.places().collect::<Vec<_>>())
+    };
     // (the second one starts from what the first one saved)
     let mut again = store();
     let ledger = again.read().unwrap();
@@ -728,6 +732,8 @@ fn what_is_over_is_known_for_ever() {
             && ledger.undecided("eve") == 1
             && ledger.lost("cy") == 1
             && ledger.claims() == claims
+            && places.len() > 1000
+            && ledger.places().eq(places)
             && ledger.list("offers", "").count() == 1000
     );
     assert_eq!(ledger.bought("ann").map(|(id, _)| id).next(), Some("n.999.p".into()));

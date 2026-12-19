@@ -104,8 +104,8 @@ pub struct Claim {
 pub struct Ledger {
     text: Option<Text>,
     state: Whole<State>,
-    /// The tokens that aren't set aside for a claim.
-    places: Map<Purse>,
+    /// The tokens that people have.
+    people: Map<Purse>,
     undecided: Map<u64>,
     lost: Map<u64>,
     /// The claims that aren't over.
@@ -128,6 +128,9 @@ pub struct State {
     pub lapsed: u64,
     /// All tokens that ever came in.
     pub issued: Purse,
+    pub fees: Purse,
+    pub expired: Purse,
+    pub withdrawn: Purse,
     pub judges: BTreeSet<String>,
     /// The programs that can check content, in hexadecimal digits, by their hashes.
     pub checks: BTreeMap<String, String>,
@@ -158,9 +161,14 @@ struct Change {
 
 impl Ledger {
     pub fn purse(&self, place: &Place) -> Purse {
-        match place.claim() {
-            Some(id) => self.open.get(id).and_then(|mut claim| claim.held(place).copied()).unwrap_or_default(),
-            None => self.places.get(&place.key()).unwrap_or_default(),
+        match place {
+            Place::Person(who) => self.people.get(who).unwrap_or_default(),
+            Place::Reward(id) | Place::Bond(id) | Place::Stake(id) => {
+                self.open.get(id).and_then(|mut claim| claim.held(place).copied()).unwrap_or_default()
+            }
+            Place::Fees => self.fees,
+            Place::Expired => self.expired,
+            Place::Withdrawn => self.withdrawn,
         }
     }
 
@@ -216,8 +224,9 @@ impl Ledger {
     /// Where tokens are.
     pub fn places(&self) -> impl Iterator<Item = (Place, Purse)> {
         let held = self.open.from("").flat_map(|(id, claim)| claim.places(id));
-        let others = self.places.from("").map(|(key, purse)| (Place::from_key(key), purse));
-        others.chain(held.filter(|(_, purse)| purse.sum() > 0))
+        let people = self.people.from("").map(|(who, purse)| (Place::Person(who.into()), purse));
+        let others = [(Place::Fees, self.fees), (Place::Expired, self.expired), (Place::Withdrawn, self.withdrawn)];
+        people.chain(others).chain(held).filter(|(_, purse)| purse.sum() > 0)
     }
 
     /// The claims in a list, from a place in it on, each with its place.
@@ -293,18 +302,21 @@ impl Ledger {
 
     /// Changes what is in a place, which may be held by the claim that an event is about.
     fn put(&mut self, place: &Place, about: &mut Option<(Name, Claim)>, change: impl Fn(&mut Purse)) {
-        let Some(id) = place.claim() else {
-            return self.places.update(place.key(), |there| {
+        match place {
+            Place::Person(who) => self.people.update(who.clone(), |there| {
                 let mut purse = there.unwrap_or_default();
                 change(&mut purse);
                 *there = Some(purse).filter(|purse| purse.sum() > 0);
-            });
-        };
-        if let Some((_, claim)) = about.as_mut().filter(|(name, _)| name == id) {
-            claim.held(place).into_iter().for_each(change);
-        } else {
-            self.open
-                .update(id.into(), |claim| claim.iter_mut().filter_map(|claim| claim.held(place)).for_each(change));
+            }),
+            Place::Reward(id) | Place::Bond(id) | Place::Stake(id) => match about {
+                Some((name, claim)) if name == id => claim.held(place).into_iter().for_each(change),
+                _ => self.open.update(id.clone(), |claim| {
+                    claim.iter_mut().filter_map(|claim| claim.held(place)).for_each(change);
+                }),
+            },
+            Place::Fees => change(&mut self.state.fees),
+            Place::Expired => change(&mut self.state.expired),
+            Place::Withdrawn => change(&mut self.state.withdrawn),
         }
     }
 
@@ -317,6 +329,10 @@ impl Ledger {
             let has = purse.sum();
             purse.take(amount).ok_or_else(|| format!("{who} has only {has}"))
         };
+        let new = |payer: &str, by: &str, amount: u64| {
+            let (payer, by, offered, since) = (payer.into(), by.into(), self.day, self.day);
+            Claim { payer, by, amount, offered, since, ..Claim::default() }
+        };
         // Who got no answer sends it again, and it must not happen twice.
         let given = |name: &[&str], payer: &str, by: &str, amount: u64| {
             let Some(name) = name.first() else { return Ok(None) };
@@ -324,14 +340,7 @@ impl Ledger {
             match self.find(name) {
                 Some(claim) if same(&claim) => Err(format!("{name} is done already, on day {}", claim.since)),
                 Some(_) => Err(format!("{name} is something else: nothing was done, so take another name")),
-                None => {
-                    let (payer, by, offered, since) = (payer.into(), by.into(), self.day, self.day);
-                    let phase = Phase::Given;
-                    Ok(Some((
-                        Name::from(*name),
-                        Claim { by, payer, amount, offered, since, phase, ..Claim::default() },
-                    )))
-                }
+                None => Ok(Some((Name::from(*name), Claim { phase: Phase::Given, ..new(payer, by, amount) }))),
             }
         };
         let mut change = Change::default();
@@ -377,10 +386,7 @@ impl Ledger {
                 }
                 let reward = spend(payer, more_than_fee(n)?)?;
                 change.moves = vec![(person(payer), Place::Reward(id.into()), reward)];
-                let (by, payer, proof) = (by.into(), payer.into(), proof.into());
-                let (amount, offered, since) = (reward.sum(), self.day, self.day);
-                let claim = Claim { by, payer, proof, amount, offered, since, ..Claim::default() };
-                change.claim = Some((id.into(), claim));
+                change.claim = Some((id.into(), Claim { proof: proof.into(), ..new(payer, by, reward.sum()) }));
             }
             ["cancel", id, who] => {
                 let mut claim = self.claim(id, Phase::Offered)?;
@@ -412,7 +418,7 @@ impl Ledger {
                 let bond = spend(who, bond).map_err(|e| format!("{e}, and the bond is {bond}"))?;
                 change.moves = vec![(person(who), Place::Bond(id.into()), bond)];
                 (claim.by, claim.phase, claim.since) = (who.into(), Phase::Open, self.day);
-                change.brings = content.iter().map(|content| check::bytes(content)).next().transpose()?.is_some();
+                change.brings = content.first().map(|content| check::bytes(content)).transpose()?.is_some();
                 change.claim = Some((id.into(), claim));
             }
             ["prove", id, who, content] => {
@@ -441,9 +447,7 @@ impl Ledger {
             [event @ ("dispute" | "clear" | "refute"), id, who] => {
                 let wanted = if event == "dispute" { Phase::Open } else { Phase::Disputed };
                 let mut claim = self.claim(id, wanted)?;
-                if who == claim.by
-                    || event != "dispute" && [&claim.payer, &claim.disputed_by].iter().any(|name| **name == *who)
-                {
+                if who == claim.by || event != "dispute" && claim.people().iter().any(|name| **name == *who) {
                     return Err(format!("{who} has a part in {id}, and can't {event} it"));
                 }
                 let has_lapsed = !claim.disputed_by.is_empty() && claim.judged_by.is_empty();
@@ -456,9 +460,8 @@ impl Ledger {
                 if event != "dispute" && !self.judges.contains(who) {
                     return Err(format!("{who} isn't a judge"));
                 }
-                let parts = [&claim.by, &claim.payer, &claim.disputed_by];
                 let has_others =
-                    self.judges.iter().any(|judge| judge != who && parts.iter().all(|part| *part != judge));
+                    self.judges.iter().any(|judge| judge != who && claim.people().iter().all(|part| *part != judge));
                 if event != "dispute" && claim.judged_by == who && has_others {
                     return Err(format!("{who} has judged {id}, and now it needs another judge"));
                 }
@@ -567,8 +570,8 @@ impl Ledger {
             vec![(Place::Stake(id.into()), Place::Person(claim.disputed_by.clone()), claim.stake)]
         } else if claim.phase == Phase::Disputed {
             claim.phase = Phase::Lapsed;
-            let people = [&claim.payer, &claim.by, &claim.disputed_by].map(|who| Place::Person(who.clone()));
-            claim.places(id).into_iter().zip(people).map(|((place, part), who)| (place, who, part)).collect()
+            let back = claim.places(id).into_iter().zip(claim.people());
+            back.map(|((place, part), who)| (place, Place::Person(who.clone()), part)).collect()
         } else {
             // (free tokens may have ended while they were set aside, and a record of them would be a lie)
             (claim.phase, claim.amount) = (Phase::Paid, claim.reward.sum());
@@ -604,7 +607,7 @@ impl lines::Document for Ledger {
 
     fn parts(&mut self) -> Vec<&mut dyn Part> {
         let mut parts = self.over.parts();
-        parts.extend(self.places.parts());
+        parts.extend(self.people.parts());
         parts.extend(self.undecided.parts());
         parts.extend(self.lost.parts());
         parts.extend(self.open.parts());
@@ -657,7 +660,9 @@ impl Ledger {
                 (claim.phase, claim.phase.is_over(), claim.due(&id), is_undecided(&claim));
             // (no name has a space in it)
             let failed = matches!(phase, Phase::Refuted | Phase::Ignored);
-            let of_product = (failed || phase == Phase::Paid).then(|| name!("{} {}", claim.by, product(&id)));
+            // (the product is what follows the last dot)
+            let product = id.rsplit_once('.').map_or("", |(_, product)| product);
+            let of_product = (failed || phase == Phase::Paid).then(|| name!("{} {product}", claim.by));
             if is_over {
                 self.over.push(&id, [&claim.payer, first(&id), of_product.as_deref().unwrap_or_default()], &claim)?;
             }
@@ -669,8 +674,8 @@ impl Ledger {
             self.open.update(id.clone(), |there| before = std::mem::replace(there, (!is_over).then_some(claim)));
             if let Some(before) = before.as_ref().filter(|before| is_undecided(before) != is_now) {
                 self.undecided.update(before.payer.clone(), |count| {
-                    let others = count.unwrap_or(0) - u64::from(!is_now);
-                    *count = Some(others + u64::from(is_now));
+                    let known = count.unwrap_or(0);
+                    *count = Some(if is_now { known + 1 } else { known - 1 });
                 });
             }
             if phase != Phase::Disputed && before.as_ref().is_some_and(|before| before.phase == Phase::Disputed) {
@@ -697,39 +702,13 @@ impl Ledger {
     }
 }
 
-impl Place {
-    /// The claim that these tokens are set aside for.
-    fn claim(&self) -> Option<&str> {
-        match self {
-            Place::Reward(id) | Place::Bond(id) | Place::Stake(id) => Some(id),
-            _ => None,
-        }
-    }
-
-    /// The kind and the name. No name has a space in it.
-    fn key(&self) -> Name {
-        let (kind, name) = match self {
-            Place::Person(name) => ("person", name.as_str()),
-            Place::Fees => ("fees", ""),
-            Place::Expired => ("expired", ""),
-            _ => ("withdrawn", ""),
-        };
-        name!("{kind} {name}")
-    }
-
-    fn from_key(key: &str) -> Place {
-        let (kind, name) = key.split_once(' ').unwrap_or((key, ""));
-        match kind {
-            "person" => Place::Person(name.into()),
-            "fees" => Place::Fees,
-            "expired" => Place::Expired,
-            _ => Place::Withdrawn,
-        }
-    }
-}
-
 impl Claim {
-    /// What is set aside for it.
+    /// The payer, the claimant, and the one who disputes it, or `""`.
+    pub(crate) fn people(&self) -> [&Name; 3] {
+        [&self.payer, &self.by, &self.disputed_by]
+    }
+
+    /// What each of them has set aside for it.
     fn places(&self, id: &str) -> [(Place, Purse); 3] {
         [
             (Place::Reward(id.into()), self.reward),
@@ -757,7 +736,7 @@ impl Claim {
     /// question reads only the claims that it is about.
     fn lists(&self, id: &str) -> Vec<Name> {
         // (who pays may be the one who disputes it; that is the same list)
-        let people = [&self.by, &self.payer, &self.disputed_by].into_iter().filter(|who| !who.is_empty());
+        let people = self.people().into_iter().filter(|who| !who.is_empty());
         let mut lists: Vec<Name> = people.map(|who| name!("of {who} {id}")).collect();
         let mut push = |words: &[&str]| lists.push([words, &[id]].concat().join(" ").into());
         let day = |day: u64| format!("{day:010}");
@@ -777,8 +756,7 @@ impl Claim {
             Phase::Disputed => {
                 let due = &*day(Ledger::due(self));
                 push(&["disputes", due]);
-                let sides = BTreeSet::from([&self.by, &self.payer, &self.disputed_by]);
-                sides.into_iter().for_each(|who| push(&["in", who, due]));
+                BTreeSet::from(self.people()).into_iter().for_each(|who| push(&["in", who, due]));
             }
             _ => {}
         }
@@ -789,11 +767,6 @@ impl Claim {
 /// Sorts large amounts before small ones. (No amount is larger than 1000000000.)
 fn dear(amount: u64) -> String {
     format!("{:010}", 9_999_999_999 - amount.min(9_999_999_999))
-}
-
-/// What follows the last dot.
-fn product(id: &str) -> &str {
-    id.rsplit_once('.').map_or("", |(_, product)| product)
 }
 
 /// The name up to its first dot.

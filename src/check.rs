@@ -13,7 +13,7 @@
 use std::fmt::Display;
 
 use sha2::{Digest, Sha256};
-use wasmi::{Config, Engine, Func, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, TypedFunc};
+use wasmi::{Config, Engine, Func, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
 
 use crate::rule;
 use crate::rules::{CHECK_PAGES, CHECK_STEPS, PROOF_BYTES};
@@ -29,7 +29,7 @@ pub fn rules(program: &[u8]) -> Option<&str> {
 pub fn valid(program: &[u8]) -> Result<(), String> {
     match rules(program) {
         Some(rules) => rule::check(rules),
-        None => start(program, None).map(|_| ()),
+        None => run(program, None).map(|_| ()),
     }
 }
 
@@ -37,7 +37,7 @@ pub fn accepts(program: &[u8], content: &[u8]) -> Result<bool, String> {
     match rules(program) {
         // (all of it is text, or it can't be what the rules mean)
         Some(rules) => std::str::from_utf8(content).map_or(Ok(false), |content| rule::accept(rules, content)),
-        None => start(program, Some(content))?.accepts(content),
+        None => run(program, Some(content)),
     }
 }
 
@@ -56,19 +56,13 @@ pub fn hash(content: &[u8]) -> String {
     Sha256::digest(content).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// A program that has started.
-struct Check {
-    store: Store<StoreLimits>,
-    memory: Memory,
-    check: TypedFunc<(i32, i32), i32>,
-}
-
 fn wrong(error: impl Display) -> String {
     format!("the check fails: {error}")
 }
 
-/// Starts a program for this content, or says why it can't check anything. Without content, code to try does nothing.
-fn start(program: &[u8], content: Option<&[u8]>) -> Result<Check, String> {
+/// Starts a program and asks it about this content, or says why it can't check anything. Without content it only starts,
+/// and code to try does nothing.
+fn run(program: &[u8], content: Option<&[u8]>) -> Result<bool, String> {
     let mut config = Config::default();
     config.consume_fuel(true).floats(false);
     let engine = Engine::new(&config);
@@ -92,14 +86,9 @@ fn start(program: &[u8], content: Option<&[u8]>) -> Result<Check, String> {
     let instance = linker.instantiate_and_start(&mut store, &module).map_err(wrong)?;
     let memory = instance.get_memory(&store, "memory").ok_or("the check has no memory")?;
     let check = instance.get_typed_func::<(i32, i32), i32>(&store, "check").map_err(wrong)?;
-    Ok(Check { store, memory, check })
-}
-
-impl Check {
-    fn accepts(mut self, content: &[u8]) -> Result<bool, String> {
-        let start = self.memory.data_size(&self.store);
-        self.memory.grow(&mut self.store, content.len().div_ceil(PAGE) as u64).map_err(wrong)?;
-        self.memory.write(&mut self.store, start, content).map_err(wrong)?;
-        Ok(self.check.call(&mut self.store, (start as i32, content.len() as i32)).map_err(wrong)? == 1)
-    }
+    let Some(content) = content else { return Ok(false) };
+    let start = memory.data_size(&store);
+    memory.grow(&mut store, content.len().div_ceil(PAGE) as u64).map_err(wrong)?;
+    memory.write(&mut store, start, content).map_err(wrong)?;
+    Ok(check.call(&mut store, (start as i32, content.len() as i32)).map_err(wrong)? == 1)
 }
