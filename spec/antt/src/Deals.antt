@@ -52,6 +52,11 @@ rounding_down_is_free = refl
 pub a_bond_pays_the_judge : (reward : ℕ) → fee reward ≤ fee (reward * bond_multiple)
 a_bond_pays_the_judge reward = omega
 
+-- From a lost bond the payer gets as much as the reward, and the fees the rest. So a payer with two judges of their own has,
+-- with the reward that they don't pay, at most half of what the maker loses.
+pub a_lost_bond_is_no_prize : (reward : ℕ) → reward + reward ≤ reward * bond_multiple
+a_lost_bond_is_no_prize reward = omega
+
 -- Free tokens, and the others.
 pub record Purse : Type 0 where
   pub free : ℕ

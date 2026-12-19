@@ -208,7 +208,7 @@ fn no_way_around_the_fee() {
     let paid = run(&format!("deposit ann 400\ndeposit bob 100\noffer c bob 100\nclaim c ann\n{days}"));
     assert_eq!((has(&paid, "ann"), has(&paid, "bob")), ((0, 495), (0, 0)));
     let refuted = run("deposit ann 400\ndeposit bob 100\noffer c bob 100\nclaim c ann\ndispute c dan\nrefute c carl");
-    assert_eq!((has(&refuted, "ann"), has(&refuted, "bob")), ((0, 0), (0, 480)));
+    assert_eq!((has(&refuted, "ann"), has(&refuted, "bob")), ((0, 0), (0, 195)));
 }
 
 #[test]
@@ -257,10 +257,10 @@ fn it_takes_two_judges_to_take_a_bond() {
     let two = format!("{one}judge jo\n");
     let end = |text: String| ["ann", "eve", "carl", "jo"].map(|who| has(&run(&text), who).1);
     let week = "day\n".repeat(WINDOW as usize);
-    assert_eq!(end(format!("{one}refute c carl")), [0, 580, 5, 0], "there is nobody else to ask");
+    assert_eq!(end(format!("{one}refute c carl")), [0, 295, 5, 0], "there is nobody else to ask");
     assert_eq!(end(format!("{two}refute c carl")), [0, 0, 0, 0]);
-    assert_eq!(end(format!("{two}refute c carl\nrefute c jo")), [0, 580, 5, 5]);
-    assert_eq!(end(format!("{two}refute c carl\n{week}")), [0, 580, 5, 0], "nobody has anything against it");
+    assert_eq!(end(format!("{two}refute c carl\nrefute c jo")), [0, 295, 5, 5]);
+    assert_eq!(end(format!("{two}refute c carl\n{week}")), [0, 295, 5, 0], "nobody has anything against it");
     assert_eq!(end(format!("{two}refute c carl\nclear c jo\n{week}")), [590, 0, 0, 5]);
     let doubted = run(&format!("{two}refute c carl"));
     refused(&doubted, "refute c carl");

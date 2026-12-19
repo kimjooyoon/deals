@@ -443,8 +443,7 @@ impl Ledger {
                         change.moves = hand_over(Place::Stake(id.into()), &claim.by, claim.stake).into();
                         pay_judge(&mut change.moves, who, claim.amount);
                     }
-                    // Who wins this way gets the bond, so that one judge who is wrong one time in five would make it pay to
-                    // dispute work that was done.
+                    // One judge who is wrong one time in three would make it pay to dispute work that was done.
                     _ if has_others && !claim.is_doubted => {
                         (claim.judged_by, claim.is_doubted, claim.since) = (who.into(), true, self.day);
                     }
@@ -790,7 +789,7 @@ pub const EVENTS: [Event; 15] = [
     Event(
         "refute NAME WHO",
         By::Word(2),
-        "a judge finds it wrong: if another judge agrees, or none says anything for days, the bond goes to the payer, and those judges get as much as for the other answer",
+        "a judge finds it wrong: if another judge agrees, or none says anything for days, the bond is lost, the payer gets the reward back and as much of the bond, and those judges get as much as for the other answer",
     ),
     Event(
         "day",
@@ -848,13 +847,18 @@ fn refute(id: &str, claim: &Claim, judges: &[&str]) -> Vec<(Place, Place, Purse)
     moves
 }
 
-/// Ends a claim: all that was set aside for it goes to the winner. There is a fee on what was the loser's.
+/// Ends a claim: the winner gets back what they set aside, and as much as the reward from the loser, less a fee. What is
+/// left of a bond goes to the fees as well. With all of it, a payer could pay two judges to lie.
 fn release(id: &str, claim: &Claim, is_right: bool) -> Vec<(Place, Place, Purse)> {
-    let [reward, bond, _] = claim.places(id);
-    let (winner, back, won) = if is_right { (&claim.by, bond, reward) } else { (&claim.payer, reward, bond) };
-    let mut moves = vec![(back.0, Place::Person(winner.clone()), back.1)];
-    moves.extend(hand_over(won.0, winner, won.1));
-    moves
+    let [(reward_at, reward), (bond_at, mut bond), _] = claim.places(id);
+    if is_right {
+        let back = (bond_at, Place::Person(claim.by.clone()), bond);
+        return [back].into_iter().chain(hand_over(reward_at, &claim.by, reward)).collect();
+    }
+    // (there is less if free tokens ended meanwhile)
+    let part = bond.take(claim.amount.min(bond.sum())).unwrap_or_default();
+    let back = (reward_at, Place::Person(claim.payer.clone()), reward);
+    [(bond_at.clone(), Place::Fees, bond), back].into_iter().chain(hand_over(bond_at, &claim.payer, part)).collect()
 }
 
 fn more_than_fee(digits: &str) -> Result<u64, String> {
