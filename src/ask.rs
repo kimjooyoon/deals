@@ -77,28 +77,26 @@ fn show_claim(ledger: &Ledger, id: &str, claim: &Claim) -> Value {
 }
 
 fn list(ledger: &Ledger, wanted: impl Fn(&Claim) -> bool) -> Value {
-    let claims = ledger.claims.iter().filter(|(_, claim)| wanted(claim));
+    let claims = ledger.open.iter().filter(|(_, claim)| wanted(claim));
     claims.map(|(id, claim)| show_claim(ledger, id, claim)).collect::<Vec<_>>().into()
 }
 
 fn balance(ledger: &Ledger, who: &str) -> Result<Value, String> {
     let purse = ledger.purse(&Place::Person(who.into()));
-    let held = list(ledger, |claim| {
-        (claim.by == who || claim.payer == who) && matches!(claim.phase, Phase::Offered | Phase::Open | Phase::Disputed)
-    });
+    let held = list(ledger, |claim| claim.by == who || claim.payer == who);
     Ok(json!({"who": who, "free": purse.free, "earned": purse.earned, "can_withdraw": purse.earned, "held": held}))
 }
 
 fn claim(ledger: &Ledger, id: &str) -> Result<Value, String> {
-    let claim = ledger.claims.get(id).ok_or(format!("there is no claim {id}"))?;
-    Ok(show_claim(ledger, id, claim))
+    let claim = ledger.find(id).ok_or(format!("there is no claim {id}"))?;
+    Ok(show_claim(ledger, id, &claim))
 }
 
 /// Each of these events can be added as the document is now.
 pub fn todo(ledger: &Ledger, who: &str) -> Vec<(String, String)> {
     let mut events = Vec::new();
     let judges = ledger.judges.contains(who);
-    for (id, claim) in &ledger.claims {
+    for (id, claim) in &ledger.open {
         let has_part = [&claim.by, &claim.payer, &claim.disputed_by].contains(&&who.to_string());
         let (reward, due) = (ledger.purse(&Place::Reward(id.clone())).sum(), Ledger::due(claim));
         let mut add = |event: &str, who: &str, why: String| {
@@ -147,7 +145,7 @@ fn records(ledger: &Ledger, argument: &str) -> Result<Value, String> {
 /// What came of somebody's purchases in these days: the names of the claims, and statements for `needs`.
 pub fn ended(ledger: &Ledger, who: &str, days: Range<u64>) -> Vec<(String, String)> {
     let mut lines = Vec::new();
-    let bought = ledger.claims.iter().filter(|(_, claim)| claim.payer == who && days.contains(&claim.since));
+    let bought = ledger.bought(who).filter(|(_, claim)| days.contains(&claim.since));
     for (id, claim) in bought {
         // (an order of `needs` calls its offers NEED.PRODUCT)
         let Some((_, product)) = id.rsplit_once('.') else { continue };
@@ -172,6 +170,7 @@ pub fn ended(ledger: &Ledger, who: &str, days: Range<u64>) -> Vec<(String, Strin
             _ => {}
         }
     }
+    lines.sort();
     lines
 }
 

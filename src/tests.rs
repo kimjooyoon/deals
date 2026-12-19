@@ -62,7 +62,7 @@ fn no_order_of_events_makes_tokens_or_pays_early() {
         for _ in 0..120 {
             let (a, b, n) = (dice.roll(5), dice.roll(5), 1 + dice.roll(60));
             // (names are used once, so later claims need new ones)
-            let c = ledger.claims.len() as u64 + 1 - dice.roll(4).min(ledger.claims.len() as u64);
+            let c = ledger.claims().len() as u64 + 1 - dice.roll(4).min(ledger.claims().len() as u64);
             let line = match dice.roll(if round % 2 == 0 { 17 } else { 20 }) {
                 0 => format!("grant u{a} {}", n * 5),
                 1 => format!("deposit u{a} {}", n * 5),
@@ -83,10 +83,10 @@ fn no_order_of_events_makes_tokens_or_pays_early() {
                 _ => "day".into(),
             };
             let in_time = today < started[c as usize] + WINDOW;
-            let (places, claims) = (ledger.places.clone(), ledger.claims.clone());
+            let (places, claims) = (ledger.places.clone(), ledger.claims());
             if ledger.add(0, &line).is_err() {
                 // What is refused changes nothing.
-                assert!(ledger.places == places && ledger.claims == claims, "{line}");
+                assert!(ledger.places == places && ledger.claims() == claims, "{line}");
                 continue;
             }
             match line.split(' ').next().unwrap() {
@@ -121,7 +121,7 @@ fn no_order_of_events_makes_tokens_or_pays_early() {
             assert_eq!(sum(|p| p.free), ledger.issued.free, "{line}");
             assert_eq!(sum(|p| p.earned), ledger.issued.earned, "{line}");
             assert_eq!(ledger.purse(&Place::Withdrawn).free, 0);
-            for (id, claim) in &ledger.claims {
+            for (id, claim) in &ledger.claims() {
                 let places = [Place::Reward, Place::Bond, Place::Stake].map(|place| place(id.clone()));
                 let held: u64 = places.iter().map(|place| ledger.purse(place).sum()).sum();
                 assert!(held == 0 || [Phase::Offered, Phase::Open, Phase::Disputed].contains(&claim.phase), "{line}");
@@ -551,11 +551,34 @@ fn code_is_paid_for_if_it_works() {
     refused(&offered, "prove o bob 61");
     let before = offered.places.clone();
     assert_eq!(ask(&offered, "try", &format!("o {right}")), "right");
-    assert!(offered.places == before && offered.claims["o"].phase == Phase::Offered, "trying changes nothing");
+    assert!(offered.places == before && offered.claims()["o"].phase == Phase::Offered, "trying changes nothing");
     for wrong in ["o", "q 61", "p 61", "o xx"] {
         assert!(TOOL.questions.iter().find(|q| q.name == "try").is_some_and(|q| (q.answer)(&offered, wrong).is_err()));
     }
     assert_eq!(has(&run(&format!("{start}\nprove o bob {right}")), "bob"), (0, 19));
     // Code may have a memory and a table of its own.
     assert_eq!(offered.attempt("o", &code(&format!("(memory 1) (table 9 funcref) {RIGHT}"))), Ok(true));
+}
+
+#[test]
+fn what_is_over_is_known_for_ever() {
+    let folder = std::env::temp_dir().join(format!("deals-over-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("market.deals").display().to_string();
+    let store = || lines::Store::<Ledger>::with_keys(&file, folder.join("keys")).with_cache(folder.join("cache"));
+    let deals = |n: u32| format!("offer n.{n}.p ann 5 bob\noffer m.{n}.p eve 5 bob\ncancel n.{n}.p ann\n");
+    let text: String = (0..1000).map(deals).collect();
+    std::fs::write(&file, format!("deposit ann 100\ndeposit eve 9000\n{text}")).unwrap();
+    let claims = store().read().unwrap().claims();
+    // (the second one starts from what the first one saved)
+    let mut again = store();
+    let ledger = again.read().unwrap();
+    assert!(claims.len() == 2000 && ledger.claims() == claims && ledger.open.len() == 1000);
+    assert_eq!(ledger.bought("ann").map(|(id, _)| id).next(), Some("n.999.p".into()));
+    assert!(ledger.bought("eve").next().is_none());
+    let called = |start: &str| ledger.called(start).count();
+    assert_eq!((called("n"), called("m"), called("n.7"), called("n.7.p"), called("")), (1000, 1000, 1, 1, 0));
+    refused(ledger, "offer n.5.p ann 5 bob");
+    refused(ledger, "claim n.5.p bob");
+    std::fs::remove_dir_all(folder).unwrap();
 }

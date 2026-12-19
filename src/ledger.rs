@@ -31,7 +31,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use lines::{Part, Signer, Text, Whole};
+use lines::{Log, Part, Signer, Text, Whole};
 use serde::{Deserialize, Serialize};
 
 use crate::check;
@@ -86,6 +86,12 @@ pub enum Phase {
     Lapsed,
 }
 
+impl Phase {
+    pub fn is_over(self) -> bool {
+        !matches!(self, Phase::Offered | Phase::Open | Phase::Disputed)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Claim {
     /// As long as it is only offered: the only one who can claim it, if that isn't anybody.
@@ -108,6 +114,8 @@ pub struct Claim {
 pub struct Ledger {
     text: Option<Text>,
     state: Whole<State>,
+    /// The claims that are over, by their payers, and by what their names start with.
+    over: Log<Claim>,
 }
 
 /// What follows from the events.
@@ -118,7 +126,8 @@ pub struct State {
     pub issued: Purse,
     pub places: BTreeMap<Place, Purse>,
     pub judges: BTreeSet<String>,
-    pub claims: BTreeMap<String, Claim>,
+    /// The claims that aren't over.
+    pub open: BTreeMap<String, Claim>,
     /// The programs that can check content, in hexadecimal digits, by their hashes.
     pub checks: BTreeMap<String, String>,
 }
@@ -146,6 +155,33 @@ struct Change {
 impl Ledger {
     pub fn purse(&self, place: &Place) -> Purse {
         self.places.get(place).copied().unwrap_or_default()
+    }
+
+    pub fn find(&self, id: &str) -> Option<Claim> {
+        self.open.get(id).cloned().or_else(|| self.over.get(id))
+    }
+
+    pub fn has(&self, id: &str) -> bool {
+        self.open.contains_key(id) || self.over.has(id)
+    }
+
+    /// All claims that there ever were. For one of them, or those of somebody, there are faster ways.
+    pub fn claims(&self) -> BTreeMap<String, Claim> {
+        self.over.all().chain(self.open.clone()).collect()
+    }
+
+    /// What somebody paid for, or wanted to, and that is over: the last one first.
+    pub fn bought(&self, payer: &str) -> impl Iterator<Item = (String, Claim)> {
+        self.over.of(0, payer)
+    }
+
+    /// The claims that are called `START` or `START.ANYTHING`, also those that are over.
+    pub fn called(&self, start: &str) -> impl Iterator<Item = (String, Claim)> {
+        let is_called =
+            move |id: &str| id.strip_prefix(start).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'));
+        let open = self.open.range(start.to_string()..).take_while(move |(id, _)| id.starts_with(start));
+        let open = open.map(|(id, claim)| (id.clone(), claim.clone()));
+        open.chain(self.over.of(1, first(start))).filter(move |(id, _)| is_called(id))
     }
 
     /// The first day on which an open claim can be settled, or a disputed one lapses.
@@ -196,7 +232,7 @@ impl Ledger {
                 if by == payer {
                     return Err(format!("{payer} can't work for themself"));
                 }
-                if self.claims.contains_key(name(id)?) {
+                if self.has(name(id)?) {
                     return Err(format!("there is a claim {id} already"));
                 }
                 let reward = spend(name(payer)?, more_than_fee(n)?)?;
@@ -364,7 +400,7 @@ impl Ledger {
 
     /// Whether this content, in hexadecimal digits, is what an offer wants.
     pub fn attempt(&self, id: &str, content: &str) -> Result<bool, String> {
-        let claim = self.claims.get(id).ok_or(format!("there is no claim {id}"))?;
+        let claim = self.find(id).ok_or(format!("there is no claim {id}"))?;
         if claim.proof.is_empty() {
             return Err(format!("{id} has no hash, so people have to judge it"));
         }
@@ -383,18 +419,14 @@ impl Ledger {
 
     /// The claim, if it is in this phase.
     fn claim(&self, id: &str, wanted: Phase) -> Result<Claim, String> {
-        let claim = self.claims.get(id).ok_or(format!("there is no claim {id}"))?;
-        if claim.phase == wanted {
-            Ok(claim.clone())
-        } else {
-            Err(format!("{id} is {:?}, not {wanted:?}", claim.phase))
-        }
+        let claim = self.find(id).ok_or(format!("there is no claim {id}"))?;
+        if claim.phase == wanted { Ok(claim) } else { Err(format!("{id} is {:?}, not {wanted:?}", claim.phase)) }
     }
 
     /// Ends a claim: all that was set aside for it goes to the winner. There is a fee on what was the loser's.
     fn release(&self, id: &str, winner: &str, loser: &str) -> Vec<(Place, Place, Purse)> {
         let (reward, bond) = (Place::Reward(id.into()), Place::Bond(id.into()));
-        let loser_is_payer = self.claims.get(id).is_some_and(|claim| claim.payer == loser);
+        let loser_is_payer = self.open.get(id).is_some_and(|claim| claim.payer == loser);
         let (back, won) = if loser_is_payer { (bond, reward) } else { (reward, bond) };
         let mut moves = vec![(back.clone(), Place::Person(winner.into()), self.purse(&back))];
         moves.extend(hand_over(won.clone(), winner, self.purse(&won)));
@@ -416,7 +448,9 @@ impl lines::Document for Ledger {
     }
 
     fn parts(&mut self) -> Vec<&mut dyn Part> {
-        vec![&mut self.state]
+        let mut parts = self.over.parts();
+        parts.push(&mut self.state);
+        parts
     }
 
     fn signer<'a>(&self, line: &'a str) -> Signer<'a> {
@@ -443,12 +477,24 @@ impl lines::Document for Ledger {
             }
             add(state.places.entry(to).or_default(), part);
         }
-        state.claims.extend(change.claim);
+        if let Some((id, claim)) = change.claim {
+            if claim.phase.is_over() {
+                state.open.remove(&id);
+                self.over.push(&id, [&claim.payer, first(&id)], &claim)?;
+            } else {
+                state.open.insert(id, claim);
+            }
+        }
         state.judges.extend(change.judge);
         state.checks.extend(change.check);
         state.day += u64::from(change.day);
         Ok(())
     }
+}
+
+/// The name up to its first dot.
+fn first(id: &str) -> &str {
+    id.split('.').next().unwrap_or_default()
 }
 
 fn words(line: &str) -> Vec<&str> {
