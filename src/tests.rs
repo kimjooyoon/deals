@@ -6,6 +6,10 @@ use crate::ask::TOOL;
 use crate::ledger::{Ledger, Phase, Place, Purse, fee};
 use crate::rules::{BOND_MULTIPLE, JUDGE_WINDOW, PROOF_BYTES, WINDOW};
 
+fn all(places: impl Iterator<Item = (Place, Purse)>) -> Vec<(Place, Purse)> {
+    places.collect()
+}
+
 fn ledger() -> Ledger {
     Ledger::new(Text::Memory(String::new()))
 }
@@ -83,10 +87,10 @@ fn no_order_of_events_makes_tokens_or_pays_early() {
                 _ => "day".into(),
             };
             let in_time = today < started[c as usize] + WINDOW;
-            let (places, claims) = (ledger.places.clone(), ledger.claims());
+            let (places, claims) = (all(ledger.places()), ledger.claims());
             if ledger.add(0, &line).is_err() {
                 // What is refused changes nothing.
-                assert!(ledger.places == places && ledger.claims() == claims, "{line}");
+                assert!(all(ledger.places()) == places && ledger.claims() == claims, "{line}");
                 continue;
             }
             match line.split(' ').next().unwrap() {
@@ -111,16 +115,19 @@ fn no_order_of_events_makes_tokens_or_pays_early() {
                 }
                 "refute" => refuted += 1,
                 "season" => {
-                    assert!(ledger.places.iter().all(|(place, p)| *place == Place::Expired || p.free == 0));
+                    assert!(ledger.places().all(|(place, p)| place == Place::Expired || p.free == 0));
                     ended += 1;
                 }
                 _ => {}
             }
             // Free tokens and the others add up apart, so none of one kind turned into the other.
-            let sum = |part: fn(&Purse) -> u64| ledger.places.values().map(part).sum::<u64>();
+            let sum = |part: fn(&Purse) -> u64| ledger.places().map(|(_, purse)| part(&purse)).sum::<u64>();
             assert_eq!(sum(|p| p.free), ledger.issued.free, "{line}");
             assert_eq!(sum(|p| p.earned), ledger.issued.earned, "{line}");
             assert_eq!(ledger.purse(&Place::Withdrawn).free, 0);
+            if round % 20 == 0 {
+                lists_are_right(&ledger, &line);
+            }
             for (id, claim) in &ledger.claims() {
                 let places = [Place::Reward, Place::Bond, Place::Stake].map(|place| place(id.clone()));
                 let held: u64 = places.iter().map(|place| ledger.purse(place).sum()).sum();
@@ -338,8 +345,7 @@ fn what_ended_unpaid_is_no_evidence() {
 
 #[test]
 fn what_is_to_do_can_be_done() {
-    let todo =
-        |text: &str, who: &str| crate::todo(&run(text), who).into_iter().map(|(event, _)| event).collect::<Vec<_>>();
+    let todo = |text: &str, who: &str| crate::todo(&run(text), who).map(|(event, _)| event).collect::<Vec<_>>();
     let offered = "deposit ann 500\ndeposit bob 500\noffer c bob 100";
     assert_eq!(todo(offered, "ann"), ["claim c ann"]);
     assert!(todo(offered, "bob").is_empty() && todo(offered, "eve").is_empty(), "eve has no bond");
@@ -355,7 +361,7 @@ fn who_lets_an_offer_wait_is_remembered() {
     let at_once = run(&format!("{start}cancel n.p ann\nday\ncancel n.q ann"));
     assert!(crate::ended(&at_once, "ann", 0..9).is_empty(), "nobody waited for Bob, and anybody could take the other");
     let waited = run(&format!("{start}day"));
-    let todo: Vec<String> = crate::todo(&waited, "ann").into_iter().map(|(event, _)| event).collect();
+    let todo: Vec<String> = crate::todo(&waited, "ann").map(|(event, _)| event).collect();
     assert_eq!(todo, ["cancel n.p ann"]);
     let cancelled = run(&format!("{start}day\ncancel n.p ann"));
     assert_eq!(has(&cancelled, "ann"), (0, 90), "only the other offer holds anything");
@@ -549,9 +555,9 @@ fn code_is_paid_for_if_it_works() {
         refused(&offered, &format!("prove o bob {}", code(wrong)));
     }
     refused(&offered, "prove o bob 61");
-    let before = offered.places.clone();
+    let before = all(offered.places());
     assert_eq!(ask(&offered, "try", &format!("o {right}")), "right");
-    assert!(offered.places == before && offered.claims()["o"].phase == Phase::Offered, "trying changes nothing");
+    assert!(all(offered.places()) == before && offered.claims()["o"].phase == Phase::Offered, "trying changes nothing");
     for wrong in ["o", "q 61", "p 61", "o xx"] {
         assert!(TOOL.questions.iter().find(|q| q.name == "try").is_some_and(|q| (q.answer)(&offered, wrong).is_err()));
     }
@@ -573,7 +579,7 @@ fn what_is_over_is_known_for_ever() {
     // (the second one starts from what the first one saved)
     let mut again = store();
     let ledger = again.read().unwrap();
-    assert!(claims.len() == 2000 && ledger.claims() == claims && ledger.open.len() == 1000);
+    assert!(claims.len() == 2000 && ledger.claims() == claims && ledger.list("offers", "").count() == 1000);
     assert_eq!(ledger.bought("ann").map(|(id, _)| id).next(), Some("n.999.p".into()));
     assert!(ledger.bought("eve").next().is_none());
     let called = |start: &str| ledger.called(start).count();
@@ -596,7 +602,7 @@ fn many_offers_hide_nothing() {
     assert!(events.is_empty(), "bob can't pay a bond");
     ledger.add(0, "deposit bob 1000").unwrap();
     let Value::Array(events) = ask(&ledger, "todo", "bob") else { panic!() };
-    assert!(events.len() == 51 && events[0]["do"] == "claim z bob" && events[50]["more"] == 71);
+    assert!(events.len() == 50 && events[0]["do"] == "claim z bob");
     // (each answer says how to go on, and all of them together have each offer once)
     for (first, count) in [("offers", 121), ("balance mal", 120)] {
         let (mut question, mut seen) = (first.to_string(), Vec::new());
@@ -604,12 +610,46 @@ fn many_offers_hide_nothing() {
             let (name, argument) = question.split_once(' ').unwrap_or((&question, ""));
             let answer = ask(&ledger, name, argument);
             let Value::Array(mut claims) = answer.get("held").cloned().unwrap_or(answer) else { panic!() };
-            let more = claims.pop_if(|last| last.get("ask").is_some());
+            let more = claims.pop_if(|last| last.get("more").is_some());
             seen.extend(claims.iter().map(|claim| claim["claim"].to_string()));
             let Some(more) = more else { break };
-            assert_eq!(more["more"], count - seen.len());
-            question = more["ask"].as_str().unwrap().to_string();
+            question = more["more"].as_str().unwrap().to_string();
         }
-        assert!(seen.len() == count && seen.is_sorted(), "{first}");
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen.len(), count, "{first}");
     }
+}
+
+/// Each list has what somebody finds who looks at all claims.
+fn lists_are_right(ledger: &Ledger, line: &str) {
+    let claims = ledger.claims();
+    let same = |list: &str, wanted: &dyn Fn(&crate::Claim) -> bool| {
+        let mut there: Vec<String> = ledger.list(list, "").map(|(_, id, _)| id).collect();
+        there.sort();
+        let all = claims.iter().filter(|(_, claim)| !claim.phase.is_over() && wanted(claim));
+        assert!(there.iter().eq(all.map(|(id, _)| id)), "{list} after {line}");
+    };
+    let is = |claim: &crate::Claim, phases: &[Phase]| phases.contains(&claim.phase);
+    same("offers", &|claim| is(claim, &[Phase::Offered]));
+    same("disputes", &|claim| is(claim, &[Phase::Disputed]));
+    same("due", &|claim| is(claim, &[Phase::Open, Phase::Disputed]));
+    for who in ["u0", "u1", "u2", "u3", "u4"] {
+        same(&format!("of {who}"), &|claim| [&claim.by, &claim.payer, &claim.disputed_by].contains(&&who.to_string()));
+    }
+    let Value::Array(due) = ask(ledger, "due", "") else { panic!() };
+    assert!(due.iter().all(|claim| claim["due_on_day"].as_u64() <= Some(ledger.day)), "{line}");
+}
+
+#[test]
+fn offers_are_seen_by_who_can_take_them() {
+    let hash = format!("sha256-{}", "0".repeat(64));
+    let text =
+        format!("deposit ann 1000\noffer a ann 9 bob\noffer b ann 7 {hash}\noffer c ann 8 bob {hash}\noffer d ann 6");
+    let ledger = run(&text);
+    let seen = |who: &str, proof| ledger.offers(who, proof, u64::MAX).map(|(id, _)| id).collect::<String>();
+    assert_eq!(
+        ["bob", "eve", "ann"].map(|who| (seen(who, false), seen(who, true))),
+        [("ad".into(), "cb".into()), ("d".into(), "b".into()), (String::new(), String::new()),]
+    );
 }

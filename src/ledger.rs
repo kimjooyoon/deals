@@ -29,9 +29,10 @@
 //!
 //! Every event only moves tokens from one place to another, so that none appear or vanish.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
-use lines::{Log, Part, Signer, Text, Whole};
+use lines::{Log, Map, Part, Signer, Text, Whole};
 use serde::{Deserialize, Serialize};
 
 use crate::check;
@@ -114,6 +115,11 @@ pub struct Claim {
 pub struct Ledger {
     text: Option<Text>,
     state: Whole<State>,
+    places: Map<Purse>,
+    /// The claims that aren't over.
+    open: Map<Claim>,
+    /// In which lists those are, see [`Claim::lists`].
+    lists: Map<()>,
     /// The claims that are over, by their payers, and by what their names start with.
     over: Log<Claim>,
 }
@@ -124,10 +130,7 @@ pub struct State {
     pub day: u64,
     /// All tokens that ever came in.
     pub issued: Purse,
-    pub places: BTreeMap<Place, Purse>,
     pub judges: BTreeSet<String>,
-    /// The claims that aren't over.
-    pub open: BTreeMap<String, Claim>,
     /// The programs that can check content, in hexadecimal digits, by their hashes.
     pub checks: BTreeMap<String, String>,
 }
@@ -154,20 +157,50 @@ struct Change {
 
 impl Ledger {
     pub fn purse(&self, place: &Place) -> Purse {
-        self.places.get(place).copied().unwrap_or_default()
+        self.places.get(&place.key()).unwrap_or_default()
     }
 
     pub fn find(&self, id: &str) -> Option<Claim> {
-        self.open.get(id).cloned().or_else(|| self.over.get(id))
+        self.open.get(id).or_else(|| self.over.get(id))
     }
 
     pub fn has(&self, id: &str) -> bool {
-        self.open.contains_key(id) || self.over.has(id)
+        self.open.get(id).is_some() || self.over.has(id)
+    }
+
+    /// Where tokens are.
+    pub fn places(&self) -> impl Iterator<Item = (Place, Purse)> {
+        self.places.from("").map(|(key, purse)| (Place::from_key(key), purse))
+    }
+
+    /// The claims in a list, from a place in it on, each with its place.
+    pub fn list<'a>(&'a self, list: &str, from: &str) -> impl Iterator<Item = (String, String, Claim)> + use<'a> {
+        let list = format!("{list} ");
+        let start = list.len();
+        let there = self.lists.from(&format!("{list}{from}")).take_while(move |(key, ())| key.starts_with(&list));
+        there.filter_map(move |(key, ())| {
+            let id = key.rsplit(' ').next()?;
+            Some((key[start..].to_string(), id.to_string(), self.open.get(id)?))
+        })
+    }
+
+    /// The offers that somebody can take, the best paid ones first: those for them alone, and those for all that pay no
+    /// more than this.
+    pub fn offers(&self, who: &str, proof: bool, most: u64) -> impl Iterator<Item = (String, Claim)> {
+        let is_theirs = move |claim: &Claim| claim.payer != who && claim.proof.is_empty() != proof;
+        let mut own = self.list(&format!("for {who}"), "").filter(move |(.., claim)| is_theirs(claim)).peekable();
+        let all = self.list(if proof { "proof" } else { "work" }, &dear(most));
+        let mut all = all.filter(move |(.., claim)| is_theirs(claim)).peekable();
+        std::iter::from_fn(move || {
+            let amount = |offer: Option<&(String, String, Claim)>| Reverse(offer.map(|(.., claim)| claim.amount));
+            let next = if amount(own.peek()) <= amount(all.peek()) { own.next() } else { all.next() };
+            next.map(|(_, id, claim)| (id, claim))
+        })
     }
 
     /// All claims that there ever were. For one of them, or those of somebody, there are faster ways.
     pub fn claims(&self) -> BTreeMap<String, Claim> {
-        self.over.all().chain(self.open.clone()).collect()
+        self.over.all().chain(self.open.from("").map(|(id, claim)| (id.to_string(), claim))).collect()
     }
 
     /// What somebody paid for, or wanted to, and that is over: the last one first.
@@ -179,14 +212,21 @@ impl Ledger {
     pub fn called(&self, start: &str) -> impl Iterator<Item = (String, Claim)> {
         let is_called =
             move |id: &str| id.strip_prefix(start).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'));
-        let open = self.open.range(start.to_string()..).take_while(move |(id, _)| id.starts_with(start));
-        let open = open.map(|(id, claim)| (id.clone(), claim.clone()));
+        let open = self.open.from(start).take_while(move |(id, _)| id.starts_with(start));
+        let open = open.map(|(id, claim)| (id.to_string(), claim));
         open.chain(self.over.of(1, first(start))).filter(move |(id, _)| is_called(id))
     }
 
     /// The first day on which an open claim can be settled, or a disputed one lapses.
     pub fn due(claim: &Claim) -> u64 {
         claim.since + if claim.phase == Phase::Disputed { JUDGE_WINDOW } else { WINDOW }
+    }
+
+    /// Adds tokens to what is there.
+    fn put(&mut self, place: &Place, part: Purse) {
+        let mut purse = self.purse(place);
+        add(&mut purse, part);
+        self.places.insert(place.key(), purse);
     }
 
     /// What the event on this line does, if it can happen now.
@@ -376,8 +416,8 @@ impl Ledger {
             }
             ["day"] => change.day = true,
             ["season"] => {
-                let free = self.places.iter().filter(|(place, purse)| **place != Place::Expired && purse.free > 0);
-                let ended = free.map(|(place, p)| (place.clone(), Place::Expired, Purse { free: p.free, earned: 0 }));
+                let free = self.places().filter(|(place, purse)| *place != Place::Expired && purse.free > 0);
+                let ended = free.map(|(place, p)| (place, Place::Expired, Purse { free: p.free, earned: 0 }));
                 change.moves = ended.collect();
             }
             [first, ..] => return Err(format!("no event {first} with {} words after it: {EVENTS}", words.len() - 1)),
@@ -449,6 +489,9 @@ impl lines::Document for Ledger {
 
     fn parts(&mut self) -> Vec<&mut dyn Part> {
         let mut parts = self.over.parts();
+        parts.extend(self.places.parts());
+        parts.extend(self.open.parts());
+        parts.extend(self.lists.parts());
         parts.push(&mut self.state);
         parts
     }
@@ -464,32 +507,98 @@ impl lines::Document for Ledger {
 
     fn add(&mut self, _: u64, line: &str) -> Result<(), String> {
         let change = self.change(line)?;
-        let state = &mut *self.state;
         if let Some((place, purse)) = change.issued {
-            add(&mut state.issued, purse);
-            add(state.places.entry(place).or_default(), purse);
+            add(&mut self.state.issued, purse);
+            self.put(&place, purse);
         }
         for (from, to, part) in change.moves {
-            let purse = state.places.entry(from.clone()).or_default();
-            *purse = Purse { free: purse.free - part.free, earned: purse.earned - part.earned };
-            if purse.sum() == 0 {
-                state.places.remove(&from);
+            let purse = self.purse(&from);
+            let rest = Purse { free: purse.free - part.free, earned: purse.earned - part.earned };
+            if rest.sum() == 0 {
+                self.places.remove(&from.key());
+            } else {
+                self.places.insert(from.key(), rest);
             }
-            add(state.places.entry(to).or_default(), part);
+            self.put(&to, part);
         }
         if let Some((id, claim)) = change.claim {
+            let before = self.open.get(&id).map_or(Vec::new(), |claim| claim.lists(&id));
+            let after = if claim.phase.is_over() { Vec::new() } else { claim.lists(&id) };
+            before.iter().filter(|place| !after.contains(place)).for_each(|place| self.lists.remove(place));
+            after.into_iter().filter(|place| !before.contains(place)).for_each(|place| self.lists.insert(place, ()));
             if claim.phase.is_over() {
-                state.open.remove(&id);
+                self.open.remove(&id);
                 self.over.push(&id, [&claim.payer, first(&id)], &claim)?;
             } else {
-                state.open.insert(id, claim);
+                self.open.insert(id, claim);
             }
         }
+        let state = &mut *self.state;
         state.judges.extend(change.judge);
         state.checks.extend(change.check);
         state.day += u64::from(change.day);
         Ok(())
     }
+}
+
+impl Place {
+    /// The kind and the name. No name has a space in it.
+    fn key(&self) -> String {
+        let (kind, name) = match self {
+            Place::Person(name) => ("person", name.as_str()),
+            Place::Reward(id) => ("reward", id.as_str()),
+            Place::Bond(id) => ("bond", id.as_str()),
+            Place::Stake(id) => ("stake", id.as_str()),
+            Place::Fees => ("fees", ""),
+            Place::Expired => ("expired", ""),
+            Place::Withdrawn => ("withdrawn", ""),
+        };
+        [kind, name].join(" ")
+    }
+
+    fn from_key(key: &str) -> Place {
+        let (kind, name) = key.split_once(' ').unwrap_or((key, ""));
+        match kind {
+            "person" => Place::Person(name.into()),
+            "reward" => Place::Reward(name.into()),
+            "bond" => Place::Bond(name.into()),
+            "stake" => Place::Stake(name.into()),
+            "fees" => Place::Fees,
+            "expired" => Place::Expired,
+            _ => Place::Withdrawn,
+        }
+    }
+}
+
+impl Claim {
+    /// The lists that an open claim is in, with its place in each: first what it is sorted by, and then its name. So a
+    /// question reads only the claims that it is about.
+    fn lists(&self, id: &str) -> Vec<String> {
+        let mut people = vec![&self.by, &self.payer, &self.disputed_by];
+        people.sort();
+        people.dedup();
+        let people = people.into_iter().filter(|who| !who.is_empty());
+        let mut lists: Vec<String> = people.map(|who| format!("of {who} {id}")).collect();
+        let (dear, due) = (dear(self.amount), Ledger::due(self));
+        match self.phase {
+            Phase::Offered => {
+                lists.push(format!("offers {dear} {id}"));
+                lists.push(match (self.by.as_str(), self.proof.as_str()) {
+                    ("", "") => format!("work {dear} {id}"),
+                    ("", _) => format!("proof {dear} {id}"),
+                    (by, _) => format!("for {by} {dear} {id}"),
+                });
+            }
+            Phase::Disputed => lists.extend([format!("disputes {due:010} {id}"), format!("due {due:010} {id}")]),
+            _ => lists.push(format!("due {due:010} {id}")),
+        }
+        lists
+    }
+}
+
+/// Sorts large amounts before small ones. (No amount is larger than 1000000000.)
+fn dear(amount: u64) -> String {
+    format!("{:010}", 9_999_999_999 - amount.min(9_999_999_999))
 }
 
 /// The name up to its first dot.
