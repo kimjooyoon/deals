@@ -113,7 +113,8 @@ pub fn todo(ledger: &Ledger, who: &str) -> impl Iterator<Item = (String, String)
     let own = ledger.list(&format!("of {who}"), "").map(|(_, id, claim)| (id, claim));
     let judged = ledger.judges.contains(who).then(|| ledger.list("disputes", ""));
     let judged = judged.into_iter().flatten().map(|(_, id, claim)| (id, claim));
-    let judged = judged.filter(|(_, claim)| ![&claim.by, &claim.payer, &claim.disputed_by].contains(&&who.to_string()));
+    let judged =
+        judged.filter(|(_, claim)| ![&claim.by, &claim.payer, &claim.disputed_by].iter().any(|name| **name == *who));
     let most = ledger.purse(&Place::Person(who.into())).sum() / bond(1);
     let own = own.flat_map(|(id, claim)| own_todo(ledger, who, &id, &claim));
     let judged = judged.flat_map(move |(id, claim)| {

@@ -147,7 +147,7 @@ fn no_order_of_events_makes_tokens_or_pays_early() {
                 }
             }
             for (id, claim) in &ledger.claims() {
-                let places = [Place::Reward, Place::Bond, Place::Stake].map(|place| place(id.clone()));
+                let places = [Place::Reward, Place::Bond, Place::Stake].map(|place| place(id.as_str().into()));
                 let held: u64 = places.iter().map(|place| ledger.purse(place).sum()).sum();
                 assert!(held == 0 || [Phase::Offered, Phase::Open, Phase::Disputed].contains(&claim.phase), "{line}");
             }
@@ -630,7 +630,7 @@ fn many_offers_hide_nothing() {
 fn lists_are_right(ledger: &Ledger, line: &str) {
     let claims = ledger.claims();
     let same = |list: &str, wanted: &dyn Fn(&crate::Claim) -> bool| {
-        let mut there: Vec<String> = ledger.list(list, "").map(|(_, id, _)| id).collect();
+        let mut there: Vec<_> = ledger.list(list, "").map(|(_, id, _)| id).collect();
         there.sort();
         let all = claims.iter().filter(|(_, claim)| !claim.phase.is_over() && wanted(claim));
         assert!(there.iter().eq(all.map(|(id, _)| id)), "{list} after {line}");
@@ -640,7 +640,9 @@ fn lists_are_right(ledger: &Ledger, line: &str) {
     same("disputes", &|claim| is(claim, &[Phase::Disputed]));
     same("due", &|claim| is(claim, &[Phase::Open, Phase::Disputed]));
     for who in ["u0", "u1", "u2", "u3", "u4"] {
-        same(&format!("of {who}"), &|claim| [&claim.by, &claim.payer, &claim.disputed_by].contains(&&who.to_string()));
+        same(&format!("of {who}"), &|claim| {
+            [&claim.by, &claim.payer, &claim.disputed_by].iter().any(|name| **name == who)
+        });
     }
     assert!(
         claims

@@ -9,7 +9,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use lines::events::{self, By, Event};
-use lines::{Log, Map, Part, Signer, Text, Whole};
+use lines::{Log, Map, Name, Part, Signer, Text, Whole, name};
 use serde::{Deserialize, Serialize};
 
 use crate::check;
@@ -39,13 +39,13 @@ impl Purse {
 /// Where tokens can be.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Place {
-    Person(String),
+    Person(Name),
     /// What the payer of this claim has set aside for it.
-    Reward(String),
+    Reward(Name),
     /// What the claimant loses if the claim is refuted.
-    Bond(String),
+    Bond(Name),
     /// What the one who disputes this claim loses if a judge clears it.
-    Stake(String),
+    Stake(Name),
     Fees,
     Expired,
     Withdrawn,
@@ -74,18 +74,18 @@ impl Phase {
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Claim {
     /// As long as it is only offered: the only one who can claim it, if that isn't anybody.
-    pub by: String,
-    pub payer: String,
+    pub by: Name,
+    pub payer: Name,
     /// The reward that was offered, or once it is paid, what was left of it.
     pub amount: u64,
-    pub disputed_by: String,
+    pub disputed_by: Name,
     /// What is set aside for it now, by the payer, by the claimant, and by the one who disputes it.
     pub reward: Purse,
     pub bond: Purse,
     pub stake: Purse,
     /// What tells whether the right content came, if the ledger can see that by itself: `sha256-HASH`, the hash of the
     /// content, or `check-HASH`, that of a program.
-    pub proof: String,
+    pub proof: Name,
     pub phase: Phase,
     /// Where the line starts that gave the content, if there is one.
     pub content: Option<u64>,
@@ -107,7 +107,7 @@ pub struct Ledger {
     lists: Map<()>,
     /// The claims that changed since the lists were right, with the places in them that they had then. Most claims are
     /// over before anybody asks for a list.
-    changed: HashMap<String, Vec<String>>,
+    changed: HashMap<Name, Vec<Name>>,
     /// The claims that are over, by their payers, and by what their names start with.
     over: Log<Claim>,
 }
@@ -136,7 +136,7 @@ impl std::ops::Deref for Ledger {
 struct Change {
     issued: Option<(Place, Purse)>,
     moves: Vec<(Place, Place, Purse)>,
-    claim: Option<(String, Claim)>,
+    claim: Option<(Name, Claim)>,
     judge: Option<String>,
     /// The hash of a program, and the program.
     check: Option<(String, String)>,
@@ -157,7 +157,7 @@ impl Ledger {
     }
 
     pub fn has(&self, id: &str) -> bool {
-        self.open.get(id).is_some() || self.over.has(id)
+        self.open.has(id) || self.over.has(id)
     }
 
     /// Where tokens are.
@@ -168,26 +168,26 @@ impl Ledger {
     }
 
     /// The claims in a list, from a place in it on, each with its place.
-    pub fn list<'a>(&'a self, list: &str, from: &str) -> impl Iterator<Item = (String, String, Claim)> + use<'a> {
+    pub fn list<'a>(&'a self, list: &str, from: &str) -> impl Iterator<Item = (Name, Name, Claim)> + use<'a> {
         debug_assert!(list == "due" || self.changed.is_empty(), "the lists are behind: settle first");
         let list = format!("{list} ");
         let start = list.len();
         let there = self.lists.from(&format!("{list}{from}")).take_while(move |(key, ())| key.starts_with(&list));
         there.filter_map(move |(key, ())| {
             let id = key.rsplit(' ').next()?;
-            Some((key[start..].to_string(), id.to_string(), self.open.get(id)?))
+            Some((key[start..].into(), id.into(), self.open.get(id)?))
         })
     }
 
     /// The offers that somebody can take, the best paid ones first: those for them alone, and those for all that pay no
     /// more than this.
-    pub fn offers(&self, who: &str, proof: bool, most: u64) -> impl Iterator<Item = (String, Claim)> {
+    pub fn offers(&self, who: &str, proof: bool, most: u64) -> impl Iterator<Item = (Name, Claim)> {
         let is_theirs = move |claim: &Claim| claim.payer != who && claim.proof.is_empty() != proof;
         let mut own = self.list(&format!("for {who}"), "").filter(move |(.., claim)| is_theirs(claim)).peekable();
         let all = self.list(if proof { "proof" } else { "work" }, &dear(most));
         let mut all = all.filter(move |(.., claim)| is_theirs(claim)).peekable();
         std::iter::from_fn(move || {
-            let amount = |offer: Option<&(String, String, Claim)>| Reverse(offer.map(|(.., claim)| claim.amount));
+            let amount = |offer: Option<&(Name, Name, Claim)>| Reverse(offer.map(|(.., claim)| claim.amount));
             let next = if amount(own.peek()) <= amount(all.peek()) { own.next() } else { all.next() };
             next.map(|(_, id, claim)| (id, claim))
         })
@@ -218,24 +218,26 @@ impl Ledger {
     }
 
     /// Changes what is in a place, which may be held by the claim that an event is about.
-    fn put(&mut self, place: &Place, about: &mut Option<(String, Claim)>, change: impl Fn(&mut Purse)) {
+    fn put(&mut self, place: &Place, about: &mut Option<(Name, Claim)>, change: impl Fn(&mut Purse)) {
         let Some(id) = place.claim() else {
-            let (key, mut purse) = (place.key(), self.purse(place));
-            change(&mut purse);
-            return if purse.sum() == 0 { self.places.remove(&key) } else { self.places.insert(key, purse) };
+            return self.places.update(place.key(), |there| {
+                let mut purse = there.unwrap_or_default();
+                change(&mut purse);
+                *there = Some(purse).filter(|purse| purse.sum() > 0);
+            });
         };
         if let Some((_, claim)) = about.as_mut().filter(|(name, _)| name == id) {
             claim.held(place).into_iter().for_each(change);
-        } else if let Some(mut claim) = self.open.get(id) {
-            claim.held(place).into_iter().for_each(change);
-            self.open.insert(id.into(), claim);
+        } else {
+            self.open
+                .update(id.into(), |claim| claim.iter_mut().filter_map(|claim| claim.held(place)).for_each(change));
         }
     }
 
     /// What the event on this line does, if it can happen now.
     fn change(&self, line: &str) -> Result<Change, String> {
         let words = events::words(&EVENTS, line)?;
-        let person = |who: &str| Place::Person(who.to_string());
+        let person = |who: &str| Place::Person(who.into());
         let spend = |who: &str, amount: u64| {
             let mut purse = self.purse(&person(who));
             let has = purse.sum();
@@ -338,7 +340,7 @@ impl Ledger {
                 let wanted = if event == "dispute" { Phase::Open } else { Phase::Disputed };
                 let mut claim = self.claim(id, wanted)?;
                 if who == claim.by
-                    || event != "dispute" && [&claim.payer, &claim.disputed_by].contains(&&who.to_string())
+                    || event != "dispute" && [&claim.payer, &claim.disputed_by].iter().any(|name| **name == *who)
                 {
                     return Err(format!("{who} has a part in {id}, and can't {event} it"));
                 }
@@ -518,23 +520,22 @@ impl Ledger {
             self.put(&to, &mut change.claim, |purse| add(purse, part));
         }
         if let Some((id, claim)) = change.claim {
-            let before = self.open.get(&id);
+            let (is_over, is_due) = (claim.phase.is_over(), claim.due(&id));
+            if is_over {
+                self.over.push(&id, [&claim.payer, first(&id)], &claim)?;
+            }
+            let mut before = None;
+            self.open.update(id.clone(), |there| before = std::mem::replace(there, (!is_over).then_some(claim)));
             // (every day asks for these)
-            let (was_due, is_due) = (before.as_ref().and_then(|claim| claim.due(&id)), claim.due(&id));
+            let was_due = before.as_ref().and_then(|claim| claim.due(&id));
             if was_due != is_due {
                 was_due.into_iter().for_each(|place| self.lists.remove(&place));
                 is_due.into_iter().for_each(|place| self.lists.insert(place, ()));
             }
             let lists = || before.map_or(Vec::new(), |claim| claim.lists(&id));
             let places = self.changed.entry(id.clone()).or_insert_with(lists);
-            if places.is_empty() && claim.phase.is_over() {
+            if places.is_empty() && is_over {
                 self.changed.remove(&id);
-            }
-            if claim.phase.is_over() {
-                self.open.remove(&id);
-                self.over.push(&id, [&claim.payer, first(&id)], &claim)?;
-            } else {
-                self.open.insert(id, claim);
             }
         }
         let state = &mut *self.state;
@@ -555,14 +556,14 @@ impl Place {
     }
 
     /// The kind and the name. No name has a space in it.
-    fn key(&self) -> String {
+    fn key(&self) -> Name {
         let (kind, name) = match self {
             Place::Person(name) => ("person", name.as_str()),
             Place::Fees => ("fees", ""),
             Place::Expired => ("expired", ""),
             _ => ("withdrawn", ""),
         };
-        [kind, name].join(" ")
+        name!("{kind} {name}")
     }
 
     fn from_key(key: &str) -> Place {
@@ -596,18 +597,18 @@ impl Claim {
     }
 
     /// Its place in the list of what ends by itself.
-    fn due(&self, id: &str) -> Option<String> {
+    fn due(&self, id: &str) -> Option<Name> {
         let is_due = matches!(self.phase, Phase::Open | Phase::Disputed);
-        is_due.then(|| format!("due {:010} {id}", Ledger::due(self)))
+        is_due.then(|| name!("due {:010} {id}", Ledger::due(self)))
     }
 
     /// The other lists that an open claim is in, with its place in each: first what it is sorted by, and then its name. So a
     /// question reads only the claims that it is about.
-    fn lists(&self, id: &str) -> Vec<String> {
+    fn lists(&self, id: &str) -> Vec<Name> {
         // (who pays may be the one who disputes it; that is the same list)
         let people = [&self.by, &self.payer, &self.disputed_by].into_iter().filter(|who| !who.is_empty());
-        let mut lists: Vec<String> = people.map(|who| ["of", who, id].join(" ")).collect();
-        let mut push = |words: &[&str]| lists.push([words, &[id]].concat().join(" "));
+        let mut lists: Vec<Name> = people.map(|who| name!("of {who} {id}")).collect();
+        let mut push = |words: &[&str]| lists.push([words, &[id]].concat().join(" ").into());
         if self.phase == Phase::Offered {
             let dear = &*dear(self.amount);
             push(&["offers", dear]);
