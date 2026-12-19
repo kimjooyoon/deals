@@ -352,24 +352,28 @@ fn an_offer_can_be_for_one_only() {
     add(&mut ledger, "claim c ann").unwrap();
 }
 
+/// What came of the orders of a product, the last one first.
+fn ended(ledger: &Ledger, maker: &str, product: &str) -> Vec<(String, String, u64)> {
+    ledger.ordered(maker, product).map(|(id, claim)| (id, format!("{:?}", claim.phase), claim.amount)).collect()
+}
+
 #[test]
-fn records_tell_each_purchase_once() {
+fn a_product_is_known_by_what_came_of_its_orders() {
     let deal = |id: &str| format!("offer {id} bob 100 ann\nclaim {id} ann\n");
     let week = "day\n".repeat(WINDOW as usize);
-    let mut ledger = run(&format!("deposit ann 900\ndeposit bob 500\n{}{week}", deal("n.p")));
-    assert_eq!(crate::ended(&ledger, "bob", 0..ledger.day).count(), 0, "the day isn't over");
-    format!("day\n{}dispute n.q dan\nrefute n.q carl\nday", deal("n.q"))
-        .lines()
-        .for_each(|l| add(&mut ledger, l).unwrap());
-    let lines = |who: &str, since: u64| -> Vec<String> {
-        let mut ended: Vec<_> = crate::ended(&ledger, who, since..ledger.day).collect();
-        ended.sort();
-        ended.into_iter().map(|(_, line)| line).collect()
-    };
-    assert_eq!(lines("bob", 0).len(), 2);
-    assert!(lines("bob", 7)[0].starts_with("evidence n.p.paid by bob about p level=purchased"));
-    assert!(lines("bob", 8)[0].starts_with("complaint n.q.refuted by bob about q"));
-    assert_eq!((lines("bob", 9).len(), lines("ann", 0).len()), (0, 0));
+    let text = format!("deposit ann 900\ndeposit bob 900\njudge carl\n{}", deal("n.p"));
+    let one = |id: &str, phase: &str| (id.to_string(), phase.to_string(), 100);
+    assert!(ended(&run(&text), "ann", "p").is_empty(), "the week isn't over");
+    let ledger =
+        run(&format!("{text}{week}{}dispute m.1.p bob\nrefute m.1.p carl\n{}{week}", deal("m.1.p"), deal("n.q")));
+    assert_eq!(ended(&ledger, "ann", "p"), [one("m.1.p", "Refuted"), one("n.p", "Paid")]);
+    assert_eq!(ended(&ledger, "ann", "q"), [one("n.q", "Paid")]);
+    assert!(
+        ended(&ledger, "ann", "n").is_empty()
+            && ended(&ledger, "ann", "1.p").is_empty()
+            && ended(&ledger, "bob", "p").is_empty()
+    );
+    assert_eq!(["p", "q", "ann"].map(|name| ledger.failed("ann", name)), [1, 0, 0]);
 }
 
 #[test]
@@ -422,14 +426,13 @@ fn wrong_lines_are_refused() {
 }
 
 #[test]
-fn what_ended_unpaid_is_no_evidence() {
+fn what_ended_unpaid_is_no_praise() {
     let bought = |season: &str| {
         let days = "day\n".repeat(WINDOW as usize);
         let events = format!("grant bob 100\ndeposit ann 500\noffer c.p bob 100\nclaim c.p ann\n{season}{days}");
-        crate::ended(&run(&events), "bob", 0..99).map(|(_, line)| line).collect::<String>()
+        ended(&run(&events), "ann", "p").iter().map(|(.., amount)| amount).sum::<u64>()
     };
-    assert!(bought("").contains("Paid 100"));
-    assert!(!bought("season\n").contains("evidence"));
+    assert_eq!((bought(""), bought("season\n")), (100, 0));
 }
 
 #[test]
@@ -437,7 +440,7 @@ fn who_lets_an_offer_wait_is_remembered() {
     let start = "deposit ann 100\ndeposit bob 100\noffer n.p ann 10 bob\noffer n.q ann 10\n";
     let at_once = run(&format!("{start}cancel n.p ann\nday\ncancel n.q ann"));
     assert!(
-        crate::ended(&at_once, "ann", 0..9).next().is_none(),
+        ended(&at_once, "bob", "p").is_empty() && ended(&at_once, "", "q").is_empty(),
         "nobody waited for Bob, and anybody could take the other"
     );
     let waited = run(&format!("{start}day"));
@@ -445,8 +448,8 @@ fn who_lets_an_offer_wait_is_remembered() {
     assert_eq!(todo, ["cancel n.p ann"]);
     let cancelled = run(&format!("{start}day\ncancel n.p ann"));
     assert_eq!(has(&cancelled, "ann"), (0, 90), "only the other offer holds anything");
-    let records: Vec<_> = crate::ended(&cancelled, "ann", 0..9).collect();
-    assert!(records.len() == 1 && records[0].1.starts_with("complaint n.p.ignored by ann about p "), "{records:?}");
+    assert_eq!(ended(&cancelled, "bob", "p"), [("n.p".to_string(), "Ignored".to_string(), 10)]);
+    assert_eq!(cancelled.failed("bob", "p"), 1);
 }
 
 #[test]
@@ -470,7 +473,6 @@ fn what_can_be_proved_needs_no_bond_no_judge_and_no_wait() {
     for wrong in ["prove o bob 616263", "cancel o ann", "dispute o ann"] {
         refused(&paid, wrong);
     }
-    assert_eq!(crate::ended(&paid, "ann", 0..1).count(), 0, "its name has no product");
     let judged = run("deposit ann 100\noffer o ann 20 bob");
     refused(&judged, "prove o bob 616263");
     let ended = run(&format!("grant ann 100\noffer o ann 20 bob {abc}\nseason"));
@@ -1017,7 +1019,7 @@ fn what_has_a_name_happens_once() {
     // Without a name each is another one.
     _ = ["pay ann bob 10", "pay ann bob 10"].map(|line| add(&mut ledger, line).unwrap());
     assert_eq!((has(&ledger, "ann"), has(&ledger, "bob")), ((0, 35), (0, 46)));
-    assert!(crate::ended(&ledger, "ann", 0..9).next().is_none(), "it says nothing about any work");
+    assert!(ended(&ledger, "bob", "").is_empty(), "it says nothing about any work");
 }
 
 /// Whoever pays a wrong name never sees the tokens again.

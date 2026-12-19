@@ -254,6 +254,17 @@ impl Ledger {
         self.over.of(0, payer)
     }
 
+    /// What was ordered of this product from this maker and was paid, found wrong or not taken, by anybody: the last one first. An order is called
+    /// `NEED.PRODUCT`.
+    pub fn ordered<'a>(&'a self, maker: &str, product: &str) -> impl Iterator<Item = (String, Claim)> + use<'a> {
+        self.over.of(2, &name!("{maker} {product}"))
+    }
+
+    /// How many of those were found wrong, or not taken for days.
+    pub fn failed(&self, maker: &str, product: &str) -> u64 {
+        self.lost.get(&name!("{maker} {product}")).unwrap_or(0)
+    }
+
     /// How many things that somebody bought were disputed without a decision, so that they paid nothing.
     pub fn undecided(&self, payer: &str) -> u64 {
         self.undecided.get(payer).unwrap_or(0)
@@ -629,11 +640,15 @@ impl Ledger {
             let is_undecided = |claim: &Claim| matches!(claim.phase, Phase::Disputed | Phase::Lapsed);
             let (phase, is_over, is_due, is_now) =
                 (claim.phase, claim.phase.is_over(), claim.due(&id), is_undecided(&claim));
+            // (no name has a space in it)
+            let failed = matches!(phase, Phase::Refuted | Phase::Ignored);
+            let of_product = (failed || phase == Phase::Paid).then(|| name!("{} {}", claim.by, product(&id)));
             if is_over {
-                self.over.push(&id, [&claim.payer, first(&id)], &claim)?;
+                self.over.push(&id, [&claim.payer, first(&id), of_product.as_deref().unwrap_or_default()], &claim)?;
             }
-            if phase == Phase::Refuted {
-                self.lost.update(claim.by.clone(), |count| *count = Some(count.unwrap_or(0) + 1));
+            let of_maker = (phase == Phase::Refuted).then(|| claim.by.clone());
+            for name in of_maker.into_iter().chain(of_product.filter(|_| failed)) {
+                self.lost.update(name, |count| *count = Some(count.unwrap_or(0) + 1));
             }
             let mut before = None;
             self.open.update(id.clone(), |there| before = std::mem::replace(there, (!is_over).then_some(claim)));
@@ -759,6 +774,11 @@ impl Claim {
 /// Sorts large amounts before small ones. (No amount is larger than 1000000000.)
 fn dear(amount: u64) -> String {
     format!("{:010}", 9_999_999_999 - amount.min(9_999_999_999))
+}
+
+/// What follows the last dot.
+fn product(id: &str) -> &str {
+    id.rsplit_once('.').map_or("", |(_, product)| product)
 }
 
 /// The name up to its first dot.
