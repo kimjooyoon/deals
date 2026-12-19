@@ -730,6 +730,14 @@ fn lists_are_right(ledger: &Ledger, line: &str) {
         same(&format!("of {who}"), &|claim| {
             [&claim.by, &claim.payer, &claim.disputed_by].iter().any(|name| **name == who)
         });
+        same(&format!("in {who}"), &|claim| {
+            is(claim, &[Phase::Disputed])
+                && [&claim.by, &claim.payer, &claim.disputed_by].iter().any(|name| **name == who)
+        });
+        let own = |(id, claim): (&String, &crate::Claim)| Some(crate::ask::own_todo(ledger, who, id, claim)?.0);
+        let told: std::collections::HashSet<String> = crate::todo(ledger, who).map(|(event, _)| event).collect();
+        let mut own = claims.iter().filter_map(own).filter(|event| ledger.check(event).is_ok());
+        assert!(own.all(|event| told.contains(&event)), "{who} after {line}");
         let undecided = |claim: &&crate::Claim| claim.payer == who && is(claim, &[Phase::Disputed, Phase::Lapsed]);
         assert_eq!(ledger.undecided(who), claims.values().filter(undecided).count() as u64, "{who} after {line}");
         let lost = |claim: &&crate::Claim| claim.by == who && claim.phase == Phase::Refuted;

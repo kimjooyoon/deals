@@ -728,16 +728,27 @@ impl Claim {
         let people = [&self.by, &self.payer, &self.disputed_by].into_iter().filter(|who| !who.is_empty());
         let mut lists: Vec<Name> = people.map(|who| name!("of {who} {id}")).collect();
         let mut push = |words: &[&str]| lists.push([words, &[id]].concat().join(" ").into());
-        if self.phase == Phase::Offered {
-            let dear = &*dear(self.amount);
-            push(&["offers", dear]);
-            match (&*self.by, &*self.proof) {
-                ("", "") => push(&["work", dear]),
-                ("", _) => push(&["proof", dear]),
-                (by, _) => push(&["for", by, dear]),
+        let day = |day: u64| format!("{day:010}");
+        match self.phase {
+            Phase::Offered => {
+                // (from when on the payer can do something about it)
+                push(&["mine", &self.payer, &day(self.since + if self.by.is_empty() { WINDOW } else { 1 })]);
+                let dear = &*dear(self.amount);
+                push(&["offers", dear]);
+                match (&*self.by, &*self.proof) {
+                    ("", "") => push(&["work", dear]),
+                    ("", _) => push(&["proof", dear]),
+                    (by, _) => push(&["for", by, dear]),
+                }
             }
-        } else if self.phase == Phase::Disputed {
-            push(&["disputes", &format!("{:010}", Ledger::due(self))]);
+            Phase::Open => push(&["mine", &self.payer, &day(0)]),
+            Phase::Disputed => {
+                let due = &*day(Ledger::due(self));
+                push(&["disputes", due]);
+                let sides = BTreeSet::from([&self.by, &self.payer, &self.disputed_by]);
+                sides.into_iter().for_each(|who| push(&["in", who, due]));
+            }
+            _ => {}
         }
         lists
     }

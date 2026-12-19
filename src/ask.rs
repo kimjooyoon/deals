@@ -91,7 +91,9 @@ fn claim(ledger: &Ledger, id: &str) -> Result<Value, String> {
 /// Each of these events can be added as the document is now. What is about their own claims comes first, and then what
 /// pays most: so whoever wants to hide offers behind others has to set aside more for each of those.
 pub fn todo(ledger: &Ledger, who: &str) -> impl Iterator<Item = (String, String)> {
-    let own = ledger.list(&format!("of {who}"), "").map(|(_, id, claim)| (id, claim));
+    let tomorrow = format!("{:010}", ledger.day + 1);
+    let own = ledger.list(&format!("mine {who}"), "").take_while(move |(from, ..)| **from < *tomorrow);
+    let own = own.map(|(_, id, claim)| (id, claim));
     let judged = ledger.judges.contains(who).then(|| ledger.list("disputes", ""));
     let judged = judged.into_iter().flatten().map(|(_, id, claim)| (id, claim));
     let judged =
@@ -136,7 +138,7 @@ pub fn todo(ledger: &Ledger, who: &str) -> impl Iterator<Item = (String, String)
     own.chain(judged).chain(offers).chain(theirs).filter(|(event, _)| ledger.check(event).is_ok())
 }
 
-fn own_todo(ledger: &Ledger, who: &str, id: &str, claim: &Claim) -> Option<(String, String)> {
+pub(crate) fn own_todo(ledger: &Ledger, who: &str, id: &str, claim: &Claim) -> Option<(String, String)> {
     let due = Ledger::due(claim);
     match claim.phase {
         Phase::Offered if claim.payer == who && !claim.by.is_empty() && ledger.day > claim.since => {
