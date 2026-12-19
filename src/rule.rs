@@ -3,6 +3,8 @@
 //! All rules have to hold, with `;` between them. They say what can be counted or found, and nothing about whether the
 //! content is any good: whoever pays for `has Revenue` gets a text with that word in it.
 
+use std::ops::RangeInclusive;
+
 /// What can be written.
 pub const RULES: &str =
     "has TEXT, lacks TEXT, starts TEXT, ends TEXT, bytes|words|lines >=|<=|= N, or each RULE for every line";
@@ -15,9 +17,32 @@ pub fn check(rules: &str) -> Result<(), String> {
     rules.split(';').try_for_each(|rule| holds(rule, "").map(|_| ()))
 }
 
-/// Does this content keep all of them?
+/// Does this content keep all of them? Nothing to see keeps none, or `words <= 20` would pay for a space.
 pub fn accept(rules: &str, content: &str) -> Result<bool, String> {
-    rules.split(';').try_fold(true, |all, rule| Ok(all && holds(rule, content)?))
+    rules.split(';').try_fold(!content.chars().all(is_unseen), |all, rule| Ok(all && holds(rule, content)?))
+}
+
+/// What Unicode says may be ignored, and an empty braille cell.
+const UNSEEN: [RangeInclusive<u32>; 15] = [
+    0xad..=0xad,
+    0x34f..=0x34f,
+    0x61c..=0x61c,
+    0x115f..=0x1160,
+    0x17b4..=0x17b5,
+    0x180b..=0x180f,
+    0x200b..=0x200f,
+    0x202a..=0x202e,
+    0x2060..=0x206f,
+    0x2800..=0x2800,
+    0x3164..=0x3164,
+    0xfe00..=0xfe0f,
+    0xfeff..=0xfeff,
+    0xffa0..=0xffa0,
+    0xe0000..=0xe0fff,
+];
+
+fn is_unseen(c: char) -> bool {
+    UNSEEN.iter().any(|unseen| unseen.contains(&(c as u32))) || c.is_whitespace() || c.is_control()
 }
 
 fn holds(rule: &str, content: &str) -> Result<bool, String> {

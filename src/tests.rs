@@ -869,6 +869,16 @@ fn rules_in_words_judge_text() {
 
 /// The longest rules about the longest content.
 #[test]
+fn nothing_to_see_is_never_paid() {
+    for nothing in ["", " ", "\n\t", "\0", "\u{200b}", "\u{feff} \u{ad}", "\u{3164}\u{2800}"] {
+        assert_eq!(crate::rule::accept("words <= 20; lacks x", nothing), Ok(false), "{nothing:?}");
+    }
+    for something in ["#", "비", "\u{1f327}\u{fe0f}", "\u{200b}a"] {
+        assert_eq!(crate::rule::accept("words <= 20", something), Ok(true), "{something:?}");
+    }
+}
+
+#[test]
 fn rules_are_fast() {
     let most = PROOF_BYTES as usize;
     let time = std::time::Instant::now();
