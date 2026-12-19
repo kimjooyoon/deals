@@ -33,26 +33,20 @@ pub const TOOL: Tool<Ledger> = Tool {
         Question {
             name: "claim",
             argument: Some("name"),
-            help: "a claim, its phase, and when it can be settled",
+            help: "a claim, its phase, and when it is paid",
             answer: claim,
         },
         Question {
             name: "offers",
             argument: None,
             help: "the rewards that nobody has claimed yet; `offers PLACE` goes on from there",
-            answer: |ledger, from| Ok(list(ledger, "offers", "offers", from, u64::MAX)),
-        },
-        Question {
-            name: "due",
-            argument: None,
-            help: "the claims that can be settled or lapse now; `due PLACE` goes on from there",
-            answer: due,
+            answer: |ledger, from| Ok(list(ledger, "offers", "offers", from)),
         },
         Question {
             name: "disputes",
             argument: None,
             help: "the claims that wait for a judge; `disputes PLACE` goes on from there",
-            answer: |ledger, from| Ok(list(ledger, "disputes", "disputes", from, u64::MAX)),
+            answer: |ledger, from| Ok(list(ledger, "disputes", "disputes", from)),
         },
         Question {
             name: "todo",
@@ -86,9 +80,9 @@ fn show_claim(ledger: &Ledger, id: &str, claim: &Claim) -> Value {
     })
 }
 
-/// Some of the claims in a list, as far as a day if it is sorted by days, and how to ask for more.
-fn list(ledger: &Ledger, question: &str, list: &str, from: &str, day: u64) -> Value {
-    let mut rest = ledger.list(list, from).take_while(|(.., claim)| Ledger::due(claim) <= day);
+/// Some of the claims in a list, and how to ask for more.
+fn list(ledger: &Ledger, question: &str, list: &str, from: &str) -> Value {
+    let mut rest = ledger.list(list, from);
     let shown: Vec<Value> = rest.by_ref().take(SHOWN).map(|(_, id, claim)| show_claim(ledger, &id, &claim)).collect();
     let more = rest.next().map(|(place, ..)| json!({"more": format!("{question} {place}")}));
     shown.into_iter().chain(more).collect()
@@ -97,7 +91,7 @@ fn list(ledger: &Ledger, question: &str, list: &str, from: &str, day: u64) -> Va
 fn balance(ledger: &Ledger, argument: &str) -> Result<Value, String> {
     let (who, from) = argument.split_once(' ').unwrap_or((argument, ""));
     let purse = ledger.purse(&Place::Person(who.into()));
-    let held = list(ledger, &format!("balance {who}"), &format!("of {who}"), from.trim(), u64::MAX);
+    let held = list(ledger, &format!("balance {who}"), &format!("of {who}"), from.trim());
     Ok(json!({"who": who, "free": purse.free, "earned": purse.earned, "can_withdraw": purse.earned, "held": held}))
 }
 
@@ -129,7 +123,6 @@ pub fn todo(ledger: &Ledger, who: &str) -> impl Iterator<Item = (String, String)
 
 fn own_todo(ledger: &Ledger, who: &str, id: &str, claim: &Claim) -> Option<(String, String)> {
     let due = Ledger::due(claim);
-    let is_due = due <= ledger.day;
     match claim.phase {
         Phase::Offered if claim.payer == who && !claim.by.is_empty() && ledger.day > claim.since => {
             Some((format!("cancel {id} {who}"), format!("{} hasn't taken it since day {}", claim.by, claim.since)))
@@ -138,18 +131,12 @@ fn own_todo(ledger: &Ledger, who: &str, id: &str, claim: &Claim) -> Option<(Stri
             let why = format!("nobody has taken it since day {}, and it holds {}", claim.since, claim.amount);
             Some((format!("cancel {id} {who}"), why))
         }
-        Phase::Open if is_due => Some((format!("settle {id}"), format!("pays {}", claim.by))),
         Phase::Open if claim.payer == who => {
             let why = format!("only if it isn't done, before day {due}; needs a stake of {}", claim.amount);
             Some((format!("dispute {id} {who}"), why))
         }
-        Phase::Disputed if is_due => Some((format!("lapse {id}"), "nobody judged".into())),
         _ => None,
     }
-}
-
-fn due(ledger: &Ledger, from: &str) -> Result<Value, String> {
-    Ok(list(ledger, "due", "due", from, ledger.day))
 }
 
 /// Only days that are over count, so that asking from the day in the first line on gives each record once.

@@ -17,15 +17,14 @@
 //! dispute NAME WHO         stops the payment of a claim, and sets as much as the reward aside
 //! clear NAME WHO           a judge finds the claim right: it gets what the dispute set aside, and its window starts again
 //! refute NAME WHO          a judge finds the claim wrong: the bond goes to the payer
-//! lapse NAME               no judge has decided in time: everybody gets back what they set aside
-//! settle NAME              pays a claim whose window has passed
-//! day                      a day has passed
+//! day                      a day has passed: claims whose window is over are paid, and of disputes that no judge has
+//!                          decided in time, everybody gets back what they set aside
 //! season                   all free tokens end, wherever they are
 //! # a comment              until the end of the line
 //! ```
 //!
 //! In a document with keys, people sign what they do themselves, judges sign what they decide, and
-//! the admin signs the rest. Anybody can settle or lapse a claim that is due.
+//! the admin signs the rest.
 //!
 //! Every event only moves tokens from one place to another, so that none appear or vanish.
 
@@ -356,9 +355,6 @@ impl Ledger {
                     return Err(format!("{who} isn't a judge"));
                 }
                 match event {
-                    "dispute" if self.day >= Self::due(&claim) => {
-                        return Err(format!("{id} could be disputed before day {}", Self::due(&claim)));
-                    }
                     "dispute" => {
                         (claim.phase, claim.since, claim.disputed_by) = (Phase::Disputed, self.day, who.into());
                         change.moves = vec![(person(who), Place::Stake(id.into()), spend(who, claim.amount)?)];
@@ -379,39 +375,6 @@ impl Ledger {
                         ));
                     }
                 }
-                change.claim = Some((id.into(), claim));
-            }
-            ["lapse", id] => {
-                let mut claim = self.claim(id, Phase::Disputed)?;
-                if self.day < Self::due(&claim) {
-                    return Err(format!(
-                        "the judges have until day {}, and this is day {}",
-                        Self::due(&claim),
-                        self.day
-                    ));
-                }
-                claim.phase = Phase::Lapsed;
-                let set_aside = [
-                    (Place::Reward(id.into()), &claim.payer),
-                    (Place::Bond(id.into()), &claim.by),
-                    (Place::Stake(id.into()), &claim.disputed_by),
-                ];
-                change.moves = set_aside.map(|(place, who)| (place.clone(), person(who), self.purse(&place))).into();
-                change.claim = Some((id.into(), claim));
-            }
-            ["settle", id] => {
-                let mut claim = self.claim(id, Phase::Open)?;
-                if self.day < Self::due(&claim) {
-                    return Err(format!(
-                        "{id} can be settled on day {}, and this is day {}",
-                        Self::due(&claim),
-                        self.day
-                    ));
-                }
-                // (free tokens may have ended while they were set aside, and a record of them would be a lie)
-                claim.amount = self.purse(&Place::Reward(id.into())).sum();
-                (claim.phase, claim.since) = (Phase::Paid, self.day);
-                change.moves = self.release(id, &claim.by, &claim.payer);
                 change.claim = Some((id.into(), claim));
             }
             ["day"] => change.day = true,
@@ -463,6 +426,23 @@ impl Ledger {
         if claim.phase == wanted { Ok(claim) } else { Err(format!("{id} is {:?}, not {wanted:?}", claim.phase)) }
     }
 
+    /// What happens to a claim on the day when it is due.
+    fn end(&self, id: &str, mut claim: Claim) -> Change {
+        let place = [Place::Reward, Place::Bond, Place::Stake].map(|place| place(id.into()));
+        let moves = if claim.phase == Phase::Disputed {
+            claim.phase = Phase::Lapsed;
+            let people = [&claim.payer, &claim.by, &claim.disputed_by].map(|who| Place::Person(who.clone()));
+            let back = place.into_iter().zip(people);
+            back.map(|(place, who)| (place.clone(), who, self.purse(&place))).collect()
+        } else {
+            // (free tokens may have ended while they were set aside, and a record of them would be a lie)
+            (claim.phase, claim.amount) = (Phase::Paid, self.purse(&place[0]).sum());
+            self.release(id, &claim.by, &claim.payer)
+        };
+        claim.since = self.day;
+        Change { moves, claim: Some((id.into(), claim)), ..Change::default() }
+    }
+
     /// Ends a claim: all that was set aside for it goes to the winner. There is a fee on what was the loser's.
     fn release(&self, id: &str, winner: &str, loser: &str) -> Vec<(Place, Place, Purse)> {
         let (reward, bond) = (Place::Reward(id.into()), Place::Bond(id.into()));
@@ -498,7 +478,7 @@ impl lines::Document for Ledger {
 
     fn signer<'a>(&self, line: &'a str) -> Signer<'a> {
         match words(line)[..] {
-            ["settle" | "lapse" | "check", ..] | [] => Signer::Nobody,
+            ["check", ..] | [] => Signer::Nobody,
             ["pay" | "withdraw", who, ..] => Signer::Name(who),
             ["offer" | "cancel" | "claim" | "dispute" | "clear" | "refute" | "prove", _, who, ..] => Signer::Name(who),
             _ => Signer::Admin,
@@ -507,6 +487,20 @@ impl lines::Document for Ledger {
 
     fn add(&mut self, _: u64, line: &str) -> Result<(), String> {
         let change = self.change(line)?;
+        let is_day = change.day;
+        self.apply(change)?;
+        if is_day {
+            let due = self.list("due", "").take_while(|(.., claim)| Ledger::due(claim) <= self.day);
+            for (_, id, claim) in due.collect::<Vec<_>>() {
+                self.apply(self.end(&id, claim))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Ledger {
+    fn apply(&mut self, change: Change) -> Result<(), String> {
         if let Some((place, purse)) = change.issued {
             add(&mut self.state.issued, purse);
             self.put(&place, purse);
@@ -610,7 +604,7 @@ fn words(line: &str) -> Vec<&str> {
     line.split('#').next().unwrap_or("").split_whitespace().collect()
 }
 
-pub const EVENTS: &str = "grant WHO N, deposit WHO N, pay FROM TO N, withdraw WHO N, offer NAME PAYER N [WHO] [sha256-HASH or check-HASH], cancel NAME PAYER, claim NAME WHO, check HEX, prove NAME WHO HEX, judge WHO, dispute NAME WHO, clear NAME JUDGE, refute NAME JUDGE, settle NAME, lapse NAME, day, or season";
+pub const EVENTS: &str = "grant WHO N, deposit WHO N, pay FROM TO N, withdraw WHO N, offer NAME PAYER N [WHO] [sha256-HASH or check-HASH], cancel NAME PAYER, claim NAME WHO, check HEX, prove NAME WHO HEX, judge WHO, dispute NAME WHO, clear NAME JUDGE, refute NAME JUDGE, day, or season";
 
 /// The fee on this many tokens. It is rounded up, or else many small payments would cost nothing.
 pub fn fee(amount: u64) -> u64 {

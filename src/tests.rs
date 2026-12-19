@@ -77,8 +77,7 @@ fn no_order_of_events_makes_tokens_or_pays_early() {
                 7 => format!("dispute c{c} u{a}"),
                 8 => format!("clear c{c} u{a}"),
                 9 => format!("refute c{c} u{a}"),
-                10 => format!("settle c{c}"),
-                11 => format!("{} c{c}", ["settle", "lapse"][dice.roll(2) as usize]),
+                10 | 11 => "day".into(),
                 17 => format!("offer c{c} u{b} {} sha256-{}", 1 + n / 4, sha(format!("{c}").as_bytes())),
                 // (often of another claim, or of the next one)
                 18 | 19 => format!("prove c{c} u{a} {}", hex(format!("{}", c + dice.roll(3) / 2).as_bytes())),
@@ -98,14 +97,21 @@ fn no_order_of_events_makes_tokens_or_pays_early() {
                     assert!(event != "dispute" || in_time, "{line}");
                     started[c as usize] = today;
                 }
-                "day" => today += 1,
-                "settle" => {
-                    assert!(today >= started[c as usize] + WINDOW, "{line}");
-                    paid += 1;
-                }
-                "lapse" => {
-                    assert!(today >= started[c as usize] + JUDGE_WINDOW, "{line}");
-                    lapsed += 1;
+                "day" => {
+                    today += 1;
+                    // All that is due ends on the day, and nothing before.
+                    for (id, claim) in ledger.claims() {
+                        let (before, time) = (claims[&id].phase, today - started[id[1..].parse::<usize>().unwrap()]);
+                        let is_over = match before {
+                            Phase::Open => time >= WINDOW,
+                            Phase::Disputed => time >= JUDGE_WINDOW,
+                            _ => false,
+                        };
+                        let wanted = if before == Phase::Open { Phase::Paid } else { Phase::Lapsed };
+                        assert_eq!(claim.phase, if is_over { wanted } else { before }, "{id}");
+                        paid += u64::from(is_over && before == Phase::Open);
+                        lapsed += u64::from(is_over && before == Phase::Disputed);
+                    }
                 }
                 "prove" => {
                     let claim = &claims[&format!("c{c}")];
@@ -149,7 +155,7 @@ fn free_tokens_cant_be_cashed_out() {
     refused(&ledger, "withdraw bob 1");
     // Neither through a claim, whoever wins it.
     let days = "day\n".repeat(WINDOW as usize);
-    for end in [format!("{days}settle c"), "dispute c dan\nrefute c carl".into()] {
+    for end in [days, "dispute c dan\nrefute c carl".into()] {
         ledger = run(&format!("grant ann 1000\ngrant bob 1000\noffer c bob 100\nclaim c ann\n{end}"));
         refused(&ledger, "withdraw ann 1");
         refused(&ledger, "withdraw bob 1");
@@ -171,7 +177,7 @@ fn no_way_around_the_fee() {
     refused(&parts, "pay ann bob 1");
     // As a claim, paid or refuted.
     let days = "day\n".repeat(WINDOW as usize);
-    let paid = run(&format!("deposit ann 400\ndeposit bob 100\noffer c bob 100\nclaim c ann\n{days}settle c"));
+    let paid = run(&format!("deposit ann 400\ndeposit bob 100\noffer c bob 100\nclaim c ann\n{days}"));
     assert_eq!((has(&paid, "ann"), has(&paid, "bob")), ((0, 495), (0, 0)));
     let refuted = run("deposit ann 400\ndeposit bob 100\noffer c bob 100\nclaim c ann\ndispute c dan\nrefute c carl");
     assert_eq!((has(&refuted, "ann"), has(&refuted, "bob")), ((0, 0), (0, 480)));
@@ -182,7 +188,6 @@ fn a_claim_takes_its_course() {
     let ledger = run("deposit ann 500\ndeposit bob 500\noffer c bob 100\nclaim c ann");
     assert_eq!((has(&ledger, "ann").1, has(&ledger, "bob").1), (500 - 100 * BOND_MULTIPLE, 400));
     for line in [
-        "settle c",
         "clear c carl",
         "refute c carl",
         "dispute c ann",
@@ -199,19 +204,17 @@ fn a_claim_takes_its_course() {
         refused(&ledger, &format!("clear c {judge}"));
         refused(&ledger, &format!("refute c {judge}"));
     }
-    refused(&ledger, "settle c");
     let late = "day\n".repeat(WINDOW as usize - 1);
     let ledger = run(&format!(
         "deposit ann 500\ndeposit bob 500\noffer c bob 100\nclaim c ann\n{late}dispute c dan\nclear c carl"
     ));
-    refused(&ledger, "settle c");
-    assert_eq!(ask(&ledger, "due", ""), Value::Array(vec![]));
+    assert_eq!(ledger.claims()["c"].phase, Phase::Open, "its window started again");
 }
 
 #[test]
 fn nobody_is_made_to_pay() {
     let mut ledger = run("deposit ann 500\ndeposit bob 500\noffer c bob 100");
-    for line in ["claim c bob", "claim d ann", "cancel c ann", "settle c", "dispute c dan", "refute c dan"] {
+    for line in ["claim c bob", "claim d ann", "cancel c ann", "dispute c dan", "refute c dan"] {
         refused(&ledger, line);
     }
     ledger.add(0, "cancel c bob").unwrap();
@@ -240,13 +243,11 @@ fn a_dispute_costs_the_one_who_is_wrong() {
 fn nothing_is_held_for_ever() {
     let disputed = "deposit ann 500\ndeposit bob 500\noffer c bob 100\nclaim c ann\ndispute c dan";
     let late = "\nday".repeat(JUDGE_WINDOW as usize);
-    let mut ledger = run(&format!("{disputed}{late}"));
-    refused(&run(&format!("{disputed}{}", &late[4..])), "lapse c");
-    refused(&ledger, "settle c");
-    assert!(ledger.check("refute c carl").is_ok(), "a late judge is better than none");
-    ledger.add(0, "lapse c").unwrap();
+    let last = run(&format!("{disputed}{}", &late[4..]));
+    assert!(last.check("refute c carl").is_ok() && has(&last, "dan").1 == 900);
+    let ledger = run(&format!("{disputed}{late}"));
     assert_eq!(["ann", "bob", "dan"].map(|who| has(&ledger, who).1), [500, 500, 1000]);
-    _ = ["lapse c", "settle c", "claim c ann", "refute c carl"].map(|line| refused(&ledger, line));
+    _ = ["claim c ann", "refute c carl"].map(|line| refused(&ledger, line));
 }
 
 #[test]
@@ -260,7 +261,7 @@ fn an_offer_can_be_for_one_only() {
 fn records_tell_each_purchase_once() {
     let deal = |id: &str| format!("offer {id} bob 100 ann\nclaim {id} ann\n");
     let week = "day\n".repeat(WINDOW as usize);
-    let mut ledger = run(&format!("deposit ann 900\ndeposit bob 500\n{}{week}settle n.p", deal("n.p")));
+    let mut ledger = run(&format!("deposit ann 900\ndeposit bob 500\n{}{week}", deal("n.p")));
     assert_eq!(ask(&ledger, "records", "bob").as_str().unwrap().lines().count(), 1, "the day isn't over");
     format!("day\n{}dispute n.q dan\nrefute n.q carl\nday", deal("n.q"))
         .lines()
@@ -317,7 +318,6 @@ fn wrong_lines_are_refused() {
         "pay ann bob 101",
         "pay bob ann 5",
         "withdraw ann 101",
-        "settle x",
         "day 5",
     ] {
         refused(&ledger, line);
@@ -337,7 +337,7 @@ fn what_ended_unpaid_is_no_evidence() {
     let bought = |season: &str| {
         let days = "day\n".repeat(WINDOW as usize);
         let events = format!("grant bob 100\ndeposit ann 500\noffer c.p bob 100\nclaim c.p ann\n{season}{days}");
-        ask(&run(&format!("{events}settle c.p\nday")), "records", "bob").to_string()
+        ask(&run(&format!("{events}day")), "records", "bob").to_string()
     };
     assert!(bought("").contains("Paid 100"));
     assert!(!bought("season\n").contains("evidence"));
@@ -352,7 +352,7 @@ fn what_is_to_do_can_be_done() {
     let claimed = format!("{offered}\nclaim c ann");
     assert_eq!(todo(&claimed, "bob"), ["dispute c bob"]);
     assert_eq!(todo(&format!("{claimed}\ndispute c bob"), "carl"), ["clear c carl", "refute c carl"]);
-    assert_eq!(todo(&format!("{claimed}{}", "\nday".repeat(WINDOW as usize)), "ann"), ["settle c"]);
+    assert!(todo(&format!("{claimed}{}", "\nday".repeat(WINDOW as usize)), "ann").is_empty(), "she is paid");
 }
 
 #[test]
@@ -387,7 +387,7 @@ fn what_can_be_proved_needs_no_bond_no_judge_and_no_wait() {
     let start = format!("deposit ann 100\noffer o ann 20 bob {abc}\n");
     let paid = run(&format!("{start}prove o bob 616263"));
     assert_eq!((has(&paid, "ann"), has(&paid, "bob")), ((0, 80), (0, 19)), "at once, and Bob had nothing before");
-    for wrong in ["prove o bob 616263", "cancel o ann", "dispute o ann", "settle o"] {
+    for wrong in ["prove o bob 616263", "cancel o ann", "dispute o ann"] {
         refused(&paid, wrong);
     }
     assert_eq!(crate::ended(&paid, "ann", 0..1).len(), 0, "its name has no product");
@@ -637,8 +637,12 @@ fn lists_are_right(ledger: &Ledger, line: &str) {
     for who in ["u0", "u1", "u2", "u3", "u4"] {
         same(&format!("of {who}"), &|claim| [&claim.by, &claim.payer, &claim.disputed_by].contains(&&who.to_string()));
     }
-    let Value::Array(due) = ask(ledger, "due", "") else { panic!() };
-    assert!(due.iter().all(|claim| claim["due_on_day"].as_u64() <= Some(ledger.day)), "{line}");
+    assert!(
+        claims
+            .values()
+            .all(|claim| claim.phase.is_over() || ledger.day < Ledger::due(claim) || claim.phase == Phase::Offered),
+        "{line}"
+    );
 }
 
 #[test]
@@ -677,7 +681,6 @@ fn nothing_that_can_be_done_is_left_out() {
         for who in ["u0", "u1", "u2", "u3", "u4"] {
             let said: Vec<String> = crate::todo(&ledger, who).map(|(event, _)| event).collect();
             for (id, claim) in ledger.claims() {
-                let has_part = [&claim.by, &claim.payer, &claim.disputed_by].contains(&&who.to_string());
                 let (is_payer, waited) = (claim.payer == who, ledger.day - claim.since);
                 let is_late = waited >= if claim.by.is_empty() { WINDOW } else { 1 };
                 // Left out on purpose: to give up an offer that isn't old, and what is about others and pays nothing.
@@ -687,8 +690,6 @@ fn nothing_that_can_be_done_is_left_out() {
                     (format!("refute {id} {who}"), true),
                     (format!("dispute {id} {who}"), is_payer),
                     (format!("cancel {id} {who}"), is_payer && is_late),
-                    (format!("settle {id}"), has_part),
-                    (format!("lapse {id}"), has_part),
                 ] {
                     let can = ledger.check(&event).is_ok();
                     assert_eq!(said.contains(&event), can && is_wanted, "{event} for {who}: {claim:?}");
@@ -699,5 +700,5 @@ fn nothing_that_can_be_done_is_left_out() {
             }
         }
     }
-    assert_eq!(seen.len(), 7, "{seen:?}");
+    assert_eq!(seen.len(), 5, "{seen:?}");
 }
