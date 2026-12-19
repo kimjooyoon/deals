@@ -107,6 +107,7 @@ pub struct Ledger {
     /// The tokens that aren't set aside for a claim.
     places: Map<Purse>,
     undecided: Map<u64>,
+    lost: Map<u64>,
     /// The claims that aren't over.
     open: Map<Claim>,
     /// In which lists those are, see [`Claim::lists`], and when they are due.
@@ -254,6 +255,11 @@ impl Ledger {
     /// How many things that somebody bought were disputed without a decision, so that they paid nothing.
     pub fn undecided(&self, payer: &str) -> u64 {
         self.undecided.get(payer).unwrap_or(0)
+    }
+
+    /// How many claims of somebody were found wrong, whatever the thing was called.
+    pub fn lost(&self, maker: &str) -> u64 {
+        self.lost.get(maker).unwrap_or(0)
     }
 
     /// The claims that are called `START` or `START.ANYTHING`, also those that are over.
@@ -572,6 +578,7 @@ impl lines::Document for Ledger {
         let mut parts = self.over.parts();
         parts.extend(self.places.parts());
         parts.extend(self.undecided.parts());
+        parts.extend(self.lost.parts());
         parts.extend(self.open.parts());
         parts.extend(self.lists.parts());
         parts.push(&mut self.state);
@@ -622,6 +629,9 @@ impl Ledger {
                 (claim.phase, claim.phase.is_over(), claim.due(&id), is_undecided(&claim));
             if is_over {
                 self.over.push(&id, [&claim.payer, first(&id)], &claim)?;
+            }
+            if phase == Phase::Refuted {
+                self.lost.update(claim.by.clone(), |count| *count = Some(count.unwrap_or(0) + 1));
             }
             let mut before = None;
             self.open.update(id.clone(), |there| before = std::mem::replace(there, (!is_over).then_some(claim)));

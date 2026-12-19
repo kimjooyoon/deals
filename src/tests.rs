@@ -655,10 +655,11 @@ fn what_is_over_is_known_for_ever() {
     let store = || lines::Store::<Ledger>::with_keys(&file, folder.join("keys")).with_cache(folder.join("cache"));
     let deals = |n: u32| format!("offer n.{n}.p ann 5 bob\noffer m.{n}.p eve 5 bob\ncancel n.{n}.p ann\n");
     let text: String = (0..1000).map(deals).collect();
+    let lost = "judge jo\ndeposit dan 99\ndeposit cy 99\noffer y dan 5 cy\nclaim y cy\ndispute y dan\nrefute y jo\n";
     std::fs::write(
         &file,
         format!(
-            "deposit ann 100\ndeposit bob 99\ndeposit eve 9000\noffer x eve 5 bob\nclaim x bob\ndispute x eve\n{text}"
+            "deposit ann 100\ndeposit bob 99\ndeposit eve 9000\noffer x eve 5 bob\nclaim x bob\ndispute x eve\n{lost}{text}"
         ),
     )
     .unwrap();
@@ -667,8 +668,9 @@ fn what_is_over_is_known_for_ever() {
     let mut again = store();
     let ledger = again.read().unwrap();
     assert!(
-        claims.len() == 2001
+        claims.len() == 2002
             && ledger.undecided("eve") == 1
+            && ledger.lost("cy") == 1
             && ledger.claims() == claims
             && ledger.list("offers", "").count() == 1000
     );
@@ -730,6 +732,8 @@ fn lists_are_right(ledger: &Ledger, line: &str) {
         });
         let undecided = |claim: &&crate::Claim| claim.payer == who && is(claim, &[Phase::Disputed, Phase::Lapsed]);
         assert_eq!(ledger.undecided(who), claims.values().filter(undecided).count() as u64, "{who} after {line}");
+        let lost = |claim: &&crate::Claim| claim.by == who && claim.phase == Phase::Refuted;
+        assert_eq!(ledger.lost(who), claims.values().filter(lost).count() as u64, "{who} after {line}");
     }
     assert!(
         claims
