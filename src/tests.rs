@@ -118,9 +118,13 @@ fn no_order_of_events_makes_tokens_or_pays_early() {
                         let wanted = match before {
                             Phase::Open => Phase::Paid,
                             _ if claims[&id].is_doubted => Phase::Refuted,
+                            _ if claim.disputed_by != claim.payer => Phase::Open,
                             _ => Phase::Lapsed,
                         };
                         assert_eq!(claim.phase, if is_over { wanted } else { before }, "{id}");
+                        if is_over && claim.phase == Phase::Open {
+                            started[id[1..].parse::<usize>().unwrap()] = today;
+                        }
                         paid += u64::from(is_over && before == Phase::Open);
                         lapsed += u64::from(claim.phase != before && claim.phase == Phase::Lapsed);
                     }
@@ -303,6 +307,30 @@ fn who_leaves_disputes_undecided_can_be_refused() {
     }
 }
 
+/// A friend of the maker could object first, so that the payer can't, and one of the payer so that nothing is paid. A
+/// rival could have both blamed. So without a judge it is as if a stranger had said nothing, but only once.
+#[test]
+fn what_a_stranger_disputes_harms_nobody_without_a_judge() {
+    let start = "deposit ann 900\ndeposit eve 500\ndeposit dan 500\noffer c eve 100 ann\nclaim c ann\n";
+    let days = |n: u64| "day\n".repeat(n as usize);
+    let text = format!("{start}day\ndispute c dan\n");
+    assert_eq!(run(&text).undecided("eve"), 0);
+    let open = run(&format!("{text}{}", days(JUDGE_WINDOW)));
+    let claim = &open.claims()["c"];
+    assert!(claim.phase == Phase::Open && claim.stake.sum() == 0 && Ledger::due(claim) == open.day + WINDOW);
+    assert_eq!((has(&open, "dan"), open.ended, open.lapsed, open.undecided("eve")), ((0, 1500), 1, 1, 0));
+    refused(&open, "dispute c dan");
+    refused(&open, "dispute c bob");
+    let paid = run(&format!("{text}{}", days(JUDGE_WINDOW + WINDOW)));
+    assert_eq!((paid.claims()["c"].phase, has(&paid, "ann")), (Phase::Paid, (0, 995)));
+    let mut own = open;
+    add(&mut own, "dispute c eve").unwrap();
+    assert_eq!(own.undecided("eve"), 1);
+    // Also after a judge was there for another dispute.
+    let cleared = format!("{start}dispute c dan\nclear c carl\ndispute c dan\n{}", days(JUDGE_WINDOW));
+    refused(&run(&cleared), "dispute c dan");
+}
+
 /// A rival can order more than somebody has bonds for. That is no reason to complain of them.
 #[test]
 fn who_lacks_the_bond_sends_an_offer_back() {
@@ -339,10 +367,10 @@ fn a_dispute_costs_the_one_who_is_wrong() {
 
 #[test]
 fn nothing_is_held_for_ever() {
-    let disputed = "deposit ann 500\ndeposit bob 500\noffer c bob 100\nclaim c ann\ndispute c dan";
+    let disputed = "deposit ann 500\ndeposit bob 500\noffer c bob 100\nclaim c ann\ndispute c bob";
     let late = "\nday".repeat(JUDGE_WINDOW as usize);
     let last = run(&format!("{disputed}{}", &late[4..]));
-    assert!(last.check("refute c carl").is_ok() && has(&last, "dan").1 == 900);
+    assert!(last.check("refute c carl").is_ok() && has(&last, "bob").1 == 300);
     let ledger = run(&format!("{disputed}{late}"));
     assert_eq!(["ann", "bob", "dan"].map(|who| has(&ledger, who).1), [500, 500, 1000]);
     _ = ["claim c ann", "refute c carl"].map(|line| refused(&ledger, line));
@@ -766,7 +794,9 @@ fn lists_are_right(ledger: &Ledger, line: &str) {
         let told: std::collections::HashSet<String> = crate::todo(ledger, who).map(|(event, _)| event).collect();
         let mut own = claims.iter().filter_map(own).filter(|event| ledger.check(event).is_ok());
         assert!(own.all(|event| told.contains(&event)), "{who} after {line}");
-        let undecided = |claim: &&crate::Claim| claim.payer == who && is(claim, &[Phase::Disputed, Phase::Lapsed]);
+        let undecided = |claim: &&crate::Claim| {
+            claim.payer == who && claim.disputed_by == who && is(claim, &[Phase::Disputed, Phase::Lapsed])
+        };
         assert_eq!(ledger.undecided(who), claims.values().filter(undecided).count() as u64, "{who} after {line}");
         let lost = |claim: &&crate::Claim| claim.by == who && claim.phase == Phase::Refuted;
         assert_eq!(ledger.lost(who), claims.values().filter(lost).count() as u64, "{who} after {line}");

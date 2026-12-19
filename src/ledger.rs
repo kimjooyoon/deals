@@ -446,6 +446,13 @@ impl Ledger {
                 {
                     return Err(format!("{who} has a part in {id}, and can't {event} it"));
                 }
+                let has_lapsed = !claim.disputed_by.is_empty() && claim.judged_by.is_empty();
+                if event == "dispute" && has_lapsed && who != claim.payer {
+                    return Err(format!(
+                        "no judge answered {} about {id}, and now only {} can dispute it",
+                        claim.disputed_by, claim.payer
+                    ));
+                }
                 if event != "dispute" && !self.judges.contains(who) {
                     return Err(format!("{who} isn't a judge"));
                 }
@@ -554,6 +561,10 @@ impl Ledger {
             // (no other judge has anything to say against it)
             claim.phase = Phase::Refuted;
             refute(id, &claim, &[&claim.judged_by])
+        } else if claim.phase == Phase::Disputed && claim.disputed_by != claim.payer {
+            // (it is as before, but that now only the payer can dispute it)
+            (claim.phase, claim.judged_by) = (Phase::Open, Name::default());
+            vec![(Place::Stake(id.into()), Place::Person(claim.disputed_by.clone()), claim.stake)]
         } else if claim.phase == Phase::Disputed {
             claim.phase = Phase::Lapsed;
             let people = [&claim.payer, &claim.by, &claim.disputed_by].map(|who| Place::Person(who.clone()));
@@ -638,7 +649,10 @@ impl Ledger {
             self.put(&to, &mut change.claim, |purse| add(purse, part));
         }
         if let Some((id, claim)) = change.claim {
-            let is_undecided = |claim: &Claim| matches!(claim.phase, Phase::Disputed | Phase::Lapsed);
+            let is_undecided = |claim: &Claim| {
+                matches!(claim.phase, Phase::Disputed | Phase::Lapsed) && claim.disputed_by == claim.payer
+            };
+            let has_lapsed = claim.phase == Phase::Lapsed || claim.judged_by.is_empty();
             let (phase, is_over, is_due, is_now) =
                 (claim.phase, claim.phase.is_over(), claim.due(&id), is_undecided(&claim));
             // (no name has a space in it)
@@ -661,7 +675,7 @@ impl Ledger {
             }
             if phase != Phase::Disputed && before.as_ref().is_some_and(|before| before.phase == Phase::Disputed) {
                 self.state.ended += 1;
-                self.state.lapsed += u64::from(phase == Phase::Lapsed);
+                self.state.lapsed += u64::from(has_lapsed);
             }
             // (every day asks for these)
             let was_due = before.as_ref().and_then(|claim| claim.due(&id));
@@ -838,8 +852,8 @@ pub const EVENTS: [Event; 15] = [
     Event(
         "day",
         By::Admin,
-        "a day has passed: claims whose window is over are paid, and of disputes that no judge has decided in time, \
-         everybody gets back what they set aside",
+        "a day has passed: claims whose window is over are paid, and of a payer's disputes that no judge has decided in time, \
+         everybody gets back what they set aside; those of others are as if they had not been",
     ),
     Event(
         "season",
