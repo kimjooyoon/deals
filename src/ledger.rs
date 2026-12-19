@@ -37,7 +37,7 @@ impl Purse {
 }
 
 /// Where tokens can be.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Place {
     Person(String),
     /// What the payer of this claim has set aside for it.
@@ -51,8 +51,9 @@ pub enum Place {
     Withdrawn,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum Phase {
+    #[default]
     Offered,
     Cancelled,
     /// Cancelled, because the only one who could claim it let days pass.
@@ -70,7 +71,7 @@ impl Phase {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Claim {
     /// As long as it is only offered: the only one who can claim it, if that isn't anybody.
     pub by: String,
@@ -78,6 +79,10 @@ pub struct Claim {
     /// The reward that was offered, or once it is paid, what was left of it.
     pub amount: u64,
     pub disputed_by: String,
+    /// What is set aside for it now, by the payer, by the claimant, and by the one who disputes it.
+    pub reward: Purse,
+    pub bond: Purse,
+    pub stake: Purse,
     /// What tells whether the right content came, if the ledger can see that by itself: `sha256-HASH`, the hash of the
     /// content, or `check-HASH`, that of a program.
     pub proof: String,
@@ -94,6 +99,7 @@ pub struct Claim {
 pub struct Ledger {
     text: Option<Text>,
     state: Whole<State>,
+    /// The tokens that aren't set aside for a claim.
     places: Map<Purse>,
     /// The claims that aren't over.
     open: Map<Claim>,
@@ -136,7 +142,10 @@ struct Change {
 
 impl Ledger {
     pub fn purse(&self, place: &Place) -> Purse {
-        self.places.get(&place.key()).unwrap_or_default()
+        match place.claim() {
+            Some(id) => self.open.get(id).and_then(|mut claim| claim.held(place).copied()).unwrap_or_default(),
+            None => self.places.get(&place.key()).unwrap_or_default(),
+        }
     }
 
     pub fn find(&self, id: &str) -> Option<Claim> {
@@ -149,7 +158,9 @@ impl Ledger {
 
     /// Where tokens are.
     pub fn places(&self) -> impl Iterator<Item = (Place, Purse)> {
-        self.places.from("").map(|(key, purse)| (Place::from_key(key), purse))
+        let held = self.open.from("").flat_map(|(id, claim)| claim.places(id));
+        let others = self.places.from("").map(|(key, purse)| (Place::from_key(key), purse));
+        others.chain(held.filter(|(_, purse)| purse.sum() > 0))
     }
 
     /// The claims in a list, from a place in it on, each with its place.
@@ -201,11 +212,19 @@ impl Ledger {
         claim.since + if claim.phase == Phase::Disputed { JUDGE_WINDOW } else { WINDOW }
     }
 
-    /// Adds tokens to what is there.
-    fn put(&mut self, place: &Place, part: Purse) {
-        let mut purse = self.purse(place);
-        add(&mut purse, part);
-        self.places.insert(place.key(), purse);
+    /// Changes what is in a place, which may be held by the claim that an event is about.
+    fn put(&mut self, place: &Place, about: &mut Option<(String, Claim)>, change: impl Fn(&mut Purse)) {
+        let Some(id) = place.claim() else {
+            let (key, mut purse) = (place.key(), self.purse(place));
+            change(&mut purse);
+            return if purse.sum() == 0 { self.places.remove(&key) } else { self.places.insert(key, purse) };
+        };
+        if let Some((_, claim)) = about.as_mut().filter(|(name, _)| name == id) {
+            claim.held(place).into_iter().for_each(change);
+        } else if let Some(mut claim) = self.open.get(id) {
+            claim.held(place).into_iter().for_each(change);
+            self.open.insert(id.into(), claim);
+        }
     }
 
     /// What the event on this line does, if it can happen now.
@@ -214,7 +233,8 @@ impl Ledger {
         let person = |who: &str| Place::Person(who.to_string());
         let spend = |who: &str, amount: u64| {
             let mut purse = self.purse(&person(who));
-            purse.take(amount).ok_or(format!("{who} has only {}", self.purse(&person(who)).sum()))
+            let has = purse.sum();
+            purse.take(amount).ok_or_else(|| format!("{who} has only {has}"))
         };
         let mut change = Change::default();
         match words[..] {
@@ -256,19 +276,9 @@ impl Ledger {
                 }
                 let reward = spend(payer, more_than_fee(n)?)?;
                 change.moves = vec![(person(payer), Place::Reward(id.into()), reward)];
-                let (by, payer, disputed_by) = (by.to_string(), payer.to_string(), String::new());
-                let amount = reward.sum();
-                let claim = Claim {
-                    by,
-                    payer,
-                    amount,
-                    disputed_by,
-                    proof: proof.into(),
-                    phase: Phase::Offered,
-                    content: None,
-                    offered: self.day,
-                    since: self.day,
-                };
+                let (by, payer, proof) = (by.into(), payer.into(), proof.into());
+                let (amount, offered, since) = (reward.sum(), self.day, self.day);
+                let claim = Claim { by, payer, proof, amount, offered, since, ..Claim::default() };
                 change.claim = Some((id.into(), claim));
             }
             ["cancel", id, who] => {
@@ -278,8 +288,7 @@ impl Ledger {
                 }
                 let is_late = !claim.by.is_empty() && self.day > claim.since;
                 (claim.phase, claim.since) = (if is_late { Phase::Ignored } else { Phase::Cancelled }, self.day);
-                let place = Place::Reward(id.into());
-                change.moves = vec![(place.clone(), person(who), self.purse(&place))];
+                change.moves = vec![(Place::Reward(id.into()), person(who), claim.reward)];
                 change.claim = Some((id.into(), claim));
             }
             ["claim", id, who] => {
@@ -310,7 +319,7 @@ impl Ledger {
                 if !self.is_right(&claim.proof, &check::bytes(content)?)? {
                     return Err(format!("this isn't what {id} wants, which is {}", claim.proof));
                 }
-                let reward = self.purse(&Place::Reward(id.into()));
+                let reward = claim.reward;
                 if reward.sum() < claim.amount {
                     return Err(format!("the season ended, and {id} pays only {}", reward.sum()));
                 }
@@ -342,18 +351,12 @@ impl Ledger {
                     }
                     "clear" => {
                         (claim.phase, claim.since) = (Phase::Open, self.day);
-                        let stake = Place::Stake(id.into());
-                        change.moves = hand_over(stake.clone(), &claim.by, self.purse(&stake)).into();
+                        change.moves = hand_over(Place::Stake(id.into()), &claim.by, claim.stake).into();
                     }
                     _ => {
                         (claim.phase, claim.since) = (Phase::Refuted, self.day);
-                        change.moves = self.release(id, &claim.payer, &claim.by);
-                        let stake = Place::Stake(id.into());
-                        change.moves.push((
-                            stake.clone(),
-                            Place::Person(claim.disputed_by.clone()),
-                            self.purse(&stake),
-                        ));
+                        change.moves = release(id, &claim, false);
+                        change.moves.push((Place::Stake(id.into()), person(&claim.disputed_by), claim.stake));
                     }
                 }
                 change.claim = Some((id.into(), claim));
@@ -423,29 +426,17 @@ impl Ledger {
 
     /// What happens to a claim on the day when it is due.
     fn end(&self, id: &str, mut claim: Claim) -> Change {
-        let place = [Place::Reward, Place::Bond, Place::Stake].map(|place| place(id.into()));
         let moves = if claim.phase == Phase::Disputed {
             claim.phase = Phase::Lapsed;
             let people = [&claim.payer, &claim.by, &claim.disputed_by].map(|who| Place::Person(who.clone()));
-            let back = place.into_iter().zip(people);
-            back.map(|(place, who)| (place.clone(), who, self.purse(&place))).collect()
+            claim.places(id).into_iter().zip(people).map(|((place, part), who)| (place, who, part)).collect()
         } else {
             // (free tokens may have ended while they were set aside, and a record of them would be a lie)
-            (claim.phase, claim.amount) = (Phase::Paid, self.purse(&place[0]).sum());
-            self.release(id, &claim.by, &claim.payer)
+            (claim.phase, claim.amount) = (Phase::Paid, claim.reward.sum());
+            release(id, &claim, true)
         };
         claim.since = self.day;
         Change { moves, claim: Some((id.into(), claim)), ..Change::default() }
-    }
-
-    /// Ends a claim: all that was set aside for it goes to the winner. There is a fee on what was the loser's.
-    fn release(&self, id: &str, winner: &str, loser: &str) -> Vec<(Place, Place, Purse)> {
-        let (reward, bond) = (Place::Reward(id.into()), Place::Bond(id.into()));
-        let loser_is_payer = self.open.get(id).is_some_and(|claim| claim.payer == loser);
-        let (back, won) = if loser_is_payer { (bond, reward) } else { (reward, bond) };
-        let mut moves = vec![(back.clone(), Place::Person(winner.into()), self.purse(&back))];
-        moves.extend(hand_over(won.clone(), winner, self.purse(&won)));
-        moves
     }
 }
 
@@ -498,20 +489,16 @@ impl lines::Document for Ledger {
 }
 
 impl Ledger {
-    fn apply(&mut self, change: Change) -> Result<(), String> {
-        if let Some((place, purse)) = change.issued {
-            add(&mut self.state.issued, purse);
-            self.put(&place, purse);
+    fn apply(&mut self, mut change: Change) -> Result<(), String> {
+        if let Some((place, part)) = change.issued {
+            add(&mut self.state.issued, part);
+            self.put(&place, &mut None, |purse| add(purse, part));
         }
         for (from, to, part) in change.moves {
-            let purse = self.purse(&from);
-            let rest = Purse { free: purse.free - part.free, earned: purse.earned - part.earned };
-            if rest.sum() == 0 {
-                self.places.remove(&from.key());
-            } else {
-                self.places.insert(from.key(), rest);
-            }
-            self.put(&to, part);
+            let rest =
+                |purse: &mut Purse| *purse = Purse { free: purse.free - part.free, earned: purse.earned - part.earned };
+            self.put(&from, &mut change.claim, rest);
+            self.put(&to, &mut change.claim, |purse| add(purse, part));
         }
         if let Some((id, claim)) = change.claim {
             let before = self.open.get(&id).map_or(Vec::new(), |claim| claim.lists(&id));
@@ -534,16 +521,21 @@ impl Ledger {
 }
 
 impl Place {
+    /// The claim that these tokens are set aside for.
+    fn claim(&self) -> Option<&str> {
+        match self {
+            Place::Reward(id) | Place::Bond(id) | Place::Stake(id) => Some(id),
+            _ => None,
+        }
+    }
+
     /// The kind and the name. No name has a space in it.
     fn key(&self) -> String {
         let (kind, name) = match self {
             Place::Person(name) => ("person", name.as_str()),
-            Place::Reward(id) => ("reward", id.as_str()),
-            Place::Bond(id) => ("bond", id.as_str()),
-            Place::Stake(id) => ("stake", id.as_str()),
             Place::Fees => ("fees", ""),
             Place::Expired => ("expired", ""),
-            Place::Withdrawn => ("withdrawn", ""),
+            _ => ("withdrawn", ""),
         };
         [kind, name].join(" ")
     }
@@ -552,9 +544,6 @@ impl Place {
         let (kind, name) = key.split_once(' ').unwrap_or((key, ""));
         match kind {
             "person" => Place::Person(name.into()),
-            "reward" => Place::Reward(name.into()),
-            "bond" => Place::Bond(name.into()),
-            "stake" => Place::Stake(name.into()),
             "fees" => Place::Fees,
             "expired" => Place::Expired,
             _ => Place::Withdrawn,
@@ -563,26 +552,47 @@ impl Place {
 }
 
 impl Claim {
+    /// What is set aside for it.
+    fn places(&self, id: &str) -> [(Place, Purse); 3] {
+        [
+            (Place::Reward(id.into()), self.reward),
+            (Place::Bond(id.into()), self.bond),
+            (Place::Stake(id.into()), self.stake),
+        ]
+    }
+
+    fn held(&mut self, place: &Place) -> Option<&mut Purse> {
+        match place {
+            Place::Reward(_) => Some(&mut self.reward),
+            Place::Bond(_) => Some(&mut self.bond),
+            Place::Stake(_) => Some(&mut self.stake),
+            _ => None,
+        }
+    }
+
     /// The lists that an open claim is in, with its place in each: first what it is sorted by, and then its name. So a
     /// question reads only the claims that it is about.
     fn lists(&self, id: &str) -> Vec<String> {
-        let mut people = vec![&self.by, &self.payer, &self.disputed_by];
+        let mut people = vec![&*self.by, &self.payer, &self.disputed_by];
         people.sort();
         people.dedup();
         let people = people.into_iter().filter(|who| !who.is_empty());
-        let mut lists: Vec<String> = people.map(|who| format!("of {who} {id}")).collect();
-        let (dear, due) = (dear(self.amount), Ledger::due(self));
-        match self.phase {
-            Phase::Offered => {
-                lists.push(format!("offers {dear} {id}"));
-                lists.push(match (self.by.as_str(), self.proof.as_str()) {
-                    ("", "") => format!("work {dear} {id}"),
-                    ("", _) => format!("proof {dear} {id}"),
-                    (by, _) => format!("for {by} {dear} {id}"),
-                });
+        let mut lists: Vec<String> = people.map(|who| ["of", who, id].join(" ")).collect();
+        let mut push = |words: &[&str]| lists.push([words, &[id]].concat().join(" "));
+        if self.phase == Phase::Offered {
+            let dear = &*dear(self.amount);
+            push(&["offers", dear]);
+            match (&*self.by, &*self.proof) {
+                ("", "") => push(&["work", dear]),
+                ("", _) => push(&["proof", dear]),
+                (by, _) => push(&["for", by, dear]),
             }
-            Phase::Disputed => lists.extend([format!("disputes {due:010} {id}"), format!("due {due:010} {id}")]),
-            _ => lists.push(format!("due {due:010} {id}")),
+        } else {
+            let due = format!("{:010}", Ledger::due(self));
+            push(&["due", &due]);
+            if self.phase == Phase::Disputed {
+                push(&["disputes", &due]);
+            }
         }
         lists
     }
@@ -655,6 +665,15 @@ pub fn bond(reward: u64) -> u64 {
 fn hand_over(from: Place, to: &str, mut part: Purse) -> [(Place, Place, Purse); 2] {
     let fee = part.take(fee(part.sum())).unwrap_or_default();
     [(from.clone(), Place::Fees, fee), (from, Place::Person(to.into()), part)]
+}
+
+/// Ends a claim: all that was set aside for it goes to the winner. There is a fee on what was the loser's.
+fn release(id: &str, claim: &Claim, is_right: bool) -> Vec<(Place, Place, Purse)> {
+    let [reward, bond, _] = claim.places(id);
+    let (winner, back, won) = if is_right { (&claim.by, bond, reward) } else { (&claim.payer, reward, bond) };
+    let mut moves = vec![(back.0, Place::Person(winner.clone()), back.1)];
+    moves.extend(hand_over(won.0, winner, won.1));
+    moves
 }
 
 fn more_than_fee(digits: &str) -> Result<u64, String> {

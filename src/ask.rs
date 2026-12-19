@@ -87,8 +87,8 @@ fn show_claim(ledger: &Ledger, id: &str, claim: &Claim) -> Value {
     json!({
         "claim": id, "by": claim.by, "payer": claim.payer, "phase": format!("{:?}", claim.phase).to_lowercase(),
         "due_on_day": matches!(claim.phase, Phase::Open | Phase::Disputed).then(|| Ledger::due(claim)), "today": ledger.day,
-        "reward": show(ledger.purse(&Place::Reward(id.into()))), "bond": show(ledger.purse(&Place::Bond(id.into()))),
-        "stake": show(ledger.purse(&Place::Stake(id.into()))),
+        "reward": show(claim.reward), "bond": show(claim.bond),
+        "stake": show(claim.stake),
     })
 }
 
@@ -126,7 +126,7 @@ pub fn todo(ledger: &Ledger, who: &str) -> impl Iterator<Item = (String, String)
             .map(|(event, right)| (format!("{event} {id} {who}"), format!("if {right} is right")))
     });
     let offers = ledger.offers(who, false, most).map(move |(id, claim)| {
-        let reward = ledger.purse(&Place::Reward(id.clone())).sum();
+        let reward = claim.reward.sum();
         let why = format!("pays {}, needs a bond of {}", reward - fee(reward), bond(claim.amount));
         (format!("claim {id} {who}"), why)
     });
