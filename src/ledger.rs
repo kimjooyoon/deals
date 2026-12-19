@@ -450,6 +450,8 @@ impl Ledger {
 }
 
 impl lines::Document for Ledger {
+    const SOURCE: &'static str = env!("SOURCE");
+
     fn new(text: Text) -> Self {
         Ledger { text: Some(text), ..Ledger::default() }
     }
