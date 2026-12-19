@@ -26,7 +26,7 @@ pub const TOOL: Tool<Ledger> = Tool {
             help: "the rewards that nobody has claimed yet",
             answer: |ledger, _| Ok(list(ledger, |claim| claim.phase == Phase::Offered)),
         },
-        Question { name: "due", argument: None, help: "the claims that can be settled now", answer: due },
+        Question { name: "due", argument: None, help: "the claims that can be settled or lapse now", answer: due },
         Question {
             name: "disputes",
             argument: None,
@@ -44,7 +44,7 @@ fn show(purse: Purse) -> Value {
 fn show_claim(ledger: &Ledger, id: &str, claim: &Claim) -> Value {
     json!({
         "claim": id, "by": claim.by, "payer": claim.payer, "phase": format!("{:?}", claim.phase).to_lowercase(),
-        "due_on_day": (claim.phase == Phase::Open).then(|| Ledger::due(claim)), "today": ledger.day,
+        "due_on_day": matches!(claim.phase, Phase::Open | Phase::Disputed).then(|| Ledger::due(claim)), "today": ledger.day,
         "reward": show(ledger.purse(&Place::Reward(id.into()))), "bond": show(ledger.purse(&Place::Bond(id.into()))),
         "stake": show(ledger.purse(&Place::Stake(id.into()))),
     })
@@ -69,7 +69,7 @@ fn claim(ledger: &Ledger, id: &str) -> Result<Value, String> {
 }
 
 fn due(ledger: &Ledger, _: &str) -> Result<Value, String> {
-    Ok(list(ledger, |claim| claim.phase == Phase::Open && Ledger::due(claim) <= ledger.day))
+    Ok(list(ledger, |claim| matches!(claim.phase, Phase::Open | Phase::Disputed) && Ledger::due(claim) <= ledger.day))
 }
 
 fn audit(ledger: &Ledger, _: &str) -> Result<Value, String> {

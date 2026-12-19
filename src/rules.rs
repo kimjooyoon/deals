@@ -6,5 +6,8 @@ pub const FEE_PERCENT: u64 = 5;
 /// For how many days a claim can be disputed before it is paid. The plan gives no number.
 pub const WINDOW: u64 = 7;
 
+/// For how many days judges can decide a dispute. Then everybody gets back what they set aside.
+pub const JUDGE_WINDOW: u64 = 14;
+
 /// A claimant sets aside this many times the reward.
 pub const BOND_MULTIPLE: u64 = 4;

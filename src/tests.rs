@@ -4,7 +4,7 @@ use lines::{Document, Store, Text, Value};
 
 use crate::ask::TOOL;
 use crate::ledger::{Ledger, Phase, Place, Purse, fee};
-use crate::rules::{BOND_MULTIPLE, WINDOW};
+use crate::rules::{BOND_MULTIPLE, JUDGE_WINDOW, WINDOW};
 
 fn ledger() -> Ledger {
     Ledger::new(Text::Memory(String::new()))
@@ -43,7 +43,7 @@ impl Dice {
 #[test]
 fn no_order_of_events_makes_tokens_or_pays_early() {
     let mut dice = Dice(11);
-    let (mut paid, mut refuted, mut ended) = (0, 0, 0);
+    let (mut paid, mut refuted, mut lapsed, mut ended) = (0, 0, 0, 0);
     for _ in 0..10_000 {
         let mut ledger = ledger();
         _ = ["judge u3", "judge u4"].map(|line| ledger.add(0, line).unwrap());
@@ -63,7 +63,8 @@ fn no_order_of_events_makes_tokens_or_pays_early() {
                 7 => format!("dispute c{c} u{a}"),
                 8 => format!("clear c{c} u{a}"),
                 9 => format!("refute c{c} u{a}"),
-                10 | 11 => format!("settle c{c}"),
+                10 => format!("settle c{c}"),
+                11 => format!("{} c{c}", ["settle", "lapse"][dice.roll(2) as usize]),
                 12 if dice.roll(4) == 0 => "season".into(),
                 13 if dice.roll(4) == 0 => format!("cancel c{c} u{b}"),
                 _ => "day".into(),
@@ -75,11 +76,15 @@ fn no_order_of_events_makes_tokens_or_pays_early() {
                 continue;
             }
             match line.split(' ').next().unwrap() {
-                "claim" | "clear" => started[c as usize] = today,
+                "claim" | "clear" | "dispute" => started[c as usize] = today,
                 "day" => today += 1,
                 "settle" => {
                     assert!(today >= started[c as usize] + WINDOW, "{line}");
                     paid += 1;
+                }
+                "lapse" => {
+                    assert!(today >= started[c as usize] + JUDGE_WINDOW, "{line}");
+                    lapsed += 1;
                 }
                 "refute" => refuted += 1,
                 "season" => {
@@ -101,7 +106,7 @@ fn no_order_of_events_makes_tokens_or_pays_early() {
         }
         assert_eq!(ask(&ledger, "audit", "")["adds_up"], true);
     }
-    assert!(paid > 500 && refuted > 500 && ended > 500, "{paid} {refuted} {ended}");
+    assert!(paid > 500 && refuted > 500 && lapsed > 50 && ended > 500, "{paid} {refuted} {lapsed} {ended}");
 }
 
 #[test]
@@ -196,6 +201,26 @@ fn a_dispute_costs_the_one_who_is_wrong() {
     let again = run(&format!("{disputed}{}", "\nclear c carl\ndispute c dan".repeat(9)));
     assert_eq!(has(&again, "dan"), (0, 0));
     refused(&run(&format!("{disputed}{}\nclear c carl", "\nclear c carl\ndispute c dan".repeat(9))), "dispute c dan");
+}
+
+#[test]
+fn nothing_is_held_for_ever() {
+    let disputed = "deposit ann 500\ndeposit bob 500\noffer c bob 100\nclaim c ann\ndispute c dan";
+    let late = "\nday".repeat(JUDGE_WINDOW as usize);
+    let mut ledger = run(&format!("{disputed}{late}"));
+    refused(&run(&format!("{disputed}{}", &late[4..])), "lapse c");
+    refused(&ledger, "settle c");
+    assert!(ledger.check("refute c carl").is_ok(), "a late judge is better than none");
+    ledger.add(0, "lapse c").unwrap();
+    assert_eq!(["ann", "bob", "dan"].map(|who| has(&ledger, who).1), [500, 500, 1000]);
+    _ = ["lapse c", "settle c", "claim c ann", "refute c carl"].map(|line| refused(&ledger, line));
+}
+
+#[test]
+fn an_offer_can_be_for_one_only() {
+    let mut ledger = run("deposit ann 500\ndeposit eve 500\ndeposit bob 500\noffer c bob 100 ann");
+    _ = ["claim c eve", "offer d bob 5 bob", "offer d bob 5 ann eve"].map(|line| refused(&ledger, line));
+    ledger.add(0, "claim c ann").unwrap();
 }
 
 #[test]

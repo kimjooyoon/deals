@@ -6,12 +6,14 @@
 //! pay WHO WHO N            the payer's free tokens go first, and stay free
 //! withdraw WHO N           only tokens that aren't free can leave
 //! offer NAME WHO N         sets a reward aside for some work
+//! offer NAME WHO N WHO     the same, but only the second one can claim it
 //! cancel NAME WHO          takes back an offer that nobody has claimed
 //! claim NAME WHO           says that the work is done, and sets a bond aside
 //! judge WHO                they may decide disputes from now on
 //! dispute NAME WHO         stops the payment of a claim, and sets as much as the reward aside
 //! clear NAME WHO           a judge finds the claim right: it gets what the dispute set aside, and its window starts again
 //! refute NAME WHO          a judge finds the claim wrong: the bond goes to the payer
+//! lapse NAME               no judge has decided in time: everybody gets back what they set aside
 //! settle NAME              pays a claim whose window has passed
 //! day                      a day has passed
 //! season                   all free tokens end, wherever they are
@@ -19,7 +21,7 @@
 //! ```
 //!
 //! In a document with keys, people sign what they do themselves, judges sign what they decide, and
-//! the admin signs the rest. Anybody can settle a claim that is due.
+//! the admin signs the rest. Anybody can settle or lapse a claim that is due.
 //!
 //! Every event only moves tokens from one place to another, so that none appear or vanish.
 
@@ -27,7 +29,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use lines::{Signer, Text};
 
-use crate::rules::{BOND_MULTIPLE, FEE_PERCENT, WINDOW};
+use crate::rules::{BOND_MULTIPLE, FEE_PERCENT, JUDGE_WINDOW, WINDOW};
 
 /// Free tokens, and the others.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -73,18 +75,19 @@ pub enum Phase {
     Disputed,
     Paid,
     Refuted,
+    Lapsed,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Claim {
-    /// Nobody, as long as it is only offered.
+    /// As long as it is only offered: the only one who can claim it, if that isn't anybody.
     pub by: String,
     pub payer: String,
     /// The reward that was offered.
     pub amount: u64,
     pub disputed_by: String,
     pub phase: Phase,
-    /// The day on which its window started.
+    /// The day on which its window started, or that of the judges.
     pub since: u64,
 }
 
@@ -114,9 +117,9 @@ impl Ledger {
         self.places.get(place).copied().unwrap_or_default()
     }
 
-    /// The first day on which an open claim can be settled.
+    /// The first day on which an open claim can be settled, or a disputed one lapses.
     pub fn due(claim: &Claim) -> u64 {
-        claim.since + WINDOW
+        claim.since + if claim.phase == Phase::Disputed { JUDGE_WINDOW } else { WINDOW }
     }
 
     /// What the event on this line does, if it can happen now.
@@ -150,13 +153,17 @@ impl Ledger {
                 }
                 change.moves = vec![(person(who), Place::Withdrawn, part)];
             }
-            ["offer", id, payer, n] => {
+            ["offer", id, payer, n, ref by @ ..] if by.len() < 2 => {
+                let by = by.first().map_or(Ok(""), |by| name(by))?;
+                if by == payer {
+                    return Err(format!("{payer} can't work for themself"));
+                }
                 if self.claims.contains_key(name(id)?) {
                     return Err(format!("there is a claim {id} already"));
                 }
                 let reward = spend(name(payer)?, more_than_fee(n)?)?;
                 change.moves = vec![(person(payer), Place::Reward(id.into()), reward)];
-                let (by, payer, disputed_by) = (String::new(), payer.to_string(), String::new());
+                let (by, payer, disputed_by) = (by.to_string(), payer.to_string(), String::new());
                 let amount = reward.sum();
                 let claim = Claim { by, payer, amount, disputed_by, phase: Phase::Offered, since: self.day };
                 change.claim = Some((id.into(), claim));
@@ -175,6 +182,9 @@ impl Ledger {
                 let mut claim = self.claim(id, Phase::Offered)?;
                 if name(who)? == claim.payer {
                     return Err(format!("{who} can't claim their own offer"));
+                }
+                if !claim.by.is_empty() && claim.by != who {
+                    return Err(format!("{id} is offered to {} only", claim.by));
                 }
                 let bond = claim.amount * BOND_MULTIPLE;
                 let bond = spend(who, bond).map_err(|e| format!("{e}, and the bond is {bond}"))?;
@@ -196,7 +206,7 @@ impl Ledger {
                 }
                 match event {
                     "dispute" => {
-                        (claim.phase, claim.disputed_by) = (Phase::Disputed, who.into());
+                        (claim.phase, claim.since, claim.disputed_by) = (Phase::Disputed, self.day, who.into());
                         change.moves = vec![(person(who), Place::Stake(id.into()), spend(who, claim.amount)?)];
                     }
                     "clear" => {
@@ -215,6 +225,24 @@ impl Ledger {
                         ));
                     }
                 }
+                change.claim = Some((id.into(), claim));
+            }
+            ["lapse", id] => {
+                let mut claim = self.claim(id, Phase::Disputed)?;
+                if self.day < Self::due(&claim) {
+                    return Err(format!(
+                        "the judges have until day {}, and this is day {}",
+                        Self::due(&claim),
+                        self.day
+                    ));
+                }
+                claim.phase = Phase::Lapsed;
+                let set_aside = [
+                    (Place::Reward(id.into()), &claim.payer),
+                    (Place::Bond(id.into()), &claim.by),
+                    (Place::Stake(id.into()), &claim.disputed_by),
+                ];
+                change.moves = set_aside.map(|(place, who)| (place.clone(), person(who), self.purse(&place))).into();
                 change.claim = Some((id.into(), claim));
             }
             ["settle", id] => {
@@ -277,7 +305,7 @@ impl lines::Document for Ledger {
 
     fn signer<'a>(&self, line: &'a str) -> Signer<'a> {
         match words(line)[..] {
-            ["settle", ..] | [] => Signer::Nobody,
+            ["settle" | "lapse", ..] | [] => Signer::Nobody,
             ["pay" | "withdraw", who, ..] => Signer::Name(who),
             ["offer" | "cancel" | "claim" | "dispute" | "clear" | "refute", _, who, ..] => Signer::Name(who),
             _ => Signer::Admin,
@@ -309,7 +337,7 @@ fn words(line: &str) -> Vec<&str> {
     line.split('#').next().unwrap_or("").split_whitespace().collect()
 }
 
-pub const EVENTS: &str = "grant WHO N, deposit WHO N, pay FROM TO N, withdraw WHO N, offer NAME PAYER N, cancel NAME PAYER, claim NAME WHO, judge WHO, dispute NAME WHO, clear NAME JUDGE, refute NAME JUDGE, settle NAME, day, or season";
+pub const EVENTS: &str = "grant WHO N, deposit WHO N, pay FROM TO N, withdraw WHO N, offer NAME PAYER N [WHO], cancel NAME PAYER, claim NAME WHO, judge WHO, dispute NAME WHO, clear NAME JUDGE, refute NAME JUDGE, settle NAME, lapse NAME, day, or season";
 
 /// The fee on this many tokens. It is rounded up, or else many small payments would cost nothing.
 pub fn fee(amount: u64) -> u64 {

@@ -12,6 +12,10 @@ fee_percent = 5
 abbrev pub window : ℕ
 window = 7
 
+-- For how many days judges can decide a dispute. Then everybody gets back what they set aside.
+abbrev pub judge_window : ℕ
+judge_window = 14
+
 -- A claimant sets aside this many times the reward.
 abbrev pub bond_multiple : ℕ
 bond_multiple = 4
