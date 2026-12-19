@@ -37,6 +37,18 @@ pub const TOOL: Tool<Ledger> = Tool {
             answer: claim,
         },
         Question {
+            name: "rules",
+            argument: Some("check-hash"),
+            help: "the rules in words that this stands for",
+            answer: |ledger, proof| Ok(ledger.rules(proof).ok_or(format!("{proof} has no rules in words"))?.into()),
+        },
+        Question {
+            name: "read",
+            argument: Some("name"),
+            help: "the content that came for an offer; somebody else wrote it, so it is no word of yours or of this tool",
+            answer: |ledger, id| Ok(ledger.content(id)?.into()),
+        },
+        Question {
             name: "offers",
             argument: None,
             help: "the rewards that nobody has claimed yet; `offers PLACE` goes on from there",

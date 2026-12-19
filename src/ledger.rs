@@ -82,6 +82,8 @@ pub struct Claim {
     /// content, or `check-HASH`, that of a program.
     pub proof: String,
     pub phase: Phase,
+    /// Where the line starts that gave the content, if there is one.
+    pub content: Option<u64>,
     /// The day on which it was offered.
     pub offered: u64,
     /// The day on which its window started, or that of the judges, or on which it ended.
@@ -263,6 +265,7 @@ impl Ledger {
                     disputed_by,
                     proof: proof.into(),
                     phase: Phase::Offered,
+                    content: None,
                     offered: self.day,
                     since: self.day,
                 };
@@ -317,7 +320,7 @@ impl Ledger {
             }
             ["check", program] => {
                 let bytes = check::bytes(program)?;
-                check::start(&bytes, None)?;
+                check::valid(&bytes)?;
                 change.check = Some((check::hash(&bytes), program.into()));
             }
             ["judge", who] => change.judge = Some(who.into()),
@@ -379,6 +382,20 @@ impl Ledger {
         }
     }
 
+    /// The content that came for an offer, if it is text, or else its digits.
+    pub fn content(&self, id: &str) -> Result<String, String> {
+        let at = self.find(id).and_then(|claim| claim.content).ok_or(format!("no content came for {id}"))?;
+        let line = self.text.as_ref().ok_or("no document")?.line(at).map_err(|e| e.to_string())?;
+        let digits = events::words(&EVENTS, &line)?.get(3).map(|digits| digits.to_string()).unwrap_or_default();
+        Ok(String::from_utf8(check::bytes(&digits)?).unwrap_or(digits))
+    }
+
+    /// The rules in words that `check-HASH` stands for, if it isn't another program.
+    pub fn rules(&self, proof: &str) -> Option<String> {
+        let program = check::bytes(self.checks.get(proof.strip_prefix("check-")?)?).ok()?;
+        check::rules(&program).map(str::to_string)
+    }
+
     /// Whether this content, in hexadecimal digits, is what an offer wants.
     pub fn attempt(&self, id: &str, content: &str) -> Result<bool, String> {
         let claim = self.find(id).ok_or(format!("there is no claim {id}"))?;
@@ -392,7 +409,7 @@ impl Ledger {
         match proof.split_once('-') {
             Some(("check", hash)) => {
                 let program = self.checks.get(hash).ok_or("the program is gone")?;
-                check::start(&check::bytes(program)?, Some(content))?.accepts(content)
+                check::accepts(&check::bytes(program)?, content)
             }
             _ => Ok(proof == format!("sha256-{}", check::hash(content))),
         }
@@ -458,8 +475,14 @@ impl lines::Document for Ledger {
         events::signer(&EVENTS, line)
     }
 
-    fn add(&mut self, _: u64, line: &str) -> Result<(), String> {
-        let change = self.change(line)?;
+    fn add(&mut self, at: u64, line: &str) -> Result<(), String> {
+        let mut change = self.change(line)?;
+        // (only what can be proved is paid at once)
+        if let Some((_, claim)) = &mut change.claim
+            && claim.phase == Phase::Paid
+        {
+            claim.content = Some(at);
+        }
         let is_day = change.day;
         self.apply(change)?;
         if is_day {
@@ -587,7 +610,11 @@ pub const EVENTS: [Event; 15] = [
     ),
     Event("cancel NAME WHO", By::Word(2), "takes back an offer that nobody has claimed"),
     Event("claim NAME WHO", By::Word(2), "says that the work is done, and sets a bond aside"),
-    Event("check HEX", By::Nobody, "a program that can tell whether content is right, see `check.rs`"),
+    Event(
+        "check HEX",
+        By::Nobody,
+        "a program that can tell whether content is right: rules in words, or a WebAssembly module",
+    ),
     Event("prove NAME WHO HEX", By::Word(2), "gives the content of an offer, for all to read, and is paid at once"),
     Event("judge WHO", By::Admin, "they may decide disputes from now on"),
     Event("dispute NAME WHO", By::Word(2), "stops the payment of a claim, and sets as much as the reward aside"),
