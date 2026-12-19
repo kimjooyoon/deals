@@ -582,3 +582,34 @@ fn what_is_over_is_known_for_ever() {
     refused(ledger, "claim n.5.p bob");
     std::fs::remove_dir_all(folder).unwrap();
 }
+
+/// Mal makes many small offers, with names that come first.
+#[test]
+fn many_offers_hide_nothing() {
+    let mut ledger = Ledger::default();
+    let mut add = |line: &str| ledger.add(0, line).unwrap();
+    add("deposit mal 1000");
+    add("deposit ann 1000");
+    (0..120).for_each(|n| add(&format!("offer a{n:03} mal 2")));
+    add("offer z ann 100");
+    let Value::Array(events) = ask(&ledger, "todo", "bob") else { panic!() };
+    assert!(events.is_empty(), "bob can't pay a bond");
+    ledger.add(0, "deposit bob 1000").unwrap();
+    let Value::Array(events) = ask(&ledger, "todo", "bob") else { panic!() };
+    assert!(events.len() == 51 && events[0]["do"] == "claim z bob" && events[50]["more"] == 71);
+    // (each answer says how to go on, and all of them together have each offer once)
+    for (first, count) in [("offers", 121), ("balance mal", 120)] {
+        let (mut question, mut seen) = (first.to_string(), Vec::new());
+        loop {
+            let (name, argument) = question.split_once(' ').unwrap_or((&question, ""));
+            let answer = ask(&ledger, name, argument);
+            let Value::Array(mut claims) = answer.get("held").cloned().unwrap_or(answer) else { panic!() };
+            let more = claims.pop_if(|last| last.get("ask").is_some());
+            seen.extend(claims.iter().map(|claim| claim["claim"].to_string()));
+            let Some(more) = more else { break };
+            assert_eq!(more["more"], count - seen.len());
+            question = more["ask"].as_str().unwrap().to_string();
+        }
+        assert!(seen.len() == count && seen.is_sorted(), "{first}");
+    }
+}

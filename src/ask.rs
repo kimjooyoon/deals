@@ -1,11 +1,15 @@
 //! The questions that people and agents can ask.
 
-use std::ops::Range;
+use std::cmp::Reverse;
+use std::ops::{Bound, Range};
 
 use lines::{Question, Tool, Value, json};
 
 use crate::ledger::{Claim, EVENTS, Ledger, Phase, Place, Purse, bond, fee};
 use lines::Document;
+
+/// How many claims or events an answer shows.
+const SHOWN: usize = 50;
 
 pub const TOOL: Tool<Ledger> = Tool {
     name: "deals",
@@ -23,7 +27,7 @@ pub const TOOL: Tool<Ledger> = Tool {
         Question {
             name: "balance",
             argument: Some("who"),
-            help: "what somebody has, what they can withdraw, and what their claims hold",
+            help: "what somebody has, what they can withdraw, and what their claims hold; `balance WHO NAME` goes on after that claim",
             answer: balance,
         },
         Question {
@@ -35,22 +39,30 @@ pub const TOOL: Tool<Ledger> = Tool {
         Question {
             name: "offers",
             argument: None,
-            help: "the rewards that nobody has claimed yet",
-            answer: |ledger, _| Ok(list(ledger, |claim| claim.phase == Phase::Offered)),
+            help: "the rewards that nobody has claimed yet; `offers NAME` goes on after that one",
+            answer: |ledger, after| Ok(list(ledger, "offers", after, |claim| claim.phase == Phase::Offered)),
         },
-        Question { name: "due", argument: None, help: "the claims that can be settled or lapse now", answer: due },
+        Question {
+            name: "due",
+            argument: None,
+            help: "the claims that can be settled or lapse now; `due NAME` goes on after that one",
+            answer: due,
+        },
         Question {
             name: "disputes",
             argument: None,
-            help: "the claims that wait for a judge",
-            answer: |ledger, _| Ok(list(ledger, |claim| claim.phase == Phase::Disputed)),
+            help: "the claims that wait for a judge; `disputes NAME` goes on after that one",
+            answer: |ledger, after| Ok(list(ledger, "disputes", after, |claim| claim.phase == Phase::Disputed)),
         },
         Question {
             name: "todo",
             argument: Some("who"),
-            help: "the events that somebody can add now to earn, to keep or to decide something",
+            help: "the events that somebody can add now to earn, to keep or to decide something; their own claims first, then what pays most",
             answer: |ledger, who| {
-                Ok(todo(ledger, who).into_iter().map(|(event, why)| json!({"do": event, "why": why})).collect())
+                let events = todo(ledger, who);
+                let more = events.len().saturating_sub(SHOWN);
+                let shown = events.into_iter().take(SHOWN).map(|(event, why)| json!({"do": event, "why": why}));
+                Ok(shown.chain((more > 0).then(|| json!({"more": more}))).collect())
             },
         },
         Question {
@@ -76,14 +88,19 @@ fn show_claim(ledger: &Ledger, id: &str, claim: &Claim) -> Value {
     })
 }
 
-fn list(ledger: &Ledger, wanted: impl Fn(&Claim) -> bool) -> Value {
-    let claims = ledger.open.iter().filter(|(_, claim)| wanted(claim));
-    claims.map(|(id, claim)| show_claim(ledger, id, claim)).collect::<Vec<_>>().into()
+fn list(ledger: &Ledger, question: &str, after: &str, wanted: impl Fn(&Claim) -> bool) -> Value {
+    let rest = ledger.open.range::<str, _>((Bound::Excluded(after), Bound::Unbounded));
+    let rest: Vec<_> = rest.filter(|(_, claim)| wanted(claim)).collect();
+    let shown = &rest[..rest.len().min(SHOWN)];
+    let more = shown.last().filter(|_| rest.len() > SHOWN);
+    let more = more.map(|(id, _)| json!({"more": rest.len() - SHOWN, "ask": format!("{question} {id}")}));
+    shown.iter().map(|(id, claim)| show_claim(ledger, id, claim)).chain(more).collect()
 }
 
-fn balance(ledger: &Ledger, who: &str) -> Result<Value, String> {
+fn balance(ledger: &Ledger, argument: &str) -> Result<Value, String> {
+    let (who, after) = argument.split_once(' ').unwrap_or((argument, ""));
     let purse = ledger.purse(&Place::Person(who.into()));
-    let held = list(ledger, |claim| claim.by == who || claim.payer == who);
+    let held = list(ledger, &format!("balance {who}"), after.trim(), |claim| claim.by == who || claim.payer == who);
     Ok(json!({"who": who, "free": purse.free, "earned": purse.earned, "can_withdraw": purse.earned, "held": held}))
 }
 
@@ -92,15 +109,17 @@ fn claim(ledger: &Ledger, id: &str) -> Result<Value, String> {
     Ok(show_claim(ledger, id, &claim))
 }
 
-/// Each of these events can be added as the document is now.
+/// Each of these events can be added as the document is now. What is about their own claims comes first, and then what
+/// pays most: so whoever wants to hide offers behind others has to set aside more for each of those.
 pub fn todo(ledger: &Ledger, who: &str) -> Vec<(String, String)> {
     let mut events = Vec::new();
     let judges = ledger.judges.contains(who);
     for (id, claim) in &ledger.open {
         let has_part = [&claim.by, &claim.payer, &claim.disputed_by].contains(&&who.to_string());
         let (reward, due) = (ledger.purse(&Place::Reward(id.clone())).sum(), Ledger::due(claim));
+        let rank = (claim.phase == Phase::Offered || !has_part, Reverse(reward));
         let mut add = |event: &str, who: &str, why: String| {
-            events.push((format!("{event} {id} {who}").trim_end().to_string(), why));
+            events.push((rank, format!("{event} {id} {who}").trim_end().to_string(), why));
         };
         match claim.phase {
             Phase::Offered if claim.payer != who => {
@@ -125,12 +144,15 @@ pub fn todo(ledger: &Ledger, who: &str) -> Vec<(String, String)> {
             _ => {}
         }
     }
-    events.retain(|(event, _)| ledger.check(event).is_ok());
-    events
+    events.sort_by_key(|(rank, ..)| *rank);
+    let events = events.into_iter().map(|(_, event, why)| (event, why));
+    events.filter(|(event, _)| ledger.check(event).is_ok()).collect()
 }
 
-fn due(ledger: &Ledger, _: &str) -> Result<Value, String> {
-    Ok(list(ledger, |claim| matches!(claim.phase, Phase::Open | Phase::Disputed) && Ledger::due(claim) <= ledger.day))
+fn due(ledger: &Ledger, after: &str) -> Result<Value, String> {
+    Ok(list(ledger, "due", after, |claim| {
+        matches!(claim.phase, Phase::Open | Phase::Disputed) && Ledger::due(claim) <= ledger.day
+    }))
 }
 
 /// Only days that are over count, so that asking from the day in the first line on gives each record once.
