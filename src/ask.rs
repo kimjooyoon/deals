@@ -2,7 +2,9 @@
 
 use lines::{Question, Tool, Value, json};
 
-use crate::ledger::{Claim, EVENTS, Ledger, Phase, Place, Purse};
+use crate::ledger::{Claim, EVENTS, Ledger, Phase, Place, Purse, fee};
+use crate::rules::BOND_MULTIPLE;
+use lines::Document;
 
 pub const TOOL: Tool<Ledger> = Tool {
     name: "deals",
@@ -32,6 +34,14 @@ pub const TOOL: Tool<Ledger> = Tool {
             argument: None,
             help: "the claims that wait for a judge",
             answer: |ledger, _| Ok(list(ledger, |claim| claim.phase == Phase::Disputed)),
+        },
+        Question {
+            name: "todo",
+            argument: Some("who"),
+            help: "the events that somebody can add now to earn, to keep or to decide something",
+            answer: |ledger, who| {
+                Ok(todo(ledger, who).into_iter().map(|(event, why)| json!({"do": event, "why": why})).collect())
+            },
         },
         Question {
             name: "records",
@@ -74,6 +84,44 @@ fn claim(ledger: &Ledger, id: &str) -> Result<Value, String> {
     Ok(show_claim(ledger, id, claim))
 }
 
+/// Each of these events can be added as the document is now.
+pub fn todo(ledger: &Ledger, who: &str) -> Vec<(String, String)> {
+    let mut events = Vec::new();
+    let judges = ledger.judges.contains(who);
+    for (id, claim) in &ledger.claims {
+        let has_part = [&claim.by, &claim.payer, &claim.disputed_by].contains(&&who.to_string());
+        let (reward, due) = (ledger.purse(&Place::Reward(id.clone())).sum(), Ledger::due(claim));
+        let mut add = |event: &str, who: &str, why: String| {
+            events.push((format!("{event} {id} {who}").trim_end().to_string(), why));
+        };
+        match claim.phase {
+            Phase::Offered if claim.payer != who => {
+                add(
+                    "claim",
+                    who,
+                    format!("pays {}, needs a bond of {}", reward - fee(reward), claim.amount * BOND_MULTIPLE),
+                );
+            }
+            Phase::Open if has_part && due <= ledger.day => add("settle", "", format!("pays {}", claim.by)),
+            Phase::Open if claim.payer == who => {
+                add(
+                    "dispute",
+                    who,
+                    format!("only if it isn't done, before day {due}; needs a stake of {}", claim.amount),
+                );
+            }
+            Phase::Disputed if has_part && due <= ledger.day => add("lapse", "", "nobody judged".into()),
+            Phase::Disputed if judges && !has_part => {
+                add("clear", who, format!("if {} is right", claim.by));
+                add("refute", who, format!("if {} is right", claim.disputed_by));
+            }
+            _ => {}
+        }
+    }
+    events.retain(|(event, _)| ledger.check(event).is_ok());
+    events
+}
+
 fn due(ledger: &Ledger, _: &str) -> Result<Value, String> {
     Ok(list(ledger, |claim| matches!(claim.phase, Phase::Open | Phase::Disputed) && Ledger::due(claim) <= ledger.day))
 }
@@ -83,25 +131,36 @@ fn records(ledger: &Ledger, argument: &str) -> Result<Value, String> {
     let (who, since) = argument.split_once(' ').unwrap_or((argument, "0"));
     let since: u64 = since.trim().parse().map_err(|_| format!("{since} isn't a day"))?;
     let mut lines = vec![format!("# the next time, ask for `records {who} {}`", ledger.day)];
+    lines.extend(ended(ledger, who, since).into_iter().map(|(_, line)| line));
+    Ok(lines.join("\n").into())
+}
+
+/// What came of somebody's purchases since a day: the names of the claims, and statements for `needs`.
+pub fn ended(ledger: &Ledger, who: &str, since: u64) -> Vec<(String, String)> {
+    let mut lines = Vec::new();
     let bought =
         ledger.claims.iter().filter(|(_, claim)| claim.payer == who && (since..ledger.day).contains(&claim.since));
     for (id, claim) in bought {
         // (an order of `needs` calls its offers NEED.PRODUCT)
         let Some((_, product)) = id.rsplit_once('.') else { continue };
         match claim.phase {
-            Phase::Paid if claim.amount > 0 => lines.push(format!(
-                "evidence {id}.paid by {who} about {product} level=purchased \"Paid {} on day {}\"",
-                claim.amount, claim.since
+            Phase::Paid if claim.amount > 0 => lines.push((
+                id.clone(),
+                format!(
+                    "evidence {id}.paid by {who} about {product} level=purchased \"Paid {} on day {}\"",
+                    claim.amount, claim.since
+                ),
             )),
             Phase::Refuted => {
-                lines.push(format!(
-                    "complaint {id}.refuted by {who} about {product} \"A judge found that it wasn't done\""
+                lines.push((
+                    id.clone(),
+                    format!("complaint {id}.refuted by {who} about {product} \"A judge found that it wasn't done\""),
                 ));
             }
             _ => {}
         }
     }
-    Ok(lines.join("\n").into())
+    lines
 }
 
 fn audit(ledger: &Ledger, _: &str) -> Result<Value, String> {

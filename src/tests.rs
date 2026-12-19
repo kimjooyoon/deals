@@ -313,3 +313,16 @@ fn what_ended_unpaid_is_no_evidence() {
     assert!(bought("").contains("Paid 100"));
     assert!(!bought("season\n").contains("evidence"));
 }
+
+#[test]
+fn what_is_to_do_can_be_done() {
+    let todo =
+        |text: &str, who: &str| crate::todo(&run(text), who).into_iter().map(|(event, _)| event).collect::<Vec<_>>();
+    let offered = "deposit ann 500\ndeposit bob 500\noffer c bob 100";
+    assert_eq!(todo(offered, "ann"), ["claim c ann"]);
+    assert!(todo(offered, "bob").is_empty() && todo(offered, "eve").is_empty(), "eve has no bond");
+    let claimed = format!("{offered}\nclaim c ann");
+    assert_eq!(todo(&claimed, "bob"), ["dispute c bob"]);
+    assert_eq!(todo(&format!("{claimed}\ndispute c bob"), "carl"), ["clear c carl", "refute c carl"]);
+    assert_eq!(todo(&format!("{claimed}{}", "\nday".repeat(WINDOW as usize)), "ann"), ["settle c"]);
+}
