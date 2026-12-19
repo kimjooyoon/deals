@@ -241,13 +241,14 @@ fn who_leaves_disputes_undecided_can_be_refused() {
     let start = "deposit ann 900\ndeposit eve 500\ndeposit bob 900\noffer c eve 100 ann\nclaim c ann\n";
     let offer = "offer d eve 100 ann\noffer e bob 100 ann\n";
     let lapsed = format!("{start}dispute c eve\n{}", "day\n".repeat(JUDGE_WINDOW as usize));
-    for (before, is_undecided) in [
-        (start, false),
-        (&format!("{start}judge jo\ndispute c eve\nrefute c jo\n"), false),
-        (&format!("{start}dispute c eve\n"), true),
-        (&lapsed, true),
+    for (before, is_undecided, ended) in [
+        (start, false, (0, 0)),
+        (&format!("{start}judge jo\ndispute c eve\nrefute c jo\n"), false, (1, 0)),
+        (&format!("{start}dispute c eve\n"), true, (0, 0)),
+        (&lapsed, true, (1, 1)),
     ] {
         let mut ledger = run(&format!("{before}{offer}"));
+        assert_eq!((ledger.ended, ledger.lapsed), ended);
         assert_eq!((ledger.undecided("eve") == 1, ledger.undecided("bob")), (is_undecided, 0));
         let hint = crate::todo(&ledger, "ann").find(|(event, _)| event == "claim d ann").unwrap().1;
         assert_eq!(hint.contains("1 disputes of eve undecided: `add cancel d ann` refuses"), is_undecided, "{hint}");

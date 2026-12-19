@@ -118,9 +118,10 @@ pub fn todo(ledger: &Ledger, who: &str) -> impl Iterator<Item = (String, String)
     let most = ledger.purse(&Place::Person(who.into())).sum() / bond(1);
     let own = own.flat_map(|(id, claim)| own_todo(ledger, who, &id, &claim));
     let judged = judged.flat_map(move |(id, claim)| {
-        let pays = fee(claim.amount);
-        [("clear", claim.by), ("refute", claim.disputed_by)]
-            .map(|(event, right)| (format!("{event} {id} {who}"), format!("if {right} is right: pays {pays}")))
+        let (pays, due) = (fee(claim.amount), Ledger::due(&claim));
+        [("clear", claim.by), ("refute", claim.disputed_by)].map(|(event, right)| {
+            (format!("{event} {id} {who}"), format!("if {right} is right: pays {pays}, before day {due}"))
+        })
     });
     let offers = ledger.offers(who, false, most).map(move |(id, claim)| {
         let reward = claim.reward.sum();
@@ -131,7 +132,11 @@ pub fn todo(ledger: &Ledger, who: &str) -> impl Iterator<Item = (String, String)
         };
         let why = format!("if it is done: pays {}{free}, needs a bond of {}", reward - fee(reward), bond(claim.amount));
         let is_judged = ledger.judges.iter().any(|judge| judge != who && *judge != claim.payer);
-        let why = if is_judged { why } else { why + "; nobody could judge a dispute, and it would stay unpaid" };
+        let why = match ledger.lapsed {
+            _ if !is_judged => why + "; nobody could judge a dispute, and it would stay unpaid",
+            0 => why,
+            n => format!("{why}; {n} of {} disputes got no answer from a judge", ledger.ended),
+        };
         let why = match ledger.undecided(&claim.payer) {
             0 => why,
             n if claim.by == who => {

@@ -117,6 +117,9 @@ pub struct Ledger {
 #[derive(Default, Serialize, Deserialize)]
 pub struct State {
     pub day: u64,
+    /// How many disputes ended, and how many of those without a decision.
+    pub ended: u64,
+    pub lapsed: u64,
     /// All tokens that ever came in.
     pub issued: Purse,
     pub judges: BTreeSet<String>,
@@ -533,7 +536,8 @@ impl Ledger {
         }
         if let Some((id, claim)) = change.claim {
             let is_undecided = |claim: &Claim| matches!(claim.phase, Phase::Disputed | Phase::Lapsed);
-            let (is_over, is_due, is_now) = (claim.phase.is_over(), claim.due(&id), is_undecided(&claim));
+            let (phase, is_over, is_due, is_now) =
+                (claim.phase, claim.phase.is_over(), claim.due(&id), is_undecided(&claim));
             if is_over {
                 self.over.push(&id, [&claim.payer, first(&id)], &claim)?;
             }
@@ -544,6 +548,10 @@ impl Ledger {
                     let others = count.unwrap_or(0) - u64::from(!is_now);
                     *count = Some(others + u64::from(is_now));
                 });
+            }
+            if before.as_ref().is_some_and(|before| before.phase == Phase::Disputed) {
+                self.state.ended += 1;
+                self.state.lapsed += u64::from(phase == Phase::Lapsed);
             }
             // (every day asks for these)
             let was_due = before.as_ref().and_then(|claim| claim.due(&id));
