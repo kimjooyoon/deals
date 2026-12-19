@@ -127,7 +127,12 @@ pub fn todo(ledger: &Ledger, who: &str) -> impl Iterator<Item = (String, String)
     });
     let offers = ledger.offers(who, false, most).map(move |(id, claim)| {
         let reward = claim.reward.sum();
-        let why = format!("pays {}, needs a bond of {}", reward - fee(reward), bond(claim.amount));
+        // (free tokens go to the fee first)
+        let free = match claim.reward.free.saturating_sub(fee(reward)) {
+            0 => String::new(),
+            free => format!(" ({free} of it ends if the season does)"),
+        };
+        let why = format!("pays {}{free}, needs a bond of {}", reward - fee(reward), bond(claim.amount));
         (format!("claim {id} {who}"), why)
     });
     own.chain(judged).chain(offers).filter(|(event, _)| ledger.check(event).is_ok())

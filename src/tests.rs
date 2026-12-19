@@ -795,3 +795,34 @@ fn rules_are_fast() {
     }
     assert!(time.elapsed().as_secs() < 5, "{:?}", time.elapsed());
 }
+
+/// Mal offers a lot of free tokens just before they end. Whoever took that would work for nothing.
+#[test]
+fn an_offer_ends_with_the_tokens_that_it_promised() {
+    let abc = format!("sha256-{}", sha(b"abc"));
+    let start = format!(
+        "grant mal 900\ndeposit mal 10\ndeposit ann 100\ndeposit bob 4000\noffer all mal 800\noffer part mal 105 {abc}\n\
+         offer ann.own ann 30"
+    );
+    let before = run(&start);
+    let told =
+        |ledger: &Ledger| crate::todo(ledger, "bob").map(|(event, why)| format!("{event}: {why}")).collect::<Vec<_>>();
+    assert_eq!(
+        told(&before),
+        [
+            "claim all bob: pays 760 (760 of it ends if the season does), needs a bond of 3200",
+            "claim ann.own bob: pays 28, needs a bond of 120",
+        ]
+    );
+    let after = run(&format!("{start}\nseason # the first one"));
+    assert_eq!(told(&after), ["claim ann.own bob: pays 28, needs a bond of 120"]);
+    for id in ["all", "part"] {
+        assert_eq!(after.claims()[id].phase, Phase::Cancelled);
+    }
+    refused(&after, "claim all bob");
+    refused(&after, "prove part bob 616263");
+    assert_eq!((has(&after, "mal"), has(&after, "ann")), ((0, 10), (0, 70)), "what is left goes back");
+    // What somebody has claimed already goes on.
+    let claimed = run(&format!("{start}\nclaim all bob\nseason"));
+    assert_eq!(claimed.claims()["all"].phase, Phase::Open);
+}

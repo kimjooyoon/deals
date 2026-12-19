@@ -138,6 +138,7 @@ struct Change {
     /// The hash of a program, and the program.
     check: Option<(String, String)>,
     day: bool,
+    season: bool,
 }
 
 impl Ledger {
@@ -319,12 +320,8 @@ impl Ledger {
                 if !self.is_right(&claim.proof, &check::bytes(content)?)? {
                     return Err(format!("this isn't what {id} wants, which is {}", claim.proof));
                 }
-                let reward = claim.reward;
-                if reward.sum() < claim.amount {
-                    return Err(format!("the season ended, and {id} pays only {}", reward.sum()));
-                }
                 (claim.by, claim.phase, claim.since) = (who.into(), Phase::Paid, self.day);
-                change.moves = hand_over(Place::Reward(id.into()), who, reward).into();
+                change.moves = hand_over(Place::Reward(id.into()), who, claim.reward).into();
                 change.claim = Some((id.into(), claim));
             }
             ["check", program] => {
@@ -363,6 +360,7 @@ impl Ledger {
             }
             ["day"] => change.day = true,
             ["season"] => {
+                change.season = true;
                 let free = self.places().filter(|(place, purse)| *place != Place::Expired && purse.free > 0);
                 let ended = free.map(|(place, p)| (place, Place::Expired, Purse { free: p.free, earned: 0 }));
                 change.moves = ended.collect();
@@ -424,9 +422,12 @@ impl Ledger {
         if claim.phase == wanted { Ok(claim) } else { Err(format!("{id} is {:?}, not {wanted:?}", claim.phase)) }
     }
 
-    /// What happens to a claim on the day when it is due.
+    /// What happens to a claim on the day when it is due, or to an offer that can't pay what it promised any more.
     fn end(&self, id: &str, mut claim: Claim) -> Change {
-        let moves = if claim.phase == Phase::Disputed {
+        let moves = if claim.phase == Phase::Offered {
+            claim.phase = Phase::Cancelled;
+            vec![(Place::Reward(id.into()), Place::Person(claim.payer.clone()), claim.reward)]
+        } else if claim.phase == Phase::Disputed {
             claim.phase = Phase::Lapsed;
             let people = [&claim.payer, &claim.by, &claim.disputed_by].map(|who| Place::Person(who.clone()));
             claim.places(id).into_iter().zip(people).map(|((place, part), who)| (place, who, part)).collect()
@@ -476,15 +477,16 @@ impl lines::Document for Ledger {
         {
             claim.content = Some(at);
         }
-        let is_day = change.day;
+        let (is_day, is_season) = (change.day, change.season);
         self.apply(change)?;
-        if is_day {
-            let due = self.list("due", "").take_while(|(.., claim)| Ledger::due(claim) <= self.day);
-            for (_, id, claim) in due.collect::<Vec<_>>() {
-                self.apply(self.end(&id, claim))?;
-            }
-        }
-        Ok(())
+        let ended: Vec<_> = if is_day {
+            self.list("due", "").take_while(|(.., claim)| Ledger::due(claim) <= self.day).collect()
+        } else if is_season {
+            self.list("offers", "").filter(|(.., claim)| claim.reward.sum() < claim.amount).collect()
+        } else {
+            Vec::new()
+        };
+        ended.into_iter().try_for_each(|(_, id, claim)| self.apply(self.end(&id, claim)))
     }
 }
 
@@ -638,7 +640,11 @@ pub const EVENTS: [Event; 15] = [
         "a day has passed: claims whose window is over are paid, and of disputes that no judge has decided in time, \
          everybody gets back what they set aside",
     ),
-    Event("season", By::Admin, "all free tokens end, wherever they are"),
+    Event(
+        "season",
+        By::Admin,
+        "all free tokens end, wherever they are, and so do offers that had some of them set aside",
+    ),
 ];
 
 /// The fee on this many tokens. It is rounded up, or else many small payments would cost nothing.
