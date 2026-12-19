@@ -1,27 +1,4 @@
-//! The Deals Language: one event on a line, in the order in which they happened.
-//!
-//! ```text
-//! grant WHO N              free tokens, which end with the season
-//! deposit WHO N            tokens from outside
-//! pay WHO WHO N            the payer's free tokens go first, and stay free
-//! withdraw WHO N           only tokens that aren't free can leave
-//! offer NAME WHO N         sets a reward aside for some work
-//! offer NAME WHO N WHO     the same, but only the second one can claim it
-//! offer .. sha256-HASH     the content with this hash is wanted: no bond, no days to wait, and nobody judges
-//! check HEX                a program that can tell whether content is right, see `check.rs`
-//! offer .. check-HASH      content is wanted that the program with this hash accepts
-//! prove NAME WHO HEX       gives that content, for all to read, and is paid at once
-//! cancel NAME WHO          takes back an offer that nobody has claimed
-//! claim NAME WHO           says that the work is done, and sets a bond aside
-//! judge WHO                they may decide disputes from now on
-//! dispute NAME WHO         stops the payment of a claim, and sets as much as the reward aside
-//! clear NAME WHO           a judge finds the claim right: it gets what the dispute set aside, and its window starts again
-//! refute NAME WHO          a judge finds the claim wrong: the bond goes to the payer
-//! day                      a day has passed: claims whose window is over are paid, and of disputes that no judge has
-//!                          decided in time, everybody gets back what they set aside
-//! season                   all free tokens end, wherever they are
-//! # a comment              until the end of the line
-//! ```
+//! The Deals Language: one event on a line, in the order in which they happened. [`EVENTS`] lists them.
 //!
 //! In a document with keys, people sign what they do themselves, judges sign what they decide, and
 //! the admin signs the rest.
@@ -31,6 +8,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
+use lines::events::{self, By, Event};
 use lines::{Log, Map, Part, Signer, Text, Whole};
 use serde::{Deserialize, Serialize};
 
@@ -230,7 +208,7 @@ impl Ledger {
 
     /// What the event on this line does, if it can happen now.
     fn change(&self, line: &str) -> Result<Change, String> {
-        let words = words(line);
+        let words = events::words(&EVENTS, line)?;
         let person = |who: &str| Place::Person(who.to_string());
         let spend = |who: &str, amount: u64| {
             let mut purse = self.purse(&person(who));
@@ -240,13 +218,13 @@ impl Ledger {
         match words[..] {
             [] => {}
             ["grant", who, n] => {
-                change.issued = Some((person(name(who)?), Purse { free: amount(n)?, earned: 0 }));
+                change.issued = Some((person(who), Purse { free: amount(n)?, earned: 0 }));
             }
             ["deposit", who, n] => {
-                change.issued = Some((person(name(who)?), Purse { free: 0, earned: amount(n)? }));
+                change.issued = Some((person(who), Purse { free: 0, earned: amount(n)? }));
             }
             ["pay", from, to, n] => {
-                if name(from)? == name(to)? {
+                if from == to {
                     return Err(format!("{from} can't pay themself"));
                 }
                 let paid = spend(from, more_than_fee(n)?)?;
@@ -267,14 +245,14 @@ impl Ledger {
                 if by.len() > 1 {
                     return Err(format!("{} isn't a hash: sha256- and 64 of 0-9 and a-f", by[1]));
                 }
-                let by = by.first().map_or(Ok(""), |by| name(by))?;
+                let by = by.first().map_or("", |by| *by);
                 if by == payer {
                     return Err(format!("{payer} can't work for themself"));
                 }
-                if self.has(name(id)?) {
+                if self.has(id) {
                     return Err(format!("there is a claim {id} already"));
                 }
-                let reward = spend(name(payer)?, more_than_fee(n)?)?;
+                let reward = spend(payer, more_than_fee(n)?)?;
                 change.moves = vec![(person(payer), Place::Reward(id.into()), reward)];
                 let (by, payer, disputed_by) = (by.to_string(), payer.to_string(), String::new());
                 let amount = reward.sum();
@@ -303,7 +281,7 @@ impl Ledger {
             }
             ["claim", id, who] => {
                 let mut claim = self.claim(id, Phase::Offered)?;
-                if name(who)? == claim.payer {
+                if who == claim.payer {
                     return Err(format!("{who} can't claim their own offer"));
                 }
                 if !claim.by.is_empty() && claim.by != who {
@@ -320,7 +298,7 @@ impl Ledger {
             }
             ["prove", id, who, content] => {
                 let mut claim = self.claim(id, Phase::Offered)?;
-                if name(who)? == claim.payer || !claim.by.is_empty() && claim.by != who {
+                if who == claim.payer || !claim.by.is_empty() && claim.by != who {
                     return Err(format!("{id} isn't for {who} to prove"));
                 }
                 if claim.proof.is_empty() {
@@ -342,11 +320,11 @@ impl Ledger {
                 check::start(&bytes, None)?;
                 change.check = Some((check::hash(&bytes), program.into()));
             }
-            ["judge", who] => change.judge = Some(name(who)?.into()),
+            ["judge", who] => change.judge = Some(who.into()),
             [event @ ("dispute" | "clear" | "refute"), id, who] => {
                 let wanted = if event == "dispute" { Phase::Open } else { Phase::Disputed };
                 let mut claim = self.claim(id, wanted)?;
-                if name(who)? == claim.by
+                if who == claim.by
                     || event != "dispute" && [&claim.payer, &claim.disputed_by].contains(&&who.to_string())
                 {
                     return Err(format!("{who} has a part in {id}, and can't {event} it"));
@@ -383,7 +361,7 @@ impl Ledger {
                 let ended = free.map(|(place, p)| (place, Place::Expired, Purse { free: p.free, earned: 0 }));
                 change.moves = ended.collect();
             }
-            [first, ..] => return Err(format!("no event {first} with {} words after it: {EVENTS}", words.len() - 1)),
+            _ => return Err(format!("{line}: this means nothing yet")),
         }
         Ok(change)
     }
@@ -477,12 +455,7 @@ impl lines::Document for Ledger {
     }
 
     fn signer<'a>(&self, line: &'a str) -> Signer<'a> {
-        match words(line)[..] {
-            ["check", ..] | [] => Signer::Nobody,
-            ["pay" | "withdraw", who, ..] => Signer::Name(who),
-            ["offer" | "cancel" | "claim" | "dispute" | "clear" | "refute" | "prove", _, who, ..] => Signer::Name(who),
-            _ => Signer::Admin,
-        }
+        events::signer(&EVENTS, line)
     }
 
     fn add(&mut self, _: u64, line: &str) -> Result<(), String> {
@@ -600,11 +573,34 @@ fn first(id: &str) -> &str {
     id.split('.').next().unwrap_or_default()
 }
 
-fn words(line: &str) -> Vec<&str> {
-    line.split('#').next().unwrap_or("").split_whitespace().collect()
-}
-
-pub const EVENTS: &str = "grant WHO N, deposit WHO N, pay FROM TO N, withdraw WHO N, offer NAME PAYER N [WHO] [sha256-HASH or check-HASH], cancel NAME PAYER, claim NAME WHO, check HEX, prove NAME WHO HEX, judge WHO, dispute NAME WHO, clear NAME JUDGE, refute NAME JUDGE, day, or season";
+/// How each event is written, who signs it, and what it does. A `#` starts a comment.
+pub const EVENTS: [Event; 15] = [
+    Event("grant WHO N", By::Admin, "free tokens, which end with the season"),
+    Event("deposit WHO N", By::Admin, "tokens from outside"),
+    Event("pay WHO WHO N", By::Word(1), "the payer's free tokens go first, and stay free"),
+    Event("withdraw WHO N", By::Word(1), "only tokens that aren't free can leave"),
+    Event(
+        "offer NAME WHO N [WHO] [sha256-HASH|check-HASH]",
+        By::Word(2),
+        "sets a reward aside for some work, which only the second one can claim; or for content that has this hash or \
+         that the program with this hash accepts: no bond, no days to wait, and nobody judges",
+    ),
+    Event("cancel NAME WHO", By::Word(2), "takes back an offer that nobody has claimed"),
+    Event("claim NAME WHO", By::Word(2), "says that the work is done, and sets a bond aside"),
+    Event("check HEX", By::Nobody, "a program that can tell whether content is right, see `check.rs`"),
+    Event("prove NAME WHO HEX", By::Word(2), "gives the content of an offer, for all to read, and is paid at once"),
+    Event("judge WHO", By::Admin, "they may decide disputes from now on"),
+    Event("dispute NAME WHO", By::Word(2), "stops the payment of a claim, and sets as much as the reward aside"),
+    Event("clear NAME WHO", By::Word(2), "a judge finds it right: it gets the stake, and its window starts again"),
+    Event("refute NAME WHO", By::Word(2), "a judge finds it wrong: the bond goes to the payer"),
+    Event(
+        "day",
+        By::Admin,
+        "a day has passed: claims whose window is over are paid, and of disputes that no judge has decided in time, \
+         everybody gets back what they set aside",
+    ),
+    Event("season", By::Admin, "all free tokens end, wherever they are"),
+];
 
 /// The fee on this many tokens. It is rounded up, or else many small payments would cost nothing.
 pub fn fee(amount: u64) -> u64 {
@@ -638,14 +634,6 @@ fn more_than_fee(digits: &str) -> Result<u64, String> {
 
 fn add(purse: &mut Purse, part: Purse) {
     *purse = Purse { free: purse.free + part.free, earned: purse.earned + part.earned };
-}
-
-/// Letters, digits, dashes and dots.
-fn name(word: &str) -> Result<&str, String> {
-    if word.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '.') {
-        return Ok(word);
-    }
-    Err(format!("{word} isn't a name: use letters, digits, `-` and `.`"))
 }
 
 fn amount(digits: &str) -> Result<u64, String> {

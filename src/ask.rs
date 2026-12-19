@@ -13,7 +13,7 @@ const SHOWN: usize = 50;
 
 pub const TOOL: Tool<Ledger> = Tool {
     name: "deals",
-    statement: EVENTS,
+    statement: || lines::events::usage(&EVENTS),
     questions: &[
         Question {
             name: "try",

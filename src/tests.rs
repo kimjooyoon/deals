@@ -83,6 +83,18 @@ fn no_order_of_events_makes_tokens_or_pays_early() {
                 18 | 19 => format!("prove c{c} u{a} {}", hex(format!("{}", c + dice.roll(3) / 2).as_bytes())),
                 12 if dice.roll(4) == 0 => "season".into(),
                 13 if dice.roll(4) == 0 => format!("cancel c{c} u{b}"),
+                // (also events that nobody thought of when this was written)
+                14 | 15 => {
+                    let rolled = [dice.roll(5), dice.roll(5), c, 1 + dice.roll(60)];
+                    let mut people = rolled[..2].iter().cycle();
+                    lines::events::any(&crate::EVENTS, &mut |below| dice.roll(below), &mut |word| match word {
+                        "NAME" => format!("c{}", rolled[2]),
+                        "WHO" => format!("u{}", people.next().unwrap()),
+                        "N" => rolled[3].to_string(),
+                        "HEX" => hex(format!("{}", rolled[2]).as_bytes()),
+                        _ => format!("sha256-{}", sha(format!("{}", rolled[2]).as_bytes())),
+                    })
+                }
                 _ => "day".into(),
             };
             let in_time = today < started[c as usize] + WINDOW;
