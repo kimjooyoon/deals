@@ -15,6 +15,15 @@ use serde::{Deserialize, Serialize};
 use crate::check;
 use crate::rules::{BOND_MULTIPLE, FEE_PERCENT, JUDGE_WINDOW, WINDOW};
 
+/// A profitable exact-proof match with its position in the unfiltered scan.
+pub struct ExactMatch {
+    pub source: Name,
+    pub id: Name,
+    pub earned: u64,
+    pub amount: u64,
+    pub scanned: usize,
+}
+
 /// Free tokens, and the others.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Purse {
@@ -2721,6 +2730,31 @@ impl Ledger {
         self.select_reuse(who, cost, limit, true)
     }
 
+    /// Like ranked_exact, with gross amounts and one-based scan positions.
+    /// Positions include skipped candidates and need not increase in payout order.
+    pub fn exact_matches(
+        &self,
+        who: &str,
+        cost: u64,
+        limit: usize,
+    ) -> (usize, impl ExactSizeIterator<Item = ExactMatch> + use<>) {
+        let (scanned, best) = self
+            .select_values(who, cost, limit, true, usize::MAX, |index, source, id, claim| {
+                (index, source.clone(), Name::from(id), claim.amount)
+            })
+            .expect("unbounded scan");
+        (
+            scanned,
+            best.into_iter().map(|(std::cmp::Reverse(earned), (scanned, source, id, amount))| ExactMatch {
+                source,
+                id,
+                earned,
+                amount,
+                scanned,
+            }),
+        )
+    }
+
     fn select_reuse(
         &self,
         who: &str,
@@ -2729,8 +2763,8 @@ impl Ledger {
         exact: bool,
     ) -> (usize, impl ExactSizeIterator<Item = (Name, Name, u64, bool)> + use<>) {
         let (scanned, best) = self
-            .select_values(who, cost, limit, exact, usize::MAX, |index, source, id, assigned| {
-                (index, source.clone(), Name::from(id), assigned)
+            .select_values(who, cost, limit, exact, usize::MAX, |index, source, id, claim| {
+                (index, source.clone(), Name::from(id), !claim.by.is_empty())
             })
             .expect("unbounded scan");
         (
@@ -2789,7 +2823,7 @@ impl Ledger {
         limit: usize,
         exact: bool,
         probe: usize,
-        keep: impl Fn(usize, &Name, &str, bool) -> T,
+        keep: impl Fn(usize, &Name, &str, crate::ClaimView<'_>) -> T,
     ) -> Option<Selection<T>> {
         use std::cmp::Reverse;
         use std::collections::BinaryHeap;
@@ -2889,7 +2923,7 @@ impl Ledger {
             if range.count > 0 {
                 record = false;
             }
-            let order = (Reverse(earned), keep(scanned, source, id, !c.by.is_empty()));
+            let order = (Reverse(earned), keep(scanned, source, id, c));
             if heap.is_empty() && best.len() < limit {
                 best.push(order);
                 lowest = lowest.min(earned);
@@ -5317,6 +5351,17 @@ fn ranked_proofs_match_a_full_sort_before_and_after_displacements() {
             let (scanned, orders) = ledger.ranked_exact("m", cost, limit);
             assert_eq!(orders.len(), expected.len());
             assert_eq!(orders.collect::<Vec<_>>(), expected, "cost={cost} limit={limit}");
+            let (visited, matches) = ledger.exact_matches("m", cost, limit);
+            assert_eq!(visited, scanned);
+            let views: Vec<_> = ledger.proof_views("m", "").collect();
+            assert_eq!(matches.len(), expected.len());
+            for (hit, row) in matches.zip(expected) {
+                let (_, id, claim) = &views[hit.scanned - 1];
+                assert!(hit.scanned <= scanned);
+                assert_eq!(hit.id, *id);
+                assert_eq!(hit.amount, claim.amount);
+                assert_eq!((hit.source, hit.id, hit.earned), (row.0.clone(), row.1.clone(), row.2));
+            }
             let amounts = ledger.exact_rewards("m", cost, limit);
             assert_eq!(amounts.len(), expected.len());
             assert!(amounts.eq(expected.iter().map(|row| row.2)), "cost={cost} limit={limit}");
