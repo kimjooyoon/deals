@@ -462,7 +462,7 @@ pub struct Ledger {
     // Immutable paid results only. Keep this local to the ledger and out of snapshots.
     recent_sources: std::sync::Mutex<Vec<Origin>>,
     exact_marker: std::sync::Mutex<Option<ExactMarker>>,
-    exact_additions: VecDeque<u64>,
+    exact_changes: VecDeque<ExactChange>,
     skipped: std::sync::Mutex<Option<Box<Skipped>>>,
     watch: std::sync::Mutex<Option<Box<PhaseWatch>>>,
     offers_since: std::sync::Mutex<Option<Box<OfferWatch>>>,
@@ -496,6 +496,14 @@ pub struct Ledger {
 pub struct ExactMarker(std::sync::Arc<str>, u64);
 
 const EXACT_HISTORY: usize = 512;
+
+/// One market offer entering or leaving the maker's exact reward ranking.
+/// The amount is earned after fees, or zero when no matching source exists.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ExactChange {
+    Added(u32),
+    Removed(u32),
+}
 
 impl PartialEq for ExactMarker {
     fn eq(&self, other: &Self) -> bool {
@@ -552,14 +560,30 @@ impl Ledger {
     /// Positive exact payouts added since a market query. A removal, a maker or
     /// source change, or a gap beyond the bounded history requires a fresh search.
     pub fn exact_additions_since(&self, previous: &ExactMarker) -> Option<impl Iterator<Item = u64> + '_> {
+        let changes = self.exact_changes_since(previous)?;
+        if changes.clone().any(|c| matches!(c, ExactChange::Removed(_))) {
+            return None;
+        }
+        Some(changes.filter_map(|c| match c {
+            ExactChange::Added(n) if n > 0 => Some(u64::from(n)),
+            _ => None,
+        }))
+    }
+
+    /// Ordered market changes for a single maker. Never apply these to a fixed subset.
+    /// Rebuild on a gap, a maker switch, or a new paid original.
+    pub fn exact_changes_since(
+        &self,
+        previous: &ExactMarker,
+    ) -> Option<impl Iterator<Item = ExactChange> + Clone + '_> {
         let guard = self.exact_marker.lock().unwrap();
         let current = guard.as_ref()?;
         if !std::sync::Arc::ptr_eq(&current.0, &previous.0) {
             return None;
         }
         let count = usize::try_from(current.1.checked_sub(previous.1)?).ok()?;
-        let start = self.exact_additions.len().checked_sub(count)?;
-        Some(self.exact_additions.range(start..).copied().filter(|&v| v > 0))
+        let start = self.exact_changes.len().checked_sub(count)?;
+        Some(self.exact_changes.range(start..).copied())
     }
 
     fn exact_offer_changed(&mut self, claim: &Claim, added: bool) {
@@ -571,7 +595,7 @@ impl Ledger {
         {
             return;
         }
-        if !added || current.1 == u64::MAX {
+        if current.1 == u64::MAX {
             *marker = None;
             return;
         }
@@ -580,10 +604,11 @@ impl Ledger {
         let maker = current.0.clone();
         let earned = claim.reward.split_fee().1.earned;
         let payout = if earned > 0 && self.paid_source(&maker, &claim.proof).is_some() { earned } else { 0 };
-        if self.exact_additions.len() == EXACT_HISTORY {
-            self.exact_additions.pop_front();
+        if self.exact_changes.len() == EXACT_HISTORY {
+            self.exact_changes.pop_front();
         }
-        self.exact_additions.push_back(payout);
+        let payout = u32::try_from(payout).expect("offer amount is at most one billion");
+        self.exact_changes.push_back(if added { ExactChange::Added(payout) } else { ExactChange::Removed(payout) });
     }
 
     /// Start with None, then drain net offer membership changes since the last poll.
@@ -2894,4 +2919,11 @@ fn exact_history_rejects_gaps_and_never_crosses_makers() {
     assert_eq!(l.exact_additions_since(&back).unwrap().collect::<Vec<_>>(), [38]);
     l.add(0, "cancel first p").unwrap();
     assert!(l.exact_additions_since(&back).is_none());
+    assert_eq!(
+        l.exact_changes_since(&back).unwrap().collect::<Vec<_>>(),
+        [ExactChange::Added(38), ExactChange::Removed(28)]
+    );
+    let before = l.exact_marker("m");
+    l.add(0, "reuse new m src").unwrap();
+    assert_eq!(l.exact_changes_since(&before).unwrap().collect::<Vec<_>>(), [ExactChange::Removed(38)]);
 }
