@@ -305,6 +305,17 @@ impl Ledger {
         self.ranked(who, proof, most, u64::MAX)
     }
 
+    /// Public and assigned proof jobs in a single cursor order, including the maker's own public
+    /// requests so a caller can bound the scan even when all entries are ineligible.
+    pub fn proof_candidates<'a>(
+        &'a self,
+        who: &str,
+        from: &str,
+    ) -> impl Iterator<Item = (Name, Name, Claim)> + use<'a> {
+        let assigned = self.index(&format!("verify {who}"), from);
+        merge(assigned, self.index("proof", from), |a, b| a.0 <= b.0)
+    }
+
     /// Available jobs, highest reward first. Prefer proof jobs on ties, then assignments within each kind.
     /// Each judged job must fit the current balance individually.
     pub fn work(&self, who: &str) -> impl Iterator<Item = (Name, Claim)> {
@@ -643,6 +654,23 @@ impl Ledger {
     pub fn rules(&self, proof: &str) -> Option<String> {
         let program = check::bytes(self.checks.get(proof.strip_prefix("check-")?)?).ok()?;
         check::rules(&program).map(str::to_string)
+    }
+
+    /// Compare one draft with registered text rules and content digests. Never execute a program
+    /// during discovery. None means that only an explicit attempt can resolve this proof.
+    pub fn draft<'a>(&'a self, text: &'a str) -> Result<impl FnMut(&str) -> Option<bool> + 'a, String> {
+        let max = crate::rules::PROOF_BYTES;
+        if text.len() as u64 > max {
+            return Err(format!("this has more than {max} bytes"));
+        }
+        let mut digest = None;
+        let mut checks = HashMap::<Name, Option<bool>>::new();
+        Ok(move |proof: &str| {
+            if let Some(hash) = proof.strip_prefix("sha256-") {
+                return Some(hash == digest.get_or_insert_with(|| check::hash(text.as_bytes())).as_str());
+            }
+            *checks.entry(proof.into()).or_insert_with(|| crate::rule::accept(&self.rules(proof)?, text).ok())
+        })
     }
 
     /// Whether this content, in hexadecimal digits, is what an offer wants.

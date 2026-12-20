@@ -1402,3 +1402,37 @@ fn initial_lists_match_incremental_updates_across_settlement() {
         assert_eq!(has(&batch, "bob"), has(&each, "bob"));
     }
 }
+
+#[test]
+fn draft_discovery_agrees_with_attempts_and_skips_programs() {
+    let rules = "starts hello; has 보고서; words >= 2".as_bytes();
+    let module = wat::parse_str(
+        r#"(module (memory (export "memory") 1)
+        (func (export "check") (param i32 i32) (result i32) (i32.const 1)))"#,
+    )
+    .unwrap();
+    let text = "hello 보고서";
+    let check = format!("check-{}", sha(rules));
+    let hash = format!("sha256-{}", sha(text.as_bytes()));
+    let program = format!("check-{}", sha(&module));
+    let l = run(&format!(
+        "deposit p 200\ncheck {}\ncheck {}\noffer z p 9 {hash}\noffer b p 9 who {check}\noffer a p 9 {check}\noffer top p 10 who {program}\noffer other p 50 else {hash}\noffer judged p 50",
+        hex(rules),
+        hex(&module)
+    ));
+    let jobs = l.proof_candidates("who", "").collect::<Vec<_>>();
+    assert_eq!(jobs.iter().map(|(_, id, _)| id.as_str()).collect::<Vec<_>>(), ["top", "a", "b", "z"]);
+    for (n, (place, ..)) in jobs.iter().enumerate() {
+        assert!(l.proof_candidates("who", place).eq(jobs[n..].iter().cloned()));
+    }
+    for content in [text, "hello", "hello 보고서 추가", "\n", "한글"] {
+        let mut accepts = l.draft(content).unwrap();
+        assert_eq!(accepts(&program), None);
+        assert!(l.attempt("top", &hex(content.as_bytes())).unwrap());
+        for (_, id, c) in &jobs[1..] {
+            assert_eq!(accepts(&c.proof), Some(l.attempt(id, &hex(content.as_bytes())).unwrap()));
+        }
+    }
+    assert!(l.draft(&"a".repeat(PROOF_BYTES as usize)).is_ok());
+    assert!(l.draft(&"a".repeat(PROOF_BYTES as usize + 1)).is_err());
+}
