@@ -300,10 +300,25 @@ pub struct PhaseDelta {
 }
 
 /// Changed job IDs, once per job. Counts still include repeated positions.
-pub struct PhaseIdDelta {
+pub struct PhaseIdDelta<T = Vec<String>> {
     pub watch: String,
-    pub changes: BTreeMap<&'static str, Vec<String>>,
+    pub changes: BTreeMap<&'static str, T>,
     pub counts: Option<BTreeMap<&'static str, usize>>,
+}
+
+/// IDs of one changed phase, independent of the original input list.
+pub enum PhaseIds {
+    Names {
+        prefix: String,
+        tails: Vec<String>,
+    },
+    /// Append first + rank * step with at least first.len() digits to prefix.
+    Numbers {
+        prefix: String,
+        first: String,
+        step: i64,
+        ranks: Vec<usize>,
+    },
 }
 
 impl PhaseDelta {
@@ -603,6 +618,20 @@ struct WatchPages {
 }
 
 impl WatchRange {
+    fn rank(&self, i: usize, inverse: &mut Vec<u16>) -> usize {
+        if self.positions.is_empty() {
+            return i;
+        }
+        // Share the temporary inverse across phases of one permuted watch.
+        if inverse.is_empty() {
+            inverse.resize(self.positions.len(), 0);
+            for (rank, &position) in self.positions.iter().enumerate() {
+                inverse[position as usize] = rank as u16;
+            }
+        }
+        inverse[i] as usize
+    }
+
     fn detect(ids: &[&str]) -> Option<Self> {
         if ids.len() < WATCH_PAGE {
             return None;
@@ -1174,19 +1203,48 @@ impl Ledger {
     /// Advance the same watch and resolve only changed slots, without expanding
     /// duplicate input positions or storing an extra copy of the original IDs.
     pub fn phase_id_delta(&self, token: &str, revision: &str, with_counts: bool) -> Option<PhaseIdDelta> {
+        self.collect_phase_ids(token, revision, with_counts, |watch, indices, inverse| {
+            watch.sorted_ids(indices, inverse, &watch.prefix)
+        })
+    }
+
+    /// Preserve numeric ranks and shared prefixes so large polls need not allocate full IDs.
+    pub fn packed_phase_ids(&self, token: &str, revision: &str, with_counts: bool) -> Option<PhaseIdDelta<PhaseIds>> {
+        self.collect_phase_ids(token, revision, with_counts, |watch, mut indices, inverse| {
+            if let Some(WatchKeys::Decimal(seq)) = watch.range.as_ref().map(|r| &r.keys)
+                && seq.suffix.is_empty()
+                && seq.step > 0
+                && seq.digits <= 9
+                && seq.first + seq.step * (watch.width - 1) as i64 <= 999_999_999
+            {
+                for i in &mut indices {
+                    *i = seq.rank(*i, inverse);
+                }
+                indices.sort_unstable();
+                return PhaseIds::Numbers {
+                    prefix: [&*watch.prefix, &seq.stem].concat(),
+                    first: format!("{:0width$}", seq.first, width = seq.digits),
+                    step: seq.step,
+                    ranks: indices,
+                };
+            }
+            PhaseIds::Names { prefix: watch.prefix.clone(), tails: watch.sorted_ids(indices, inverse, "") }
+        })
+    }
+
+    fn collect_phase_ids<T>(
+        &self,
+        token: &str,
+        revision: &str,
+        with_counts: bool,
+        mut render: impl FnMut(&PhaseWatch, Vec<usize>, &mut Vec<u16>) -> T,
+    ) -> Option<PhaseIdDelta<T>> {
         let mut guard = self.watch.lock().unwrap();
         let watch = guard.as_mut().filter(|watch| watch.token == token)?;
         let mut slots = BTreeMap::<_, Vec<_>>::new();
         watch.advance(revision, |label, _, _, i| slots.entry(label).or_default().push(i));
         let mut inverse = Vec::new();
-        let changes = slots
-            .into_iter()
-            .map(|(label, indices)| {
-                let mut ids: Vec<_> = indices.into_iter().map(|i| watch.full_id(i, &mut inverse)).collect();
-                ids.sort_unstable();
-                (label, ids)
-            })
-            .collect();
+        let changes = slots.into_iter().map(|(label, indices)| (label, render(watch, indices, &mut inverse))).collect();
         Some(PhaseIdDelta { watch: watch.token.clone(), changes, counts: with_counts.then(|| watch.counts.clone()) })
     }
 
@@ -1205,27 +1263,20 @@ enum WatchOrder<'a> {
 }
 
 impl PhaseWatch {
-    fn full_id(&self, i: usize, inverse: &mut Vec<u16>) -> String {
-        match self.range.as_ref().map(|r| &r.keys) {
-            None => [&self.prefix, self.id(i)].concat(),
-            Some(WatchKeys::Literal(keys)) => [&self.prefix, keys.middle(&self.names, i), &keys.suffix].concat(),
-            Some(WatchKeys::Decimal(seq)) => {
-                // Only permuted decimal watches need a temporary inverse map.
-                let rank = if seq.positions.is_empty() {
-                    i
-                } else {
-                    if inverse.is_empty() {
-                        inverse.resize(seq.positions.len(), 0);
-                        for (rank, &position) in seq.positions.iter().enumerate() {
-                            inverse[position as usize] = rank as u16;
-                        }
-                    }
-                    inverse[i] as usize
-                };
-                let n = seq.first + seq.step * rank as i64;
-                format!("{}{}{n:0digits$}{}", self.prefix, seq.stem, seq.suffix, digits = seq.digits)
-            }
-        }
+    fn sorted_ids(&self, indices: Vec<usize>, inverse: &mut Vec<u16>, prefix: &str) -> Vec<String> {
+        let mut ids: Vec<_> = indices
+            .into_iter()
+            .map(|i| match self.range.as_ref().map(|r| &r.keys) {
+                None => [prefix, self.id(i)].concat(),
+                Some(WatchKeys::Literal(keys)) => [prefix, keys.middle(&self.names, i), &keys.suffix].concat(),
+                Some(WatchKeys::Decimal(seq)) => {
+                    let n = seq.first + seq.step * seq.rank(i, inverse) as i64;
+                    format!("{prefix}{}{n:0digits$}{}", seq.stem, seq.suffix, digits = seq.digits)
+                }
+            })
+            .collect();
+        ids.sort_unstable();
+        ids
     }
 
     fn advance(
@@ -6337,5 +6388,63 @@ fn watch_by_id_resolves_slots_literals_and_decimal_permutations() {
             all["cancelled"],
             (0..keys.len() * 3).filter(|i| keys[i % keys.len()] == keys[0]).collect::<Vec<_>>()
         );
+    }
+}
+
+#[test]
+fn watch_packed_id_groups_recover_original_names_for_permutations_and_literals() {
+    use lines::Document;
+    for mode in 0..6 {
+        let mut ledger = Ledger::default();
+        ledger.add(0, "deposit p 50000").unwrap();
+        let names: Vec<_> = (0..257)
+            .map(|i| match mode {
+                0 => format!("k{:02}", 90 + i * 3),
+                1 => format!("k{:03}", (i * 31) % 257),
+                2 => format!("k{:03}", 600 - i * 2),
+                3 => format!("k{:03}원", i),
+                4 => format!("k{:03}", i % 11),
+                _ => format!("k{}", 999999950_i64 + i),
+            })
+            .collect();
+        let keys: Vec<_> = names.iter().map(String::as_str).collect();
+        let (token, _) = ledger.watch_repeated_phases("주문-", &keys, "r", 2, None).unwrap();
+        let mut expected = BTreeMap::<_, BTreeSet<_>>::new();
+        for (i, k) in keys.iter().take(if mode == 4 { 11 } else { 257 }).enumerate().step_by(2) {
+            let id = format!("주문-{k}");
+            ledger.add(0, &format!("offer {id} p 10")).unwrap();
+            let label = if i % 4 == 0 {
+                ledger.add(0, &format!("cancel {id} p")).unwrap();
+                "cancelled"
+            } else {
+                "offered"
+            };
+            expected.entry(label).or_default().insert(id);
+        }
+        assert!(ledger.packed_phase_ids("bad", "x", true).is_none());
+        let result = ledger.packed_phase_ids(&token, "n", true).unwrap();
+        assert_eq!(result.counts.unwrap().values().sum::<usize>(), 514);
+        assert_eq!(result.changes.len(), expected.len());
+        for (label, group) in result.changes {
+            let ids: Vec<_> = match group {
+                PhaseIds::Numbers { prefix, first, step, ranks } => {
+                    assert!(mode < 2);
+                    ranks
+                        .into_iter()
+                        .map(|rank| {
+                            format!(
+                                "{prefix}{:0width$}",
+                                first.parse::<i64>().unwrap() + step * rank as i64,
+                                width = first.len()
+                            )
+                        })
+                        .collect()
+                }
+                PhaseIds::Names { prefix, tails } => tails.into_iter().map(|tail| prefix.clone() + &tail).collect(),
+            };
+            assert_eq!(ids.len(), expected[label].len());
+            assert_eq!(ids.into_iter().collect::<BTreeSet<_>>(), expected[label]);
+        }
+        assert!(ledger.phase_id_delta(&result.watch, "n", false).unwrap().changes.is_empty());
     }
 }
