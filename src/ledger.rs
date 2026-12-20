@@ -863,6 +863,11 @@ impl Ledger {
         }
     }
 
+    /// Borrow an unsettled claim without copying names or reading the archive.
+    pub fn active_claim(&self, id: &str) -> Option<Claim<&str>> {
+        self.open.view(id, Claim::borrowed).expect("same claim layout")
+    }
+
     pub fn find(&self, id: &str) -> Option<Claim> {
         self.open.get(id).or_else(|| self.over.get(id))
     }
@@ -2702,4 +2707,21 @@ fn borrowed_claim_matches_every_field_before_and_after_packing() {
     }
     open.remove("id");
     assert!(open.view("id", Claim::borrowed).unwrap().is_none());
+}
+
+#[test]
+fn active_claim_tracks_packed_offers_and_excludes_paid_jobs() {
+    use lines::Document;
+    let mut ledger = Ledger::default();
+    let proof = format!("sha256-{}", check::hash(b"x"));
+    ledger.add(0, "deposit p 100").unwrap();
+    ledger.add(0, &format!("offer id p 20 m {proof}")).unwrap();
+    let expected = ledger.find("id").unwrap();
+    assert_eq!(ledger.active_claim("id"), Some(expected.borrowed()));
+    ledger.open.parts();
+    assert_eq!(ledger.active_claim("id"), Some(expected.borrowed()));
+    ledger.add(0, "prove id m 78").unwrap();
+    assert!(ledger.active_claim("id").is_none());
+    assert!(ledger.find("id").is_some());
+    assert!(ledger.active_claim("missing").is_none());
 }
