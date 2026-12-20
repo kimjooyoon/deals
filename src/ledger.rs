@@ -317,9 +317,69 @@ struct WatchState {
 
 const WATCH_PAGE: usize = 128;
 
+type WatchedPhase = Option<(Phase, bool)>;
+
+#[derive(Clone)]
 enum WatchPage {
-    Same(WatchState),
-    Mixed(Box<[WatchState; WATCH_PAGE]>),
+    Same(WatchedPhase),
+    Pair { states: [WatchedPhase; 2], bits: [u64; 2] },
+    Mixed(Box<[WatchedPhase; WATCH_PAGE]>),
+    One { original: Box<WatchPage>, index: u8, next: (Phase, bool) },
+    Dirty(Box<[WatchState; WATCH_PAGE]>),
+}
+
+impl WatchPage {
+    // Set one position without scanning the other rows while two states suffice.
+    fn push(&mut self, i: usize, state: WatchedPhase) {
+        let bit = 1 << (i % 64);
+        match self {
+            Self::Same(first) if *first == state => {}
+            Self::Same(first) => {
+                let mut bits = [0; 2];
+                bits[i / 64] = bit;
+                *self = Self::Pair { states: [*first, state], bits };
+            }
+            Self::Pair { states, bits } if states[0] == state => bits[i / 64] &= !bit,
+            Self::Pair { states, bits } if states[1] == state => bits[i / 64] |= bit,
+            Self::Pair { .. } => {
+                let mut rows = Box::new(std::array::from_fn(|j| self.get(j)));
+                rows[i] = state;
+                *self = Self::Mixed(rows);
+            }
+            Self::Mixed(rows) => rows[i] = state,
+            Self::One { .. } | Self::Dirty(_) => unreachable!(),
+        }
+    }
+
+    fn get(&self, i: usize) -> WatchedPhase {
+        match self {
+            Self::Same(state) => *state,
+            Self::Pair { states, bits } => states[((bits[i / 64] >> (i % 64)) & 1) as usize],
+            Self::Mixed(rows) => rows[i],
+            Self::One { original, .. } => original.get(i),
+            Self::Dirty(rows) => rows[i].last,
+        }
+    }
+
+    fn record(&mut self, i: usize, phase: Phase, doubted: bool) -> bool {
+        let value = (phase, doubted);
+        match self {
+            Self::Dirty(rows) => rows[i].next = Some(value),
+            Self::One { index, next, .. } if *index as usize == i => *next = value,
+            Self::One { original, index, next } => {
+                let mut rows = Box::new(std::array::from_fn(|j| WatchState { last: original.get(j), next: None }));
+                rows[*index as usize].next = Some(*next);
+                rows[i].next = Some(value);
+                *self = Self::Dirty(rows);
+            }
+            _ => {
+                let original = Box::new(std::mem::replace(self, Self::Same(None)));
+                *self = Self::One { original, index: i as u8, next: value };
+                return true;
+            }
+        }
+        false
+    }
 }
 
 // A validated decimal progression is its own ID-to-position index.
@@ -329,6 +389,9 @@ struct WatchRange {
     digits: usize,
     first: i64,
     step: i64,
+    // A lone changed page can sit anywhere before a full table is needed.
+    offset: usize,
+    base: WatchedPhase,
     pages: Vec<WatchPage>,
 }
 
@@ -344,13 +407,12 @@ impl WatchRange {
         if step == 0 || digits == 0 {
             return None;
         }
-        let mut range = Self { stem: stem.into(), digits, first, step, pages: Vec::new() };
+        let range = Self { stem: stem.into(), digits, first, step, offset: 0, base: None, pages: Vec::new() };
         for (i, id) in ids.iter().enumerate() {
             if range.position(id)? != i {
                 return None;
             }
         }
-        range.pages.reserve_exact(ids.len().div_ceil(WATCH_PAGE));
         Some(Box::new(range))
     }
 
@@ -370,21 +432,36 @@ impl WatchRange {
         usize::try_from(delta / self.step).ok()
     }
 
-    fn push(&mut self, i: usize, state: WatchState) {
-        if i.is_multiple_of(WATCH_PAGE) {
-            self.pages.push(WatchPage::Same(state));
-        } else if !matches!(&self.pages[i / WATCH_PAGE], WatchPage::Same(s) if s.last == state.last) {
-            *self.at(i) = state;
+    // An entirely uniform watch needs no page table.
+    fn page(&mut self, i: usize, width: usize, sparse: bool) -> &mut WatchPage {
+        let index = i / WATCH_PAGE;
+        if self.pages.is_empty() && sparse {
+            self.offset = index;
+            self.pages = vec![WatchPage::Same(self.base)];
+        } else if index < self.offset || index - self.offset >= self.pages.len() {
+            let mut pages = vec![WatchPage::Same(self.base); width.div_ceil(WATCH_PAGE)];
+            if let Some(page) = self.pages.pop() {
+                pages[self.offset] = page;
+            }
+            self.offset = 0;
+            self.pages = pages;
         }
+        &mut self.pages[index - self.offset]
     }
 
-    fn at(&mut self, i: usize) -> &mut WatchState {
-        let page = &mut self.pages[i / WATCH_PAGE];
-        if let WatchPage::Same(state) = page {
-            *page = WatchPage::Mixed(Box::new([*state; WATCH_PAGE]));
+    fn push(&mut self, i: usize, width: usize, state: WatchedPhase) {
+        if i == 0 {
+            self.base = state;
         }
-        let WatchPage::Mixed(rows) = page else { unreachable!() };
-        &mut rows[i % WATCH_PAGE]
+        if self.pages.is_empty() && state == self.base {
+            return;
+        }
+        let page = self.page(i, width, false);
+        if i.is_multiple_of(WATCH_PAGE) {
+            *page = WatchPage::Same(state);
+        } else {
+            page.push(i % WATCH_PAGE, state);
+        }
     }
 }
 
@@ -471,13 +548,17 @@ impl PhaseWatch {
 
     fn record(&mut self, id: &str, phase: Phase, doubted: bool) {
         let Some(id) = id.strip_prefix(&self.prefix) else { return };
-        let (i, slot) = if let Some(range) = &mut self.range {
+        if let Some(range) = &mut self.range {
             let Some(i) = range.position(id).filter(|&i| i < self.width) else { return };
-            (i, range.at(i))
-        } else {
-            let Some(i) = watch_index(id, self.slots.len(), |i| self.id(i)) else { return };
-            (i, &mut self.slots[i].state)
-        };
+            let page = range.page(i, self.width, true);
+            // Queue a page once even when all its rows change before the poll.
+            if page.record(i % WATCH_PAGE, phase, doubted) {
+                self.pending.push(i / WATCH_PAGE);
+            }
+            return;
+        }
+        let Some(i) = watch_index(id, self.slots.len(), |i| self.id(i)) else { return };
+        let slot = &mut self.slots[i].state;
         if slot.next.is_none() {
             self.pending.push(i);
         }
@@ -574,7 +655,9 @@ impl Ledger {
             digits,
             first: first.into(),
             step: step.into(),
-            pages: Vec::with_capacity(width.div_ceil(WATCH_PAGE)),
+            offset: 0,
+            base: None,
+            pages: Vec::new(),
         };
         let mut hash = Sha256::new();
         hash.update(revision);
@@ -593,7 +676,7 @@ impl Ledger {
                     let label = last.map(|(p, d)| p.label(d));
                     *counts.entry(label.unwrap_or("missing")).or_default() += repeat;
                     active |= last.is_none_or(|(p, _)| !p.is_over());
-                    range.push(i, WatchState { last, next: None });
+                    range.push(i, width, last);
                     emit(label);
                 }
             }
@@ -677,7 +760,7 @@ impl Ledger {
             let live = last.is_none_or(|(phase, _)| !phase.is_over());
             if let Some(range) = &mut range {
                 active |= live;
-                range.push(read, state);
+                range.push(read, width, last);
             } else if live {
                 // Compact in place. Writes never reach unread positions.
                 if through != read {
@@ -758,20 +841,12 @@ impl Ledger {
 impl PhaseWatch {
     fn advance(&mut self, revision: &str, mut emit: impl FnMut(&'static str, &[usize], std::ops::Range<usize>)) {
         let mut changed = false;
-        let dense = self.pending.len() >= self.width.div_ceil(8);
-        for first in std::mem::take(&mut self.pending) {
-            let (range, slot) = if let Some(seq) = &mut self.range {
-                (first..first + 1, seq.at(first))
-            } else {
-                let start = if first == 0 { 0 } else { self.slots[first - 1].through };
-                let slot = &mut self.slots[first];
-                (start..slot.through, &mut slot.state)
-            };
-            let (phase, doubt) = slot.next.take().unwrap();
+        let mut apply = |range: std::ops::Range<usize>, slot: &mut WatchState| {
+            let Some((phase, doubt)) = slot.next.take() else { return };
             let label = phase.label(doubt);
             let old = slot.last.map_or("missing", |(p, flag)| p.label(flag));
             if old == label {
-                continue;
+                return;
             }
             slot.last = Some((phase, doubt));
             changed = true;
@@ -783,17 +858,49 @@ impl PhaseWatch {
                 self.counts.remove(old);
             }
             *self.counts.entry(label).or_default() += n;
-        }
-        // Reclaim uniform pages after a burst. Keep sparse polls proportional
-        // to their changes instead of rescanning the whole subscription.
-        if dense && let Some(range) = &mut self.range {
-            for (i, page) in range.pages.iter_mut().enumerate() {
-                if let WatchPage::Mixed(rows) = page {
-                    let len = (self.width - i * WATCH_PAGE).min(WATCH_PAGE);
-                    if rows[..len].iter().all(|state| state.last == rows[0].last) {
-                        *page = WatchPage::Same(rows[0]);
+        };
+        let pending = std::mem::take(&mut self.pending);
+        if let Some(range) = &mut self.range {
+            let dense = pending.len() >= range.pages.len().div_ceil(8);
+            for i in pending {
+                let start = i * WATCH_PAGE;
+                let len = (self.width - start).min(WATCH_PAGE);
+                let page = &mut range.pages[i - range.offset];
+                let mut rows = match std::mem::replace(page, WatchPage::Same(None)) {
+                    WatchPage::One { original, index, next } => {
+                        *page = *original;
+                        let offset = index as usize;
+                        let mut state = WatchState { last: page.get(offset), next: Some(next) };
+                        apply(start + offset..start + offset + 1, &mut state);
+                        page.push(offset, state.last);
+                        continue;
+                    }
+                    WatchPage::Dirty(rows) => rows,
+                    _ => unreachable!(),
+                };
+                for (offset, state) in rows[..len].iter_mut().enumerate() {
+                    let index = start + offset;
+                    apply(index..index + 1, state);
+                    if offset == 0 {
+                        *page = WatchPage::Same(state.last);
+                    } else {
+                        page.push(offset, state.last);
                     }
                 }
+            }
+            if dense
+                && let Some(WatchPage::Same(first)) = range.pages.first()
+                && (range.pages.len() == self.width.div_ceil(WATCH_PAGE) || *first == range.base)
+                && range.pages.iter().all(|p| matches!(p, WatchPage::Same(v) if v == first))
+            {
+                range.base = *first;
+                range.pages = Vec::new();
+            }
+        } else {
+            for i in pending {
+                let start = if i == 0 { 0 } else { self.slots[i - 1].through };
+                let slot = &mut self.slots[i];
+                apply(start..slot.through, &mut slot.state);
             }
         }
         if changed {
@@ -5268,7 +5375,11 @@ fn watch_range_matches_materialized_positions_and_releases_uniform_pages() {
         let guard = l.watch.lock().unwrap();
         let w = guard.as_ref().unwrap();
         assert!(w.order.is_empty() && w.slots.is_empty() && w.names.is_empty());
-        w.range.as_ref().unwrap().pages.iter().filter(|page| matches!(page, WatchPage::Same(_))).count()
+        let pages = &w.range.as_ref().unwrap().pages;
+        if pages.is_empty() {
+            return w.width.div_ceil(WATCH_PAGE);
+        }
+        pages.iter().filter(|page| matches!(page, WatchPage::Same(_))).count()
     };
     assert_eq!(uniform(&l), 3);
     for id in ["job-0700", "job-701", "job-697", "job-1477", "other-700"] {
@@ -5357,5 +5468,95 @@ fn numbered_phase_watch_matches_explicit_ids_and_preserves_cursor_on_invalid_inp
             );
         }
         assert_eq!(ledger.phase_counts(&token, "start").unwrap().1, counts);
+    }
+}
+
+#[test]
+fn watch_bits_promote_a_partial_tail_and_keep_dirty_pages_across_polls() {
+    use lines::Document;
+    let mut l = Ledger::default();
+    l.add(0, "deposit p 100000").unwrap();
+    let keys: Vec<_> = (0..32901).map(|i| format!("j{i:05}")).collect();
+    let ids: Vec<_> = keys.iter().map(String::as_str).collect();
+    let (mut token, _) = l.watch_phase_counts("", &ids, "0");
+    for id in &ids[32896..] {
+        l.add(0, &format!("offer {} p 10", id)).unwrap();
+    }
+    let (next, counts) = l.phase_counts(&token, "tail").unwrap();
+    token = next;
+    assert_eq!(counts["offered"], 5);
+    assert_eq!(l.watch.lock().unwrap().as_ref().unwrap().range.as_ref().unwrap().pages.len(), 1);
+    for round in 0..3 {
+        let mut expected = Vec::new();
+        for i in [32900, 127, 64, 63, 0, 128, 129, 32768] {
+            if round == 0 && i != 32900 {
+                l.add(0, &format!("offer {} p 10", ids[i])).unwrap();
+            } else if (round == 0 && i == 32900) || (round == 1 && i == 64) || (round == 2 && i == 63) {
+                l.add(0, &format!("cancel {} p", ids[i])).unwrap();
+                expected.push(i);
+            }
+        }
+        assert!(l.phase_changes("bad", "bad").is_none());
+        let (next, delta) = l.phase_changes(&token, &round.to_string()).unwrap();
+        assert_eq!(delta["cancelled"], expected);
+        if round == 0 {
+            assert_eq!(delta["offered"], [0, 63, 64, 127, 128, 129, 32768]);
+        }
+        token = next;
+        assert!(l.phase_changes(&token, "same").unwrap().1.is_empty());
+    }
+    let counts = l.phase_counts(&token, "last").unwrap().1;
+    assert_eq!((counts["offered"], counts["cancelled"], counts["missing"]), (9, 3, 32889));
+}
+
+#[test]
+fn watch_bits_match_plain_slots_for_all_states_and_multiple_writes() {
+    use lines::Document;
+    let mut ledger = Ledger::default();
+    ledger.add(0, "deposit p 100000").unwrap();
+    let keys: Vec<_> = (0..385).map(|i| format!("j{i:03}")).collect();
+    let ids: Vec<_> = keys.iter().map(String::as_str).collect();
+    for i in (0..385).step_by(3) {
+        ledger.add(0, &format!("offer {} p 10", ids[i])).unwrap();
+    }
+    let mut fast = ledger.start_watch("", &ids, "start", 2, None);
+    let mut plain = ledger.start_watch("", &ids, "start", 2, None);
+    plain.range = None;
+    for (i, id) in ids.iter().enumerate() {
+        plain.names.push_str(id);
+        plain.slots.push(WatchSlot {
+            end: plain.names.len(),
+            through: i + 1,
+            state: WatchState { last: i.is_multiple_of(3).then_some((Phase::Offered, false)), next: None },
+        });
+    }
+    let phases = [
+        Phase::Offered,
+        Phase::Cancelled,
+        Phase::Ignored,
+        Phase::Open,
+        Phase::Disputed,
+        Phase::Paid,
+        Phase::Refuted,
+        Phase::Lapsed,
+        Phase::Given,
+    ];
+    let mut seed = 55usize;
+    for round in 0..75 {
+        for n in 0..(round * 19 % 509) {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let id = ids[seed % ids.len()];
+            for watch in [&mut fast, &mut plain] {
+                watch.record(id, Phase::Open, false);
+                watch.record(id, phases[(round + n) % phases.len()], seed & 1 != 0);
+            }
+        }
+        let poll = |watch: &mut PhaseWatch| {
+            let mut changes = Vec::new();
+            watch.advance(&round.to_string(), |label, _, range| changes.push((range.start, label)));
+            changes.sort_unstable();
+            (changes, watch.counts.clone(), watch.token.clone())
+        };
+        assert_eq!(poll(&mut fast), poll(&mut plain), "round {round}");
     }
 }
