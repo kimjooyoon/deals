@@ -806,6 +806,18 @@ impl Ledger {
     }
 
     pub(crate) fn index<'a>(&'a self, list: &str, from: &str) -> impl Iterator<Item = (Name, Name, Claim)> + use<'a> {
+        self.positions(list, from).filter_map(|(place, id)| {
+            let claim = self.open.get(&id)?;
+            Some((place, id, claim))
+        })
+    }
+
+    /// Inclusive cursors and IDs in reward order, without loading claim bodies.
+    pub fn offer_ids<'a>(&'a self, from: &str) -> impl Iterator<Item = (Name, Name)> + use<'a> {
+        self.positions("offers", from)
+    }
+
+    fn positions<'a>(&'a self, list: &str, from: &str) -> impl Iterator<Item = (Name, Name)> + use<'a> {
         debug_assert!(
             list == "due" || (!self.rebuild && self.changed.is_empty()),
             "the lists are behind: settle first"
@@ -818,13 +830,12 @@ impl Ledger {
         there.filter_map(move |(key, ())| {
             let raw = key.rsplit(' ').next()?;
             let id: Name = self.ids.decode(raw).into();
-            let claim = self.open.get(&id)?;
             let place = if self.ids.plain() {
                 key[start..].into()
             } else {
                 name!("{}{id}", &key[start..key.len() - raw.len()])
             };
-            Some((place, id, claim))
+            Some((place, id))
         })
     }
 
@@ -2243,6 +2254,10 @@ fn unrelated_ids_reclaim_old_ranks_and_keep_new_names_after_repacking() {
             assert_eq!(bulk.ids.dictionary.retired, if i == 511 { 0 } else { i + 1 });
             for list in ["of p", "mine p", "offers", "work"] {
                 assert!(bulk.list(list, "").eq(reference.list(list, "")));
+            }
+            let all = reference.list("offers", "").map(|(place, id, _)| (place, id)).collect::<Vec<_>>();
+            for offset in [0, 1, 511, 1023] {
+                assert!(bulk.offer_ids(&all[offset].0).eq(all[offset..].iter().cloned()));
             }
             for seek in [id(0), id(1), id(513), id(1024), id(2049)] {
                 assert!(bulk.list("of p", &seek).take(5).eq(reference.list("of p", &seek).take(5)));
