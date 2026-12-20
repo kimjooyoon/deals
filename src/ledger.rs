@@ -414,6 +414,7 @@ impl ListIds {
 pub struct Ledger {
     skipped: std::sync::Mutex<Option<Box<Skipped>>>,
     watch: std::sync::Mutex<Option<Box<PhaseWatch>>>,
+    offers_since: std::sync::Mutex<Option<Box<OfferWatch>>>,
     text: Option<Text>,
     state: Whole<State>,
     /// The tokens that people have.
@@ -459,7 +460,46 @@ impl Skipped {
     }
 }
 
+struct OfferWatch {
+    revision: String,
+    added: BTreeSet<Name>,
+    removed: BTreeSet<Name>,
+}
+
 impl Ledger {
+    /// Start with None, then drain net offer membership changes since the last poll.
+    /// A missing or overflowing session requires a new baseline at the current revision.
+    pub fn offer_changes(&self, since: Option<&str>, current: &str) -> Option<(BTreeSet<Name>, BTreeSet<Name>)> {
+        let mut guard = self.offers_since.lock().unwrap();
+        if let Some(expected) = since {
+            let watch = guard.as_mut().filter(|w| w.revision == expected)?;
+            current.clone_into(&mut watch.revision);
+            return Some((std::mem::take(&mut watch.added), std::mem::take(&mut watch.removed)));
+        }
+        *guard = Some(Box::new(OfferWatch {
+            revision: current.to_owned(),
+            added: BTreeSet::new(),
+            removed: BTreeSet::new(),
+        }));
+        Some(Default::default())
+    }
+
+    fn offer_changed(&mut self, id: &Name, added: bool) {
+        let slot = self.offers_since.get_mut().unwrap();
+        let Some(watch) = slot else { return };
+        // An offer ID is never reused. An arrival followed by an exit cancels out.
+        if !added && watch.added.remove(id) {
+            return;
+        }
+        if watch.added.len() + watch.removed.len() == 1024 {
+            *slot = None;
+        } else if added {
+            watch.added.insert(id.clone());
+        } else {
+            watch.removed.insert(id.clone());
+        }
+    }
+
     // A new order in the skipped range can invalidate it, or simply add one miss.
     fn inserted_offer(&mut self, id: &str, c: &Claim) {
         let Some(range) = self.skipped.get_mut().unwrap().as_ref() else { return };
@@ -1539,6 +1579,7 @@ impl Ledger {
                 watch.record(&id, phase, claim.is_doubted);
             }
             if phase == Phase::Offered {
+                self.offer_changed(&id, true);
                 self.inserted_offer(&id, &claim);
             }
             if self.rebuild && phase == Phase::Offered {
@@ -1580,6 +1621,9 @@ impl Ledger {
         let is_due = claim.as_ref().and_then(|claim| claim.due(key));
         let mut before = None;
         self.open.update(id.clone(), |there| before = std::mem::replace(there, claim.filter(|_| !is_over)));
+        if before.as_ref().is_some_and(|c| c.phase == Phase::Offered) {
+            self.offer_changed(&id, false);
+        }
         if let Some(prefix) = self.skipped.get_mut().unwrap()
             && before.as_ref().is_some_and(|c| prefix.contains(&id, c))
         {

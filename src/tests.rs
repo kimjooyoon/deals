@@ -2200,3 +2200,55 @@ fn ranked_deadlines_keep_survivors_and_release_all_paid_ids() {
         assert_eq!(ask(&batch, "audit", ""), ask(&plain, "audit", ""));
     }
 }
+
+#[test]
+fn offer_changes_match_set_differences_through_settlement_and_season() {
+    let mut l =
+        run("grant eve 50\noffer free eve 20\ndeposit p 5000\ndeposit m 5000\noffer old p 10\noffer assigned p 10 m");
+    let proof = crate::hash(b"x");
+    add(&mut l, &format!("offer original p 10 sha256-{proof}")).unwrap();
+    let ids = |l: &Ledger| l.offer_ids("").map(|(_, id)| id).collect::<std::collections::BTreeSet<_>>();
+    let mut prior = ids(&l);
+    assert!(l.offer_changes(Some("missing"), "a").is_none());
+    l.offer_changes(None, "a").unwrap();
+    for batch in [
+        format!(
+            "offer transient p 10\ncancel transient p\nclaim old m\noffer keep p 20\nprove original m 78\noffer copy p 10 sha256-{proof}"
+        ),
+        "season\nreuse copy m original\ncancel assigned p\noffer new p 5".into(),
+        "accept old p\nday".into(),
+    ] {
+        for line in batch.lines() {
+            l.add(0, line).unwrap();
+        }
+        l.settle();
+        assert!(add(&mut l, "cancel keep m").is_err());
+        let now = ids(&l);
+        assert!(l.offer_changes(Some("wrong"), "b").is_none());
+        let delta = l.offer_changes(Some("a"), "b").unwrap();
+        assert_eq!(delta, (now.difference(&prior).cloned().collect(), prior.difference(&now).cloned().collect()));
+        assert!(l.offer_changes(Some("a"), "b").is_none());
+        assert_eq!(l.offer_changes(Some("b"), "a").unwrap(), Default::default());
+        prior = now;
+    }
+}
+
+#[test]
+fn overflow_discards_the_whole_offer_watch_and_allows_a_clean_restart() {
+    let mut l = run("deposit p 1000000");
+    l.offer_changes(None, "a").unwrap();
+    for i in 0..1024 {
+        l.add(0, &format!("offer a{i} p 10")).unwrap();
+    }
+    l.settle();
+    assert_eq!(l.offer_changes(Some("a"), "b").unwrap().0.len(), 1024);
+    for i in 0..1024 {
+        l.add(0, &format!("cancel a{i} p")).unwrap();
+    }
+    l.add(0, "offer b p 10").unwrap();
+    l.settle();
+    assert!(l.offer_changes(Some("b"), "c").is_none());
+    l.offer_changes(None, "c").unwrap();
+    add(&mut l, "cancel b p").unwrap();
+    assert_eq!(l.offer_changes(Some("c"), "d").unwrap().1.len(), 1);
+}
