@@ -305,6 +305,7 @@ pub struct Ledger {
 // One consecutive run of rejected orders. Bounds remain valid when the endpoint
 // orders disappear. This hint belongs to one ledger and is never persisted.
 struct Skipped {
+    exact: bool,
     who: Name,
     first: Name,
     through: Name,
@@ -348,6 +349,26 @@ impl Ledger {
         cost: u64,
         limit: usize,
     ) -> (usize, impl ExactSizeIterator<Item = (Name, Name, u64, bool)> + use<>) {
+        self.select_reuse(who, cost, limit, false)
+    }
+
+    /// Like ranked_reuse, restricted to offers specifying the exact content hash.
+    pub fn ranked_exact(
+        &self,
+        who: &str,
+        cost: u64,
+        limit: usize,
+    ) -> (usize, impl ExactSizeIterator<Item = (Name, Name, u64, bool)> + use<>) {
+        self.select_reuse(who, cost, limit, true)
+    }
+
+    fn select_reuse(
+        &self,
+        who: &str,
+        cost: u64,
+        limit: usize,
+        exact: bool,
+    ) -> (usize, impl ExactSizeIterator<Item = (Name, Name, u64, bool)> + use<>) {
         use std::cmp::Reverse;
         use std::collections::BinaryHeap;
         let mut range = self
@@ -355,9 +376,10 @@ impl Ledger {
             .lock()
             .unwrap()
             .take()
-            .filter(|p| p.count > 0 && p.who == who && p.costs.contains(&cost))
+            .filter(|p| p.count > 0 && p.exact == exact && p.who == who && p.costs.contains(&cost))
             .unwrap_or_else(|| {
                 Box::new(Skipped {
+                    exact,
                     who: who.into(),
                     first: "".into(),
                     through: "".into(),
@@ -394,7 +416,7 @@ impl Ledger {
                 break;
             }
             let earned = c.reward.split_fee().1.earned;
-            let source = if c.payer == who || earned <= floor {
+            let source = if c.payer == who || earned <= floor || (exact && !c.proof.starts_with("sha256-")) {
                 None
             } else {
                 if last.as_ref().is_none_or(|(proof, _)| proof != c.proof) {
@@ -1827,4 +1849,30 @@ fn reuse_seek_keeps_longer_ids_and_stops_inside_an_old_range_when_the_heap_fills
     let (count, orders) = ledger.ranked_reuse("m", 3, 3);
     assert_eq!(count, 5);
     assert_eq!(orders.map(|(_, id, ..)| id).collect::<Vec<_>>(), ["top", "inside", "ba"]);
+}
+
+#[test]
+fn exact_search_never_hides_program_matches_from_a_later_general_search() {
+    use lines::Document;
+    let mut ledger = Ledger::default();
+    let x = format!("sha256-{}", check::hash(b"x"));
+    let rule = format!("check-{}", check::hash(b"has x"));
+    for line in [
+        "check 6861732078",
+        "deposit p 1000",
+        "deposit m 50",
+        &format!("offer program p 10 {rule}"),
+        "prove program m 78",
+        &format!("offer exact p 10 {x}"),
+        "prove exact m 78",
+        &format!("offer high p 100 {rule}"),
+        &format!("offer low p 10 {x}"),
+    ] {
+        ledger.add(0, line).unwrap();
+    }
+    ledger.settle();
+    for _ in 0..2 {
+        assert_eq!(ledger.ranked_exact("m", 0, 1).1.next().unwrap().1, "low");
+        assert_eq!(ledger.ranked_reuse("m", 0, 1).1.next().unwrap().1, "high");
+    }
 }
