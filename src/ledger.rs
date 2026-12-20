@@ -276,6 +276,7 @@ impl Ledger {
 
 #[derive(Default)]
 pub struct Ledger {
+    skipped: std::sync::Mutex<Option<Box<Skipped>>>,
     watch: std::sync::Mutex<Option<Box<PhaseWatch>>>,
     text: Option<Text>,
     state: Whole<State>,
@@ -299,6 +300,143 @@ pub struct Ledger {
     /// Latest original paid delivery per maker and proof. References never replace originals.
     sources: lines::Table,
     source_rows: lines::Array<u32>,
+}
+
+// One consecutive run of rejected orders. Bounds remain valid when the endpoint
+// orders disappear. This hint belongs to one ledger and is never persisted.
+struct Skipped {
+    who: Name,
+    first: Name,
+    through: Name,
+    count: usize,
+    costs: std::ops::Range<u64>,
+}
+
+impl Skipped {
+    fn contains(&self, id: &str, c: &Claim) -> bool {
+        c.phase == Phase::Offered && !c.proof.is_empty() && (c.by.is_empty() || c.by == self.who) && {
+            let key = name!("{} {id}", dear(c.amount));
+            self.first <= key && key <= self.through
+        }
+    }
+}
+
+impl Ledger {
+    // A new order in the skipped range can invalidate it, or simply add one miss.
+    fn inserted_offer(&mut self, id: &str, c: &Claim) {
+        let Some(range) = self.skipped.get_mut().unwrap().as_ref() else { return };
+        if !range.contains(id, c) {
+            return;
+        }
+        let who = range.who.clone();
+        let earned = c.reward.split_fee().1.earned;
+        let available = c.payer != who && earned > 0 && self.paid_source(&who, &c.proof).is_some();
+        let range = self.skipped.get_mut().unwrap().as_mut().unwrap();
+        if available {
+            range.costs.start = range.costs.start.max(earned);
+        }
+        range.count += 1;
+    }
+
+    /// Search offered proofs in payout order, returning the logical scan count and
+    /// (original, target, earned after fees, assigned) for the best profitable orders.
+    /// Equal payouts keep candidate order. Reuse only a range proven irrelevant
+    /// for this maker and cost, even when other transactions have been appended.
+    pub fn ranked_reuse(
+        &self,
+        who: &str,
+        cost: u64,
+        limit: usize,
+    ) -> (usize, impl ExactSizeIterator<Item = (Name, Name, u64, bool)> + use<>) {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+        let mut range = self
+            .skipped
+            .lock()
+            .unwrap()
+            .take()
+            .filter(|p| p.count > 0 && p.who == who && p.costs.contains(&cost))
+            .unwrap_or_else(|| {
+                Box::new(Skipped {
+                    who: who.into(),
+                    first: "".into(),
+                    through: "".into(),
+                    count: 0,
+                    costs: 0..u64::MAX,
+                })
+            });
+        let mut best = BinaryHeap::new();
+        let mut floor = cost;
+        let mut last = None;
+        let mut scanned = 0;
+        let mut seek = range.count > 0;
+        let mut record = !seek;
+        let mut candidates = self.proof_candidates(who, "");
+        while let Some((place, id, c)) = candidates.next() {
+            if limit == 0 {
+                break;
+            }
+            if seek && place >= range.first {
+                seek = false;
+                // A newly filled heap can stop inside the run. In that case read
+                // it normally so the logical scan count stays exact.
+                if floor < range.costs.end {
+                    scanned += range.count;
+                    // NUL is the smallest suffix, so even longer IDs with the
+                    // same prefix are included in the next seek.
+                    candidates = self.proof_candidates(who, &name!("{}\0", range.through));
+                    continue;
+                }
+            }
+            scanned += 1;
+            let upper = c.amount - fee(c.amount);
+            if upper <= floor {
+                break;
+            }
+            let earned = c.reward.split_fee().1.earned;
+            let source = if c.payer == who || earned <= floor {
+                None
+            } else {
+                if last.as_ref().is_none_or(|(proof, _)| proof != c.proof) {
+                    let paid = self.paid_source(who, &c.proof);
+                    last = Some((c.proof, paid));
+                }
+                last.as_ref().and_then(|(_, src)| src.as_ref())
+            };
+            let Some(source) = source else {
+                if record {
+                    if range.count == 0 {
+                        range.first = place.clone();
+                    }
+                    range.through = place;
+                    range.count += 1;
+                    range.costs.end = upper;
+                    if c.payer != who && earned <= floor {
+                        range.costs.start = range.costs.start.max(earned);
+                    }
+                }
+                continue;
+            };
+            if range.count > 0 {
+                record = false;
+            }
+            best.push(Reverse((earned, Reverse(scanned), source.clone(), id, !c.by.is_empty())));
+            if best.len() > limit {
+                best.pop();
+            }
+            if best.len() == limit {
+                let Reverse((lowest, ..)) = best.peek().unwrap();
+                floor = *lowest;
+            }
+        }
+        *self.skipped.lock().unwrap() = Some(range);
+        (
+            scanned,
+            best.into_sorted_vec()
+                .into_iter()
+                .map(|Reverse((earned, _, source, id, assigned))| (source, id, earned, assigned)),
+        )
+    }
 }
 
 /// What follows from the events.
@@ -1169,6 +1307,11 @@ impl Ledger {
                     if let Some((slot, _)) = self.source_slot(&key, &claim.by, &claim.proof) {
                         self.source_rows[slot] = row;
                     } else {
+                        // A previously unavailable proof can make older offers profitable.
+                        let prefix = self.skipped.get_mut().unwrap();
+                        if prefix.as_ref().is_some_and(|p| p.who == claim.by) {
+                            *prefix = None;
+                        }
                         self.sources.push(&key);
                         self.source_rows.push(row);
                     }
@@ -1178,6 +1321,9 @@ impl Ledger {
             }
             if let Some(watch) = self.watch.get_mut().unwrap() {
                 watch.record(&id, phase, claim.is_doubted);
+            }
+            if phase == Phase::Offered {
+                self.inserted_offer(&id, &claim);
             }
             if self.rebuild && phase == Phase::Offered {
                 self.open.insert(id, claim);
@@ -1211,6 +1357,11 @@ impl Ledger {
         let is_due = claim.as_ref().and_then(|claim| claim.due(&id));
         let mut before = None;
         self.open.update(id.clone(), |there| before = std::mem::replace(there, claim.filter(|_| !is_over)));
+        if let Some(prefix) = self.skipped.get_mut().unwrap()
+            && before.as_ref().is_some_and(|c| prefix.contains(&id, c))
+        {
+            prefix.count -= 1;
+        }
         if let Some(before) = before.as_ref().filter(|before| is_undecided(before) != is_now) {
             self.undecided.update(before.payer.clone(), |count| {
                 let known = count.unwrap_or(0);
@@ -1597,4 +1748,83 @@ fn watch_checks_full_ids_even_when_all_tags_match() {
     ledger.add(0, "cancel ab p").unwrap();
     let (_, changes) = ledger.phase_changes(&next, "cancel").unwrap();
     assert_eq!(changes["cancelled"], [0, 3]);
+}
+
+#[test]
+fn reuse_range_survives_unrelated_changes_and_tracks_both_sides_of_the_boundary() {
+    use lines::Document;
+    let mut ledger = Ledger::default();
+    let x = format!("sha256-{}", check::hash(b"x"));
+    let y = format!("sha256-{}", check::hash(b"y"));
+    let append = |l: &mut Ledger, line: &str| {
+        l.add(0, line).unwrap();
+        l.settle();
+    };
+    let query = |l: &Ledger, cost| {
+        let (scanned, orders) = l.ranked_reuse("m", cost, 10);
+        (scanned, orders.map(|(_, id, _, _)| id.to_string()).collect::<Vec<_>>())
+    };
+    for line in [
+        "deposit p 10000",
+        "deposit m 100",
+        "deposit t 100",
+        &format!("offer src p 10 {x}"),
+        "prove src m 78",
+        &format!("offer z p 100 {y}"),
+        &format!("offer b p 120 m {y}"),
+        &format!("offer tail p 10 {x}"),
+    ] {
+        append(&mut ledger, line);
+    }
+    assert_eq!(query(&ledger, 3), (3, vec!["tail".into()]));
+    for line in
+        ["deposit t 10", &format!("offer a p 110 {y}"), &format!("offer c p 130 t {x}"), "cancel z p", "cancel b p"]
+    {
+        append(&mut ledger, line);
+    }
+    assert_eq!(ledger.skipped.get_mut().unwrap().as_ref().unwrap().count, 1);
+    assert_eq!(query(&ledger, 3), (2, vec!["tail".into()]));
+    append(&mut ledger, &format!("offer first p 150 {x}"));
+    assert_eq!(query(&ledger, 3), (3, vec!["first".into(), "tail".into()]));
+    append(&mut ledger, "reuse first m src");
+    assert_eq!(query(&ledger, 3), (2, vec!["tail".into()]));
+    append(&mut ledger, &format!("offer new p 5 {y}"));
+    append(&mut ledger, "prove new m 79");
+    assert!(ledger.skipped.get_mut().unwrap().is_none());
+    assert_eq!(query(&ledger, 3), (2, vec!["a".into(), "tail".into()]));
+}
+
+#[test]
+fn reuse_seek_keeps_longer_ids_and_stops_inside_an_old_range_when_the_heap_fills() {
+    use lines::Document;
+    let mut ledger = Ledger::default();
+    let x = format!("sha256-{}", check::hash(b"x"));
+    let y = format!("sha256-{}", check::hash(b"y"));
+    for line in [
+        "deposit p 5000",
+        "deposit m 100",
+        &format!("offer src p 10 {x}"),
+        "prove src m 78",
+        &format!("offer a p 200 {y}"),
+        &format!("offer b p 100 {y}"),
+        &format!("offer ba p 100 m {x}"),
+    ] {
+        ledger.add(0, line).unwrap();
+    }
+    ledger.settle();
+    for _ in 0..2 {
+        let (count, mut orders) = ledger.ranked_reuse("m", 3, 2);
+        assert_eq!(count, 3);
+        assert_eq!(orders.next().unwrap().1, "ba");
+    }
+    ledger.add(0, &format!("offer top p 300 {x}")).unwrap();
+    ledger.settle();
+    let (count, mut orders) = ledger.ranked_reuse("m", 3, 1);
+    assert_eq!(count, 2);
+    assert_eq!(orders.next().unwrap().1, "top");
+    ledger.add(0, &format!("offer inside p 150 {x}")).unwrap();
+    ledger.settle();
+    let (count, orders) = ledger.ranked_reuse("m", 3, 3);
+    assert_eq!(count, 5);
+    assert_eq!(orders.map(|(_, id, ..)| id).collect::<Vec<_>>(), ["top", "inside", "ba"]);
 }
