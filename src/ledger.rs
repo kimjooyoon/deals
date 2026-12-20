@@ -80,17 +80,17 @@ impl Phase {
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Claim {
+pub struct Claim<N = Name> {
     /// As long as it is only offered: the only one who can claim it, if that isn't anybody.
-    pub by: Name,
-    pub payer: Name,
+    pub by: N,
+    pub payer: N,
     /// The reward that was offered, or once it is paid, what was left of it.
     pub amount: u64,
     /// Free units received from the reward after fees, at payment time. Never a holding.
     pub paid_free: u32,
-    pub disputed_by: Name,
+    pub disputed_by: N,
     /// The last judge who said something of it, and whether they found it wrong and another one still has to agree.
-    pub judged_by: Name,
+    pub judged_by: N,
     pub is_doubted: bool,
     /// What is set aside for it now, by the payer, by the claimant, and by the one who disputes it.
     pub reward: Purse,
@@ -98,7 +98,7 @@ pub struct Claim {
     pub stake: Purse,
     /// What tells whether the right content came, if the ledger can see that by itself: `sha256-HASH`, the hash of the
     /// content, or `check-HASH`, that of a program.
-    pub proof: Name,
+    pub proof: N,
     pub phase: Phase,
     /// Where the line starts that gave the content, if there is one.
     pub content: Option<u64>,
@@ -106,6 +106,28 @@ pub struct Claim {
     pub offered: u64,
     /// The day on which its window started, or that of the judges, or on which it ended.
     pub since: u64,
+}
+
+impl Claim {
+    fn borrowed(&self) -> Claim<&str> {
+        Claim {
+            by: &self.by,
+            payer: &self.payer,
+            amount: self.amount,
+            paid_free: self.paid_free,
+            disputed_by: &self.disputed_by,
+            judged_by: &self.judged_by,
+            is_doubted: self.is_doubted,
+            reward: self.reward,
+            bond: self.bond,
+            stake: self.stake,
+            proof: &self.proof,
+            phase: self.phase,
+            content: self.content,
+            offered: self.offered,
+            since: self.since,
+        }
+    }
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -647,7 +669,7 @@ impl Ledger {
                     continue;
                 }
             }
-            let Some(c) = self.open.get(id) else { continue };
+            let Some(c) = self.open.view(id, Claim::borrowed).expect("same claim layout") else { continue };
             scanned += 1;
             let upper = c.amount - fee(c.amount);
             if upper <= floor {
@@ -657,11 +679,11 @@ impl Ledger {
             let source = if c.payer == who || earned <= floor || (exact && !c.proof.starts_with("sha256-")) {
                 None
             } else {
-                if last.as_ref().is_none_or(|(proof, _)| proof != c.proof) {
-                    if previous.as_ref().is_some_and(|(proof, _)| proof == c.proof) {
+                if last.as_ref().is_none_or(|(proof, _)| *proof != c.proof) {
+                    if previous.as_ref().is_some_and(|(proof, _)| *proof == c.proof) {
                         std::mem::swap(&mut previous, &mut last);
                     } else {
-                        let paid = self.paid_source(who, &c.proof);
+                        let paid = self.paid_source(who, c.proof);
                         previous = last.replace((c.proof, paid));
                     }
                 }
@@ -2648,4 +2670,35 @@ fn merged_proof_keys_keep_ties_and_seek_across_dictionary_gaps() {
             );
         }
     }
+}
+
+#[test]
+fn borrowed_claim_matches_every_field_before_and_after_packing() {
+    let mut open = Map::default();
+    let mut claim = Claim {
+        by: "판매자".repeat(40).into(),
+        payer: "구매자".repeat(40).into(),
+        amount: 123,
+        paid_free: 15,
+        disputed_by: "d".repeat(500).into(),
+        judged_by: "j".repeat(500).into(),
+        is_doubted: true,
+        reward: Purse { free: 1, earned: 2 },
+        bond: Purse { free: 3, earned: 4 },
+        stake: Purse { free: 5, earned: 6 },
+        proof: name!("sha256-{}", check::hash(b"x")),
+        phase: Phase::Disputed,
+        content: Some(u64::MAX),
+        offered: 12345,
+        since: 67890,
+    };
+    for i in 0..2 {
+        claim.amount += i;
+        open.insert("id".into(), claim.clone());
+        assert_eq!(open.view("id", Claim::borrowed).unwrap(), Some(claim.borrowed()));
+        open.parts();
+        assert_eq!(open.view("id", Claim::borrowed).unwrap(), Some(claim.borrowed()));
+    }
+    open.remove("id");
+    assert!(open.view("id", Claim::borrowed).unwrap().is_none());
 }
