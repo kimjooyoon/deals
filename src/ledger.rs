@@ -814,6 +814,7 @@ pub struct Ledger {
     // Immutable paid results only. Keep this local to the ledger and out of snapshots.
     recent_sources: std::sync::Mutex<Vec<Origin>>,
     demand_changes: VecDeque<DemandRun>,
+    demand_ids: VecDeque<Name>,
     demand_marker: std::sync::Mutex<Option<DemandMarker>>,
     exact_marker: std::sync::Mutex<Option<ExactMarker>>,
     exact_changes: VecDeque<ExactChange>,
@@ -851,6 +852,7 @@ pub struct Ledger {
 pub struct DemandMarker(std::sync::Arc<str>, isize, u64);
 
 const DEMAND_HISTORY: usize = 256;
+const DEMAND_IDS: usize = 64;
 
 /// A text or program offer entering or leaving one maker's demand scan.
 pub struct DemandChange {
@@ -964,6 +966,19 @@ impl Ledger {
         Some((delta, runs.flat_map(|(change, n)| std::iter::repeat_n(change, n as usize))))
     }
 
+    /// The last 64 demand edits retain IDs independently of compressed totals.
+    /// Never return a partial suffix if the caller missed an earlier edit.
+    pub fn demand_edits_since(
+        &self,
+        previous: &DemandMarker,
+        current: &DemandMarker,
+    ) -> Option<impl Iterator<Item = (&str, &DemandChange)>> {
+        let count = usize::try_from(current.2.checked_sub(previous.2)?).ok()?;
+        let start = self.demand_ids.len().checked_sub(count)?;
+        let (_, changes) = self.demand_changes_since(previous, current)?;
+        Some(self.demand_ids.range(start..).map(Name::as_str).zip(changes))
+    }
+
     /// Consecutive equal changes with their multiplicity. A marker can be
     /// inside the oldest requested run, so replay only its unread suffix.
     pub fn demand_runs_since(
@@ -1020,7 +1035,7 @@ impl Ledger {
         Some((current.1.checked_sub(previous.1)?, runs))
     }
 
-    fn demand_changed(&mut self, claim: &Claim, added: bool) {
+    fn demand_changed(&mut self, id: &Name, claim: &Claim, added: bool) {
         let slot = self.demand_marker.get_mut().unwrap();
         let Some(current) = slot else { return };
         let who = current.0.as_ref();
@@ -1042,6 +1057,10 @@ impl Ledger {
             return;
         }
         current.2 += 1;
+        if self.demand_ids.len() == DEMAND_IDS {
+            self.demand_ids.pop_front();
+        }
+        self.demand_ids.push_back(id.clone());
         let assigned = !claim.by.is_empty();
         let matches = |last: &DemandChange| {
             last.added == added
@@ -2715,7 +2734,7 @@ impl Ledger {
                 watch.record(&id, phase, claim.is_doubted);
             }
             if phase == Phase::Offered {
-                self.demand_changed(&claim, true);
+                self.demand_changed(&id, &claim, true);
                 self.exact_offer_changed(&claim, true);
                 self.offer_changed(&id, true);
                 self.inserted_offer(&id, &claim);
@@ -2762,7 +2781,7 @@ impl Ledger {
         let mut before = None;
         self.open.rows.update(id.clone(), |there| before = std::mem::replace(there, next));
         if let Some(old) = before.as_ref().filter(|c| c.phase == Phase::Offered) {
-            self.demand_changed(old, false);
+            self.demand_changed(&id, old, false);
             self.exact_offer_changed(old, false);
             // The remaining indexes only distinguish empty and nonempty proofs.
             self.open.release(old);
@@ -4249,6 +4268,31 @@ fn demand_tracks_skipped_proofs_and_invalidates_on_text_changes() {
     assert_eq!(l.demand_marker("other").skipped_since(&end), None);
     assert_eq!(l.demand_marker("m").skipped_since(&end), None);
     assert_eq!(Ledger::default().demand_marker("m").skipped_since(&end), None);
+}
+
+#[test]
+fn demand_ids_follow_compressed_runs_and_expire_as_a_unit() {
+    use lines::Document;
+    let mut l = Ledger::default();
+    let proof = format!("check-{}", check::hash(b"has x"));
+    l.add(0, "check 6861732078").unwrap();
+    l.add(0, "deposit p 10000").unwrap();
+    let start = l.demand_marker("m");
+    for i in 0..DEMAND_IDS {
+        l.add(0, &format!("offer j{i} p {} m {proof}", 10 + i % 2)).unwrap();
+    }
+    let mid = l.demand_marker("m");
+    let edits = l.demand_edits_since(&start, &mid).unwrap();
+    assert!(
+        edits
+            .map(|(id, c)| (id.to_owned(), c.reward.earned))
+            .eq((0..DEMAND_IDS).map(|i| (format!("j{i}"), 10 + (i % 2) as u64)))
+    );
+    l.add(0, "cancel j3 p").unwrap();
+    let end = l.demand_marker("m");
+    assert!(l.demand_edits_since(&start, &end).is_none());
+    assert!(l.demand_edits_since(&mid, &end).unwrap().map(|(id, c)| (id, c.added)).eq([("j3", false)]));
+    assert!(l.demand_edits_since(&mid, &l.demand_marker("other")).is_none());
 }
 
 #[test]
