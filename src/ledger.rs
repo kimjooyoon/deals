@@ -2593,7 +2593,13 @@ impl Ledger {
             if let Some(hash) = proof.strip_prefix("sha256-") {
                 return Some(hash == digest.get_or_insert_with(|| check::hash(text.as_bytes())).as_str());
             }
-            *checks.entry(proof.into()).or_insert_with(|| crate::rule::accept(&self.rules(proof)?, text).ok())
+            // Many offers share the same rule. Own its name only on the first lookup.
+            if let Some(result) = checks.get(proof) {
+                return *result;
+            }
+            let result = self.rules(proof).and_then(|rules| crate::rule::accept(&rules, text).ok());
+            checks.insert(proof.into(), result);
+            result
         })
     }
 

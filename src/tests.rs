@@ -1460,7 +1460,10 @@ fn draft_discovery_agrees_with_attempts_and_skips_programs() {
         assert_eq!(accepts(&program), None);
         assert!(l.attempt("top", &hex(content.as_bytes())).unwrap());
         for (_, id, c) in &jobs[1..] {
-            assert_eq!(accepts(&c.proof), Some(l.attempt(id, &hex(content.as_bytes())).unwrap()));
+            let expected = Some(l.attempt(id, &hex(content.as_bytes())).unwrap());
+            assert_eq!(accepts(&c.proof), expected);
+            assert_eq!(accepts(&program), None);
+            assert_eq!(accepts(&c.proof), expected);
         }
     }
     assert!(l.draft(&"a".repeat(PROOF_BYTES as usize)).is_ok());
