@@ -323,14 +323,20 @@ type WatchedPhase = Option<(Phase, bool)>;
 enum WatchPage {
     Same(WatchedPhase),
     Pair { states: [WatchedPhase; 2], bits: [u64; 2] },
+    // The second bit plane lives in the range, shared by all three-state pages.
+    Three { states: [WatchedPhase; 3], low: [u64; 2] },
+    Four { states: [WatchedPhase; 4], codes: Box<[u64; 4]> },
     Mixed(Box<[WatchedPhase; WATCH_PAGE]>),
     One { original: Box<WatchPage>, index: u8, next: (Phase, bool) },
     Dirty(Box<[WatchState; WATCH_PAGE]>),
 }
 
 impl WatchPage {
-    // Set one position without scanning the other rows while two states suffice.
-    fn push(&mut self, i: usize, state: WatchedPhase) {
+    // Only allocate the upper plane when a third state appears. Sparse edits
+    // can instead use one private four-entry palette until a dense rebuild.
+    fn push(&mut self, i: usize, state: WatchedPhase, high: &mut Vec<[u64; 2]>, shared_pages: Option<usize>) {
+        let page = i / WATCH_PAGE;
+        let i = i % WATCH_PAGE;
         let bit = 1 << (i % 64);
         match self {
             Self::Same(first) if *first == state => {}
@@ -341,33 +347,91 @@ impl WatchPage {
             }
             Self::Pair { states, bits } if states[0] == state => bits[i / 64] &= !bit,
             Self::Pair { states, bits } if states[1] == state => bits[i / 64] |= bit,
-            Self::Pair { .. } => {
-                let mut rows = Box::new(std::array::from_fn(|j| self.get(j)));
-                rows[i] = state;
-                *self = Self::Mixed(rows);
+            Self::Pair { states, bits } => {
+                if high.is_empty() {
+                    let Some(pages) = shared_pages else {
+                        let mut codes = Box::new([bits[0], bits[1], 0, 0]);
+                        codes[i / 64] &= !bit;
+                        codes[2 + i / 64] = bit;
+                        *self = Self::Four { states: [states[0], states[1], state, state], codes };
+                        return;
+                    };
+                    high.resize(pages, [0; 2]);
+                }
+                high[page] = [0; 2];
+                high[page][i / 64] = bit;
+                bits[i / 64] &= !bit;
+                *self = Self::Three { states: [states[0], states[1], state], low: *bits };
+            }
+            Self::Three { states, low } => {
+                let upper = &mut high[page][i / 64];
+                let lower = &mut low[i / 64];
+                if state == states[0] {
+                    *lower &= !bit;
+                    *upper &= !bit;
+                } else if state == states[1] {
+                    *lower |= bit;
+                    *upper &= !bit;
+                } else if state == states[2] {
+                    *lower &= !bit;
+                    *upper |= bit;
+                } else {
+                    *lower |= bit;
+                    *upper |= bit;
+                    *self = Self::Four {
+                        states: [states[0], states[1], states[2], state],
+                        codes: Box::new([low[0], low[1], high[page][0], high[page][1]]),
+                    };
+                }
+            }
+            Self::Four { states, codes } => {
+                let code = if let Some(code) = states.iter().position(|s| *s == state) {
+                    code
+                } else if states[2] == states[3] {
+                    states[3] = state;
+                    3
+                } else {
+                    let mut rows = Box::new(std::array::from_fn(|j| self.get(j, None)));
+                    rows[i] = state;
+                    *self = Self::Mixed(rows);
+                    return;
+                };
+                let word = i / 64;
+                codes[word] = (codes[word] & !bit) | if code & 1 != 0 { bit } else { 0 };
+                codes[word + 2] = (codes[word + 2] & !bit) | if code & 2 != 0 { bit } else { 0 };
             }
             Self::Mixed(rows) => rows[i] = state,
             Self::One { .. } | Self::Dirty(_) => unreachable!(),
         }
     }
 
-    fn get(&self, i: usize) -> WatchedPhase {
+    fn get(&self, i: usize, high: Option<&[u64; 2]>) -> WatchedPhase {
         match self {
             Self::Same(state) => *state,
             Self::Pair { states, bits } => states[((bits[i / 64] >> (i % 64)) & 1) as usize],
+            Self::Three { states, low } => {
+                let word = i / 64;
+                let bit = i % 64;
+                states[(((low[word] >> bit) & 1) | (((high.unwrap()[word] >> bit) & 1) << 1)) as usize]
+            }
+            Self::Four { states, codes } => {
+                let bit = |plane| (codes[i / 64 + plane] >> (i % 64)) & 1u64;
+                states[(bit(0) | bit(2) << 1) as usize]
+            }
             Self::Mixed(rows) => rows[i],
-            Self::One { original, .. } => original.get(i),
+            Self::One { original, .. } => original.get(i, high),
             Self::Dirty(rows) => rows[i].last,
         }
     }
 
-    fn record(&mut self, i: usize, phase: Phase, doubted: bool) -> bool {
+    fn record(&mut self, i: usize, phase: Phase, doubted: bool, high: Option<&[u64; 2]>) -> bool {
         let value = (phase, doubted);
         match self {
             Self::Dirty(rows) => rows[i].next = Some(value),
             Self::One { index, next, .. } if *index as usize == i => *next = value,
             Self::One { original, index, next } => {
-                let mut rows = Box::new(std::array::from_fn(|j| WatchState { last: original.get(j), next: None }));
+                let mut rows =
+                    Box::new(std::array::from_fn(|j| WatchState { last: original.get(j, high), next: None }));
                 rows[*index as usize].next = Some(*next);
                 rows[i].next = Some(value);
                 *self = Self::Dirty(rows);
@@ -389,10 +453,13 @@ struct WatchRange {
     digits: usize,
     first: i64,
     step: i64,
+    // Numeric rank to original position for a permutation of a dense interval.
+    positions: Box<[u16]>,
     // A lone changed page can sit anywhere before a full table is needed.
     offset: usize,
     base: WatchedPhase,
     pages: Vec<WatchPage>,
+    high: Vec<[u64; 2]>,
 }
 
 impl WatchRange {
@@ -407,16 +474,56 @@ impl WatchRange {
         if step == 0 || digits == 0 {
             return None;
         }
-        let range = Self { stem: stem.into(), digits, first, step, offset: 0, base: None, pages: Vec::new() };
-        for (i, id) in ids.iter().enumerate() {
-            if range.position(id)? != i {
+        let mut range = Self {
+            stem: stem.into(),
+            digits,
+            first,
+            step,
+            positions: Box::default(),
+            offset: 0,
+            base: None,
+            pages: Vec::new(),
+            high: Vec::new(),
+        };
+        if ids.iter().enumerate().all(|(i, id)| range.position(id) == Some(i)) {
+            return Some(Box::new(range));
+        }
+        // Bound allocation by input size even when suffixes are very far apart.
+        if ids.len() > u16::MAX as usize {
+            return None;
+        }
+        range.digits = ids.iter().map(|s| s.len()).min()?.checked_sub(stem.len())?;
+        if range.digits == 0 {
+            return None;
+        }
+        let mut low = first;
+        let mut high = first;
+        for id in ids {
+            let n = range.number(id)?;
+            low = low.min(n);
+            high = high.max(n);
+            if high - low >= ids.len() as i64 {
                 return None;
             }
         }
+        if high - low != ids.len() as i64 - 1 {
+            return None;
+        }
+        let mut positions = vec![u16::MAX; ids.len()];
+        for (i, id) in ids.iter().enumerate() {
+            let slot = &mut positions[(range.number(id)? - low) as usize];
+            if *slot != u16::MAX {
+                return None;
+            }
+            *slot = i as u16;
+        }
+        range.first = low;
+        range.step = 1;
+        range.positions = positions.into_boxed_slice();
         Some(Box::new(range))
     }
 
-    fn position(&self, id: &str) -> Option<usize> {
+    fn number(&self, id: &str) -> Option<i64> {
         let digits = id.strip_prefix(&self.stem)?;
         // No signs, shortened padding, or alternate spellings of the same number.
         if digits.len() < self.digits
@@ -425,7 +532,14 @@ impl WatchRange {
         {
             return None;
         }
-        let delta = digits.parse::<i64>().ok()? - self.first;
+        digits.parse().ok()
+    }
+
+    fn position(&self, id: &str) -> Option<usize> {
+        let delta = self.number(id)? - self.first;
+        if !self.positions.is_empty() {
+            return self.positions.get(usize::try_from(delta).ok()?).map(|&p| usize::from(p));
+        }
         if delta % self.step != 0 {
             return None;
         }
@@ -433,7 +547,7 @@ impl WatchRange {
     }
 
     // An entirely uniform watch needs no page table.
-    fn page(&mut self, i: usize, width: usize, sparse: bool) -> &mut WatchPage {
+    fn ensure_page(&mut self, i: usize, width: usize, sparse: bool) {
         let index = i / WATCH_PAGE;
         if self.pages.is_empty() && sparse {
             self.offset = index;
@@ -446,7 +560,6 @@ impl WatchRange {
             self.offset = 0;
             self.pages = pages;
         }
-        &mut self.pages[index - self.offset]
     }
 
     fn push(&mut self, i: usize, width: usize, state: WatchedPhase) {
@@ -456,11 +569,12 @@ impl WatchRange {
         if self.pages.is_empty() && state == self.base {
             return;
         }
-        let page = self.page(i, width, false);
+        self.ensure_page(i, width, false);
+        let page = &mut self.pages[i / WATCH_PAGE];
         if i.is_multiple_of(WATCH_PAGE) {
             *page = WatchPage::Same(state);
         } else {
-            page.push(i % WATCH_PAGE, state);
+            page.push(i, state, &mut self.high, Some(width.div_ceil(WATCH_PAGE)));
         }
     }
 }
@@ -550,9 +664,10 @@ impl PhaseWatch {
         let Some(id) = id.strip_prefix(&self.prefix) else { return };
         if let Some(range) = &mut self.range {
             let Some(i) = range.position(id).filter(|&i| i < self.width) else { return };
-            let page = range.page(i, self.width, true);
+            range.ensure_page(i, self.width, true);
+            let page = &mut range.pages[i / WATCH_PAGE - range.offset];
             // Queue a page once even when all its rows change before the poll.
-            if page.record(i % WATCH_PAGE, phase, doubted) {
+            if page.record(i % WATCH_PAGE, phase, doubted, range.high.get(i / WATCH_PAGE)) {
                 self.pending.push(i / WATCH_PAGE);
             }
             return;
@@ -655,9 +770,11 @@ impl Ledger {
             digits,
             first: first.into(),
             step: step.into(),
+            positions: Box::default(),
             offset: 0,
             base: None,
             pages: Vec::new(),
+            high: Vec::new(),
         };
         let mut hash = Sha256::new();
         hash.update(revision);
@@ -861,7 +978,9 @@ impl PhaseWatch {
         };
         let pending = std::mem::take(&mut self.pending);
         if let Some(range) = &mut self.range {
-            let dense = pending.len() >= range.pages.len().div_ceil(8);
+            let total = self.width.div_ceil(WATCH_PAGE);
+            let dense = pending.len() >= total.div_ceil(8);
+            let shared_pages = dense.then_some(total);
             for i in pending {
                 let start = i * WATCH_PAGE;
                 let len = (self.width - start).min(WATCH_PAGE);
@@ -870,9 +989,9 @@ impl PhaseWatch {
                     WatchPage::One { original, index, next } => {
                         *page = *original;
                         let offset = index as usize;
-                        let mut state = WatchState { last: page.get(offset), next: Some(next) };
+                        let mut state = WatchState { last: page.get(offset, range.high.get(i)), next: Some(next) };
                         apply(start + offset..start + offset + 1, &mut state);
-                        page.push(offset, state.last);
+                        page.push(start + offset, state.last, &mut range.high, shared_pages);
                         continue;
                     }
                     WatchPage::Dirty(rows) => rows,
@@ -884,17 +1003,18 @@ impl PhaseWatch {
                     if offset == 0 {
                         *page = WatchPage::Same(state.last);
                     } else {
-                        page.push(offset, state.last);
+                        page.push(start + offset, state.last, &mut range.high, shared_pages);
                     }
                 }
             }
             if dense
                 && let Some(WatchPage::Same(first)) = range.pages.first()
-                && (range.pages.len() == self.width.div_ceil(WATCH_PAGE) || *first == range.base)
+                && (range.pages.len() == total || *first == range.base)
                 && range.pages.iter().all(|p| matches!(p, WatchPage::Same(v) if v == first))
             {
                 range.base = *first;
                 range.pages = Vec::new();
+                range.high = Vec::new();
             }
         } else {
             for i in pending {
@@ -5559,4 +5679,101 @@ fn watch_bits_match_plain_slots_for_all_states_and_multiple_writes() {
         };
         assert_eq!(poll(&mut fast), poll(&mut plain), "round {round}");
     }
+}
+
+#[test]
+fn watch_pages_preserve_bit_boundaries_and_fifth_state() {
+    let mut page = WatchPage::Same(None);
+    let mut high = Vec::new();
+    let states = [
+        None,
+        Some((Phase::Offered, false)),
+        Some((Phase::Disputed, false)),
+        Some((Phase::Disputed, true)),
+        Some((Phase::Paid, false)),
+    ];
+    let mut expected = [None; WATCH_PAGE];
+    for n in 2..=5 {
+        for i in (0..WATCH_PAGE).map(|i| (i * 67) % WATCH_PAGE) {
+            expected[i] = states[i % n];
+            page.push(i, expected[i], &mut high, Some(1));
+            assert_eq!(std::array::from_fn(|j| page.get(j, high.first())), expected);
+        }
+        assert!(matches!(
+            (n, &page),
+            (2, WatchPage::Pair { .. })
+                | (3, WatchPage::Three { .. })
+                | (4, WatchPage::Four { .. })
+                | (5, WatchPage::Mixed(_))
+        ));
+    }
+}
+
+#[test]
+fn watch_permutations_map_growth_and_padding_without_aliases() {
+    for (first, width) in [(77, 2), (1, 5), (i64::MAX - 256, 1)] {
+        let names: Vec<_> = (0..257).map(|i| format!("일-{:0width$}", first + (i * 97) % 257)).collect();
+        let mut keys: Vec<_> = names.iter().map(String::as_str).collect();
+        let range = WatchRange::detect(&keys).unwrap();
+        assert_eq!(range.positions.len(), keys.len());
+        for (i, key) in keys.iter().enumerate() {
+            assert_eq!(range.position(key), Some(i));
+        }
+        for id in [
+            "일-000001",
+            "일-00000",
+            "일-9223372036854775808",
+            "일-+77",
+            "일-9x",
+            "일-１２",
+            "일-077",
+            "일-334",
+            "일-76",
+        ] {
+            assert_eq!(range.position(id), keys.iter().position(|x| *x == id));
+        }
+        for bad in [keys[0], "일--1", "일-9223372036854775808", "일-00000000000002", "일-1x", "일-"] {
+            keys[100] = bad;
+            assert!(WatchRange::detect(&keys).is_none());
+        }
+    }
+}
+
+#[test]
+fn watch_permutations_preserve_input_positions_across_repeats_and_cancellations() {
+    use lines::Document;
+    let mut ledger = Ledger::default();
+    ledger.add(0, "deposit p 100000").unwrap();
+    let names: Vec<_> = (0..513).map(|i| format!("{:04}", (i * 121) % 513)).collect();
+    let keys: Vec<_> = names.iter().map(String::as_str).collect();
+    let mut labels = Vec::new();
+    let (mut token, _) = ledger.watch_repeated_phases("k7", &keys, "a", 3, Some(&mut labels)).unwrap();
+    let positions = [0, 1, 63, 64, 127, 128, 255, 256, 511, 512];
+    let expected: Vec<_> = (0..3).flat_map(|k| positions.map(|i| i + k * keys.len())).collect();
+    for (cmd, phase) in [("offer", "offered"), ("cancel", "cancelled")] {
+        for i in positions.into_iter().rev() {
+            let reward = if cmd == "offer" { " 10" } else { "" };
+            ledger.add(0, &format!("{cmd} k7{} p{reward}", keys[i])).unwrap();
+        }
+        assert!(ledger.phase_changes("stale", "x").is_none());
+        let (new, delta) = ledger.phase_changes(&token, phase).unwrap();
+        assert_eq!(delta[phase], expected);
+        assert_eq!(ledger.phase_counts(&new, "again").unwrap().1[phase], expected.len());
+        token = new;
+    }
+}
+
+#[test]
+fn watch_sparse_third_state_does_not_allocate_a_full_plane() {
+    let mut page = WatchPage::Same(None);
+    let mut high = Vec::new();
+    let mut expected = [None; WATCH_PAGE];
+    for (i, p) in
+        [(63, Phase::Offered), (127, Phase::Cancelled), (127, Phase::Open), (64, Phase::Cancelled), (63, Phase::Paid)]
+    {
+        expected[i] = Some((p, false));
+        page.push(i, expected[i], &mut high, None);
+        assert_eq!(std::array::from_fn(|j| page.get(j, None)), expected);
+    }
+    assert!(high.is_empty());
 }
