@@ -1376,6 +1376,15 @@ fn initial_lists_match_incremental_updates_across_settlement() {
             let rule = if i % 2 == 0 { format!(" {proof}") } else { String::new() };
             put(&format!("offer j{i} payer {}{maker}{rule}", 10 + i % 7));
         }
+        let duplicate = "offer j1 payer 99";
+        assert!(batch.add(0, duplicate).unwrap_err().contains("already"));
+        batch.parts();
+        assert!(batch.add(0, duplicate).unwrap_err().contains("already"));
+        batch.add(0, "offer z payer 20").unwrap();
+        add(&mut each, "offer z payer 20").unwrap();
+        batch.parts();
+        assert_eq!(batch.claims(), each.claims());
+        assert_eq!(has(&batch, "payer"), has(&each, "payer"));
         batch.settle();
         for line in [
             "cancel j1 payer",

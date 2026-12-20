@@ -910,6 +910,12 @@ impl Ledger {
         state.checks.extend(change.check);
         state.day += u64::from(change.day);
         if let Some((id, claim)) = change.claim {
+            // New offers have passed the duplicate check, have no deadline in the
+            // due list and will be indexed together at the end of the initial load.
+            if self.rebuild && claim.phase == Phase::Offered {
+                self.open.insert(id, claim);
+                return;
+            }
             let is_undecided = |claim: &Claim| {
                 matches!(claim.phase, Phase::Disputed | Phase::Lapsed) && claim.disputed_by == claim.payer
             };
