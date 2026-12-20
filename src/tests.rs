@@ -2020,3 +2020,64 @@ fn staged_payments_keep_full_receipts_and_dont_count_expired_rewards() {
     assert_eq!(l.usage("p"), json!({"payer":"p","day":WINDOW,"paid_jobs":1,"gross_rewards":21,"last_paid_day":WINDOW}));
     assert_eq!(ask(&l, "audit", "")["adds_up"], true);
 }
+
+#[test]
+fn appends_over_settled_offers_preserve_old_deadlines_and_proof_orders() {
+    for pack in [false, true] {
+        let (mut batch, mut each) = (ledger(), ledger());
+        for line in [
+            "deposit p 100000",
+            "deposit m 10000",
+            "deposit d 10000",
+            "offer old p 20",
+            "claim old m",
+            "offer drop p 10",
+            "offer keep p 10",
+            "offer prior p 10",
+            "claim prior m",
+            "dispute prior d",
+        ] {
+            add(&mut batch, line).unwrap();
+            add(&mut each, line).unwrap();
+        }
+        drop(batch.parts());
+        let put = |a: &mut Ledger, b: &mut Ledger, line: &str| {
+            a.add(0, line).unwrap();
+            add(b, line).unwrap();
+        };
+        let proof = sha(b"x");
+        for i in 0..2048 {
+            let suffix = match i % 3 {
+                0 => format!(" sha256-{proof}"),
+                1 => format!(" m sha256-{proof}"),
+                _ => String::new(),
+            };
+            put(&mut batch, &mut each, &format!("offer job{i} p 10{suffix}"));
+        }
+        if pack {
+            drop(batch.parts());
+        }
+        for line in [
+            "cancel drop p",
+            "prove job0 m 78",
+            "reuse job1 m job0",
+            "claim job2 m",
+            "dispute job2 d",
+            "offer late p 10 m",
+        ] {
+            put(&mut batch, &mut each, line);
+        }
+        for _ in 0..WINDOW {
+            put(&mut batch, &mut each, "day");
+        }
+        batch.settle();
+        for list in
+            ["of p", "of m", "mine p", "offers", "proof", "verify m", "work", "for m", "disputes", "in d", "due"]
+        {
+            assert!(batch.list(list, "").eq(each.list(list, "")), "{pack} {list}");
+        }
+        assert_eq!(batch.claims(), each.claims());
+        assert_eq!(all(batch.places()), all(each.places()));
+        assert_eq!(batch.find("old").unwrap().phase, Phase::Paid);
+    }
+}

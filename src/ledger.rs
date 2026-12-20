@@ -1126,6 +1126,17 @@ impl Ledger {
         };
         Change { moves, claim: Some((id.into(), claim)), ..Change::default() }
     }
+
+    // Each indexed open claim has at least one "of" row. When changes
+    // cover that many rows, at most two open claims per change remain.
+    // Check at packing and read boundaries, not on every event.
+    fn prepare_lists(&mut self) {
+        let n = self.changed.len();
+        if n >= 1024 && self.lists.prefix_len("of ", n + 1) <= n {
+            self.changed = HashMap::new();
+            self.rebuild = true;
+        }
+    }
 }
 
 impl lines::Document for Ledger {
@@ -1144,6 +1155,7 @@ impl lines::Document for Ledger {
     }
 
     fn settle(&mut self) {
+        self.prepare_lists();
         if std::mem::take(&mut self.rebuild) {
             // An unassigned offer appears under its payer, deadline, price and kind.
             self.lists = Map::build_set(self.open.prefix_len("", usize::MAX) * 4, |add| {
@@ -1164,6 +1176,7 @@ impl lines::Document for Ledger {
     }
 
     fn parts(&mut self) -> Vec<&mut dyn Part> {
+        self.prepare_lists();
         let mut parts = self.over.parts();
         parts.extend(self.people.parts());
         parts.extend(self.purchases.parts());
@@ -1874,5 +1887,28 @@ fn exact_search_never_hides_program_matches_from_a_later_general_search() {
     for _ in 0..2 {
         assert_eq!(ledger.ranked_exact("m", 0, 1).1.next().unwrap().1, "low");
         assert_eq!(ledger.ranked_reuse("m", 0, 1).1.next().unwrap().1, "high");
+    }
+}
+
+#[test]
+fn large_appends_switch_only_when_the_old_index_is_small_enough() {
+    use lines::Document;
+    for (old, added, bulk) in [(1, 1023, false), (1, 1024, true), (1024, 1024, true), (1025, 1024, false)] {
+        let mut l = Ledger::default();
+        l.add(0, "deposit p 100000").unwrap();
+        for i in 0..old {
+            l.add(0, &format!("offer old{i} p 10")).unwrap();
+        }
+        l.settle();
+        drop(l.parts());
+        for i in 0..added {
+            l.add(0, &format!("offer new{i} p 10")).unwrap();
+        }
+        drop(l.parts());
+        assert_eq!(l.rebuild, bulk, "{old} existing, {added} new");
+        assert_eq!(l.changed.is_empty(), bulk);
+        l.settle();
+        assert_eq!(l.list("of p", "").count(), old + added);
+        assert_eq!(l.list("offers", "").count(), old + added);
     }
 }
