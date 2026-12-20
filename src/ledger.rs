@@ -524,8 +524,15 @@ struct WatchRange {
     digits: usize,
     first: i64,
     step: i64,
-    // Numeric rank to original position for a permutation of a dense interval.
-    positions: Box<[u16]>,
+    index: DecimalIndex,
+}
+
+enum DecimalIndex {
+    Direct,
+    // Numeric rank to original input position.
+    Permutation(Box<[u16]>),
+    // Strictly increasing, so each number also determines its original position.
+    Sparse(Box<[u32]>),
 }
 
 // Decimal progressions already identify the input position. For packed
@@ -619,13 +626,15 @@ struct WatchPages {
 
 impl WatchRange {
     fn rank(&self, i: usize, inverse: &mut Vec<u16>) -> usize {
-        if self.positions.is_empty() {
-            return i;
-        }
+        let positions = match &self.index {
+            DecimalIndex::Direct => return i,
+            DecimalIndex::Sparse(values) => return (values[i] - values[0]) as usize,
+            DecimalIndex::Permutation(positions) => positions,
+        };
         // Share the temporary inverse across phases of one permuted watch.
         if inverse.is_empty() {
-            inverse.resize(self.positions.len(), 0);
-            for (rank, &position) in self.positions.iter().enumerate() {
+            inverse.resize(positions.len(), 0);
+            for (rank, &position) in positions.iter().enumerate() {
                 inverse[position as usize] = rank as u16;
             }
         }
@@ -651,7 +660,7 @@ impl WatchRange {
             return None;
         }
         let mut range =
-            Self { stem: stem.into(), suffix: suffix.into(), digits, first, step, positions: Box::default() };
+            Self { stem: stem.into(), suffix: suffix.into(), digits, first, step, index: DecimalIndex::Direct };
         if ids.iter().enumerate().all(|(i, id)| range.position(id) == Some(i)) {
             return Some(range);
         }
@@ -686,7 +695,7 @@ impl WatchRange {
         }
         range.first = low;
         range.step = 1;
-        range.positions = positions.into_boxed_slice();
+        range.index = DecimalIndex::Permutation(positions.into_boxed_slice());
         Some(range)
     }
 
@@ -704,9 +713,14 @@ impl WatchRange {
     }
 
     fn position(&self, id: &str) -> Option<usize> {
-        let delta = self.number(id)? - self.first;
-        if !self.positions.is_empty() {
-            return self.positions.get(usize::try_from(delta).ok()?).map(|&p| usize::from(p));
+        let number = self.number(id)?;
+        let delta = number - self.first;
+        match &self.index {
+            DecimalIndex::Direct => {}
+            DecimalIndex::Sparse(values) => return values.binary_search(&u32::try_from(number).ok()?).ok(),
+            DecimalIndex::Permutation(positions) => {
+                return positions.get(usize::try_from(delta).ok()?).map(|&p| usize::from(p));
+            }
         }
         if delta % self.step != 0 {
             return None;
@@ -923,29 +937,76 @@ impl Ledger {
         numbers: std::iter::StepBy<std::ops::Range<u32>>,
         revision: &str,
         repeat: usize,
-        mut emit: impl FnMut(Option<&'static str>),
+        emit: impl FnMut(Option<&'static str>),
     ) -> Option<(String, BTreeMap<&'static str, usize>)> {
-        use sha2::{Digest, Sha256};
-        use std::fmt::Write;
         let width = numbers.len();
-        if width == 0 || repeat == 0 || repeat > 32768 / width || !(1..=9).contains(&digits) {
-            return None;
-        }
-        let mut values = numbers.clone();
+        let mut values = numbers;
         let first = values.next()?;
         let step = values.next().map_or(1, |n| n - first);
-        let last = numbers.clone().next_back()?;
-        if last > 999_999_999 || prefix.len() + digits.max(last.to_string().len()) > lines::events::LONG_NAME {
-            return None;
-        }
         let seq = WatchRange {
             stem: String::new(),
             suffix: String::new(),
             digits,
             first: first.into(),
             step: step.into(),
-            positions: Box::default(),
+            index: DecimalIndex::Direct,
         };
+        self.watch_decimal(prefix, seq, width, revision, repeat, emit)
+    }
+
+    /// Watch strictly increasing numbers with arbitrary gaps. Keep four bytes per
+    /// number, or just a stride when the numbers form an arithmetic progression.
+    pub fn watch_sparse_phases(
+        &self,
+        prefix: &str,
+        digits: usize,
+        values: Vec<u32>,
+        revision: &str,
+        repeat: usize,
+        emit: impl FnMut(Option<&'static str>),
+    ) -> Option<(String, BTreeMap<&'static str, usize>)> {
+        let width = values.len();
+        if width > 32768 || !values.windows(2).all(|p| p[0] < p[1]) {
+            return None;
+        }
+        let first = *values.first()?;
+        let mut step = values.get(1).map_or(1, |n| n - first);
+        let index = if values.windows(2).all(|p| p[1] - p[0] == step) {
+            DecimalIndex::Direct
+        } else {
+            step = 1;
+            DecimalIndex::Sparse(values.into_boxed_slice())
+        };
+        let seq = WatchRange {
+            stem: String::new(),
+            suffix: String::new(),
+            digits,
+            first: first.into(),
+            step: step.into(),
+            index,
+        };
+        self.watch_decimal(prefix, seq, width, revision, repeat, emit)
+    }
+
+    fn watch_decimal(
+        &self,
+        prefix: &str,
+        seq: WatchRange,
+        width: usize,
+        revision: &str,
+        repeat: usize,
+        mut emit: impl FnMut(Option<&'static str>),
+    ) -> Option<(String, BTreeMap<&'static str, usize>)> {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write;
+        let digits = seq.digits;
+        if width == 0 || repeat == 0 || repeat > 32768 / width || !(1..=9).contains(&digits) {
+            return None;
+        }
+        let last = seq.first + seq.step * seq.rank(width - 1, &mut Vec::new()) as i64;
+        if last > 999_999_999 || prefix.len() + digits.max(last.to_string().len()) > lines::events::LONG_NAME {
+            return None;
+        }
         let mut range = WatchPages::new(WatchKeys::Decimal(seq), width);
         let mut hash = Sha256::new();
         hash.update(revision);
@@ -954,7 +1015,12 @@ impl Ledger {
         let mut read = self.claim_views();
         let mut active = false;
         for copy in 0..repeat {
-            for (i, n) in numbers.clone().enumerate() {
+            for i in 0..width {
+                let WatchKeys::Decimal(seq) = &range.keys else { unreachable!() };
+                let n = match &seq.index {
+                    DecimalIndex::Sparse(values) => values[i] as i64,
+                    _ => seq.first + seq.step * i as i64,
+                };
                 id.truncate(prefix.len());
                 write!(id, "{n:0digits$}").unwrap();
                 hash.update((id.len() as u64).to_le_bytes());
@@ -6069,7 +6135,7 @@ fn watch_permutations_map_growth_and_padding_without_aliases() {
         let names: Vec<_> = (0..257).map(|i| format!("일-{:0width$}", first + (i * 97) % 257)).collect();
         let mut keys: Vec<_> = names.iter().map(String::as_str).collect();
         let range = WatchRange::detect(&keys).unwrap();
-        assert_eq!(range.positions.len(), keys.len());
+        assert!(matches!(&range.index,DecimalIndex::Permutation(p) if p.len()==keys.len()));
         for (i, key) in keys.iter().enumerate() {
             assert_eq!(range.position(key), Some(i));
         }
@@ -6446,5 +6512,38 @@ fn watch_packed_id_groups_recover_original_names_for_permutations_and_literals()
             assert_eq!(ids.into_iter().collect::<BTreeSet<_>>(), expected[label]);
         }
         assert!(ledger.phase_id_delta(&result.watch, "n", false).unwrap().changes.is_empty());
+    }
+}
+
+#[test]
+fn watch_sparse_numbers_preserve_tokens_positions_and_packed_ranks() {
+    use lines::Document;
+    for values in [vec![8, 10, 12], vec![8, 11, 200, 999999999], (0..32768).map(|i| i * 2 + i % 2).collect()] {
+        let mut ledger = Ledger::default();
+        ledger.add(0, "deposit p 5000").unwrap();
+        let copies = 32768 / values.len();
+        let names: Vec<_> = values.iter().map(|i| format!("집-{i:02}")).collect();
+        let keys: Vec<_> = names.iter().map(String::as_str).collect();
+        let expected = ledger.watch_repeated_phases("", &keys, "r", copies, None).unwrap();
+        let mut baseline = Vec::new();
+        let actual = ledger.watch_sparse_phases("집-", 2, values.clone(), "r", copies, |x| baseline.push(x)).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(baseline, vec![None; keys.len()]);
+        for bad in [vec![], vec![1, 1], vec![2, 1], vec![0, 1000000000]] {
+            assert!(ledger.watch_sparse_phases("집-", 2, bad, "r", 1, |_| panic!()).is_none());
+        }
+        ledger.add(0, "offer 집-09 p 10").unwrap();
+        ledger.add(0, &format!("offer {} p 10", keys[1])).unwrap();
+        ledger.add(0, &format!("offer {} p 10", keys.last().unwrap())).unwrap();
+        let delta = ledger.packed_phase_ids(&actual.0, "s", true).unwrap();
+        assert_eq!(delta.counts.unwrap()["offered"], 2 * copies);
+        let PhaseIds::Numbers { first, step, ranks, .. } = &delta.changes["offered"] else { panic!() };
+        assert_eq!(
+            ranks.iter().map(|i| first.parse::<i64>().unwrap() + step * (*i as i64)).collect::<Vec<_>>(),
+            [values[1] as i64, *values.last().unwrap() as i64]
+        );
+        ledger.add(0, &format!("cancel {} p", keys[1])).unwrap();
+        let (_, changes) = ledger.phase_changes(&delta.watch, "t").unwrap();
+        assert_eq!(changes["cancelled"], (0..copies).map(|i| i * keys.len() + 1).collect::<Vec<_>>());
     }
 }
