@@ -817,9 +817,15 @@ impl lines::Document for Ledger {
 
     fn settle(&mut self) {
         if std::mem::take(&mut self.rebuild) {
-            self.lists = Map::from_keys(
-                self.open.from("").flat_map(|(id, claim)| claim.due(id).into_iter().chain(claim.lists(id))),
-            );
+            // An unassigned offer appears under its payer, deadline, price and kind.
+            self.lists = Map::build_set(self.open.prefix_len("", usize::MAX) * 4, |add| {
+                for (id, claim) in self.open.from("") {
+                    if let Some(due) = claim.due(id) {
+                        add(format_args!("{due}"));
+                    }
+                    claim.each_list(id, add);
+                }
+            });
             return;
         }
         for (id, before) in std::mem::take(&mut self.changed) {
@@ -1024,37 +1030,43 @@ impl Claim {
     /// The other lists that an open claim is in, with its place in each: first what it is sorted by, and then its name. So a
     /// question reads only the claims that it is about.
     fn lists(&self, id: &str) -> Vec<Name> {
+        let mut lists = Vec::with_capacity(5);
+        self.each_list(id, &mut |key| lists.push(name!("{key}")));
+        lists
+    }
+
+    fn each_list(&self, id: &str, add: &mut dyn FnMut(std::fmt::Arguments<'_>)) {
         // (who pays may be the one who disputes it; that is the same list)
         let people = self.people().into_iter().filter(|who| !who.is_empty());
-        let mut lists = Vec::with_capacity(5);
-        lists.extend(people.map(|who| name!("of {who} {id}")));
+        for who in people {
+            add(format_args!("of {who} {id}"));
+        }
         match self.phase {
             Phase::Offered => {
                 let day = self.since + if self.by.is_empty() { WINDOW } else { 1 };
-                lists.push(name!("mine {} {day:010} {id}", self.payer));
+                add(format_args!("mine {} {day:010} {id}", self.payer));
                 let dear = dear(self.amount);
-                lists.push(name!("offers {dear} {id}"));
-                lists.push(match (&*self.by, &*self.proof) {
-                    ("", "") => name!("work {dear} {id}"),
-                    ("", _) => name!("proof {dear} {id}"),
-                    (by, "") => name!("for {by} {dear} {id}"),
-                    (by, _) => name!("verify {by} {dear} {id}"),
-                });
+                add(format_args!("offers {dear} {id}"));
+                match (&*self.by, &*self.proof) {
+                    ("", "") => add(format_args!("work {dear} {id}")),
+                    ("", _) => add(format_args!("proof {dear} {id}")),
+                    (by, "") => add(format_args!("for {by} {dear} {id}")),
+                    (by, _) => add(format_args!("verify {by} {dear} {id}")),
+                }
             }
-            Phase::Open => lists.push(name!("mine {} 0000000000 {id}", self.payer)),
+            Phase::Open => add(format_args!("mine {} 0000000000 {id}", self.payer)),
             Phase::Disputed => {
                 let due = Ledger::due(self);
-                lists.push(name!("disputes {due:010} {id}"));
+                add(format_args!("disputes {due:010} {id}"));
                 if self.disputed_by != self.payer {
-                    lists.push(name!("mine {} 0000000000 {id}", self.payer));
+                    add(format_args!("mine {} 0000000000 {id}", self.payer));
                 }
                 for who in BTreeSet::from(self.people()) {
-                    lists.push(name!("in {who} {due:010} {id}"));
+                    add(format_args!("in {who} {due:010} {id}"));
                 }
             }
             _ => {}
         }
-        lists
     }
 }
 
@@ -1072,8 +1084,8 @@ fn merge<T>(
 }
 
 /// Sorts large amounts before small ones. (No amount is larger than 1000000000.)
-fn dear(amount: u64) -> String {
-    format!("{:010}", 9_999_999_999 - amount.min(9_999_999_999))
+fn dear(amount: u64) -> Name {
+    name!("{:010}", 9_999_999_999 - amount.min(9_999_999_999))
 }
 
 /// The name up to its first dot.
