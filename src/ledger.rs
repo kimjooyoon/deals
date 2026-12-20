@@ -375,22 +375,26 @@ impl ListIds {
         Some(name!("{}{rest}", char::from_u32(tag).unwrap()))
     }
 
-    fn decode<'a>(&'a self, id: &'a str) -> std::borrow::Cow<'a, str> {
+    fn pieces<'a>(&'a self, id: &'a str) -> (&'a str, &'a str) {
         if !self.ranges.is_empty() {
             let rank = id.as_bytes()[..4].iter().fold(0usize, |n, &b| n * 64 + (b - b'!') as usize);
-            return if rank % 2 == 0 {
-                id[4..].into()
-            } else {
-                std::str::from_utf8(self.key(self.ranges[rank / 2])).unwrap().into()
-            };
+            return (
+                "",
+                if rank % 2 == 0 { &id[4..] } else { std::str::from_utf8(self.key(self.ranges[rank / 2])).unwrap() },
+            );
         }
         if self.dictionary.prefixes.is_empty() {
-            return id.into();
+            return ("", id);
         }
         let mut chars = id.chars();
         let tag = chars.next().unwrap() as usize - '!' as usize;
         let rest = chars.as_str();
-        if tag % 2 == 1 { format!("{}{rest}", self.dictionary.prefixes[tag / 2]).into() } else { rest.into() }
+        (if tag % 2 == 1 { &self.dictionary.prefixes[tag / 2] } else { "" }, rest)
+    }
+
+    fn decode<'a>(&'a self, id: &'a str) -> std::borrow::Cow<'a, str> {
+        let (prefix, rest) = self.pieces(id);
+        if prefix.is_empty() { rest.into() } else { format!("{prefix}{rest}").into() }
     }
 
     fn seek(&self, key: &mut String) {
@@ -556,7 +560,7 @@ impl Ledger {
         exact: bool,
     ) -> (usize, impl ExactSizeIterator<Item = (Name, Name, u64, bool)> + use<>) {
         let (scanned, best) = self.select_values(who, cost, limit, exact, |index, source, id, assigned| {
-            (index, source.clone(), id, assigned)
+            (index, source.clone(), Name::from(id), assigned)
         });
         (
             scanned,
@@ -577,7 +581,7 @@ impl Ledger {
         cost: u64,
         limit: usize,
         exact: bool,
-        keep: impl Fn(usize, &Name, Name, bool) -> T,
+        keep: impl Fn(usize, &Name, &str, bool) -> T,
     ) -> (usize, Vec<(std::cmp::Reverse<u64>, T)>) {
         use std::cmp::Reverse;
         use std::collections::BinaryHeap;
@@ -609,12 +613,29 @@ impl Ledger {
         let mut scanned = 0;
         let mut seek = range.count > 0;
         let mut record = !seek;
-        let mut candidates = self.proof_candidates(who, "");
-        while let Some((place, id, c)) = candidates.next() {
+        // Both lists share the same order-preserving ID dictionary. Merge their borrowed
+        // keys before expanding IDs, and keep only the endpoints of a skipped run.
+        let assigned = format!("verify {who}");
+        let keys = |from: &str| merge(self.list_keys(&assigned, from), self.list_keys("proof", from), |a, b| a <= b);
+        let mut candidates = keys("");
+        let mut expanded = String::new();
+        let mut through = None;
+        while let Some(key) = candidates.next() {
             if limit == 0 {
                 break;
             }
-            if seek && place >= range.first {
+            let (price, raw) = key.split_once(' ').unwrap();
+            let (prefix, rest) = self.ids.pieces(raw);
+            let id = if prefix.is_empty() {
+                rest
+            } else {
+                expanded.clear();
+                expanded.reserve(prefix.len() + rest.len());
+                expanded.push_str(prefix);
+                expanded.push_str(rest);
+                expanded.as_str()
+            };
+            if seek && (price, id) >= range.first.split_once(' ').unwrap() {
                 seek = false;
                 // A newly filled heap can stop inside the run. In that case read
                 // it normally so the logical scan count stays exact.
@@ -622,10 +643,11 @@ impl Ledger {
                     scanned += range.count;
                     // NUL is the smallest suffix, so even longer IDs with the
                     // same prefix are included in the next seek.
-                    candidates = self.proof_candidates(who, &name!("{}\0", range.through));
+                    candidates = keys(&name!("{}\0", range.through));
                     continue;
                 }
             }
+            let Some(c) = self.open.get(id) else { continue };
             scanned += 1;
             let upper = c.amount - fee(c.amount);
             if upper <= floor {
@@ -648,9 +670,9 @@ impl Ledger {
             let Some(source) = source else {
                 if record {
                     if range.count == 0 {
-                        range.first = place.clone();
+                        range.first = name!("{price} {id}");
                     }
-                    range.through = place;
+                    through = Some((price, raw));
                     range.count += 1;
                     range.costs.end = upper;
                     if c.payer != who && earned <= floor {
@@ -678,6 +700,9 @@ impl Ledger {
                 let (Reverse(minimum), ..) = heap.peek().unwrap();
                 floor = *minimum;
             }
+        }
+        if let Some((price, raw)) = through {
+            range.through = name!("{price} {}", self.ids.decode(raw));
         }
         *self.skipped.lock().unwrap() = Some(range);
         if !heap.is_empty() {
@@ -911,24 +936,22 @@ impl Ledger {
         self.positions("offers", from)
     }
 
-    fn positions<'a>(&'a self, list: &str, from: &str) -> impl Iterator<Item = (Name, Name)> + use<'a> {
+    fn list_keys<'a>(&'a self, list: &str, from: &str) -> impl Iterator<Item = &'a str> + use<'a> {
         debug_assert!(
             list == "due" || (!self.rebuild && self.changed.is_empty()),
             "the lists are behind: settle first"
         );
         let list = format!("{list} ");
-        let start = list.len();
         let mut seek = format!("{list}{from}");
         self.ids.seek(&mut seek);
-        let there = self.lists.from(&seek).take_while(move |(key, ())| key.starts_with(&list));
-        there.filter_map(move |(key, ())| {
+        self.lists.from(&seek).map_while(move |(key, ())| key.strip_prefix(&list)).fuse()
+    }
+
+    fn positions<'a>(&'a self, list: &str, from: &str) -> impl Iterator<Item = (Name, Name)> + use<'a> {
+        self.list_keys(list, from).filter_map(move |key| {
             let raw = key.rsplit(' ').next()?;
             let id: Name = self.ids.decode(raw).into();
-            let place = if self.ids.plain() {
-                key[start..].into()
-            } else {
-                name!("{}{id}", &key[start..key.len() - raw.len()])
-            };
+            let place = if self.ids.plain() { key.into() } else { name!("{}{id}", &key[..key.len() - raw.len()]) };
             Some((place, id))
         })
     }
@@ -2580,6 +2603,49 @@ fn ranked_proofs_match_a_full_sort_before_and_after_displacements() {
             let (again, orders) = ledger.ranked_reuse("m", cost, limit);
             assert_eq!(scanned, again);
             assert_eq!(orders.collect::<Vec<_>>(), expected);
+        }
+    }
+}
+
+#[test]
+fn merged_proof_keys_keep_ties_and_seek_across_dictionary_gaps() {
+    use lines::Document;
+    let hit = format!("sha256-{}", check::hash(b"x"));
+    let miss = format!("sha256-{}", check::hash(b"y"));
+    for shared in [false, true] {
+        let mut ledger = Ledger::default();
+        for line in ["deposit p 100000", "deposit m 100", &format!("offer src p 10 {hit}"), "prove src m 78"] {
+            ledger.add(0, line).unwrap();
+        }
+        let id = |i| {
+            if shared { format!("공유주문-긴이름-{i:04}") } else { format!("{i:04}-independent-order-name") }
+        };
+        for i in 0..1024 {
+            let by = if i % 2 == 0 { " m" } else { "" };
+            let proof = if i % 7 == 6 { &hit } else { &miss };
+            ledger.add(0, &format!("offer {} p 20{by} {proof}", id(i))).unwrap();
+        }
+        ledger.settle();
+        assert_eq!(ledger.ids.ranges.is_empty(), shared);
+        assert!(!ledger.ids.plain());
+        drop(ledger.parts());
+        for extra in ["a".to_owned(), format!("{}a", id(5)), "후속".to_owned()] {
+            ledger.add(0, &format!("offer {extra} p 20 m {hit}")).unwrap();
+        }
+        ledger.settle();
+        let expected: Vec<_> = ledger
+            .proof_candidates("m", "")
+            .enumerate()
+            .filter_map(|(i, (_, id, c))| (c.proof == hit).then_some((i, id, !c.by.is_empty())))
+            .collect();
+        for limit in [512, 1, 2, 7, 64, 512] {
+            let (scanned, orders) = ledger.ranked_exact("m", 0, limit);
+            assert_eq!(scanned, expected.get(limit - 1).map_or(1027, |(i, ..)| (i + 2).min(1027)));
+            assert!(
+                orders
+                    .map(|(_, id, _, by)| (id, by))
+                    .eq(expected.iter().take(limit).map(|(_, id, by)| (id.clone(), *by)))
+            );
         }
     }
 }
