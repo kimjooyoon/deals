@@ -6,6 +6,7 @@
 //! Every event only moves tokens from one place to another, so that none appear or vanish.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::{BuildHasher, RandomState};
 
 use lines::events::{self, By, Event};
 use lines::{Log, Map, Name, Part, Prior, Signer, Text, Whole, name};
@@ -133,7 +134,10 @@ struct PhaseWatch {
     token: String,
     names: String,
     slots: Vec<WatchSlot>,
-    /// Input positions sorted by ID, excluding immutable archived claims.
+    hash: RandomState,
+    /// Half-open ranges in order. Hashes only narrow the search, never identify a claim.
+    buckets: Vec<usize>,
+    /// Input positions sorted by (tag, ID) within each bucket, excluding immutable archived claims.
     order: Vec<usize>,
     /// First sorted position of each ID touched since the last poll.
     pending: Vec<usize>,
@@ -141,6 +145,7 @@ struct PhaseWatch {
 
 struct WatchSlot {
     end: usize,
+    tag: u32,
     last: Option<(Phase, bool)>,
     next: Option<(Phase, bool)>,
 }
@@ -152,13 +157,21 @@ impl PhaseWatch {
     }
 
     fn record(&mut self, id: &str, claim: &Claim) {
-        let start = self.order.partition_point(|&i| self.id(i) < id);
-        if let Some(&i) = self.order.get(start)
+        let tag = self.hash.hash_one(id) as u32;
+        let bucket = tag as usize % (self.buckets.len() - 1);
+        let base = self.buckets[bucket];
+        let group = &self.order[base..self.buckets[bucket + 1]];
+        let offset = group.partition_point(|&i| {
+            let other = self.slots[i].tag;
+            other < tag || (other == tag && self.id(i) < id)
+        });
+        if let Some(&i) = group.get(offset)
+            && self.slots[i].tag == tag
             && self.id(i) == id
         {
             let slot = &mut self.slots[i];
             if slot.next.is_none() {
-                self.pending.push(start);
+                self.pending.push(base + offset);
             }
             slot.next = Some((claim.phase, claim.is_doubted));
         }
@@ -173,24 +186,58 @@ impl Ledger {
         hash.update(revision);
         let mut names = String::new();
         let mut slots = Vec::with_capacity(ids.len());
-        let mut order = Vec::new();
+        let index = RandomState::new();
+        let count = ids.len().div_ceil(4).max(1);
+        let mut buckets = vec![0usize; count + 1];
         let mut phases = Vec::with_capacity(ids.len());
-        for (i, &id) in ids.iter().enumerate() {
-            hash.update((id.len() as u64).to_le_bytes());
-            hash.update(id);
-            let claim = self.find(id);
-            if claim.as_ref().is_none_or(|c| !c.phase.is_over()) {
-                names.push_str(id);
-                order.push(i);
+        for run in ids.chunk_by(|a, b| a == b) {
+            let id = run[0];
+            let last = self.find(id).map(|c| (c.phase, c.is_doubted));
+            let active = last.is_none_or(|(phase, _)| !phase.is_over());
+            let tag = if active {
+                let tag = index.hash_one(id) as u32;
+                buckets[tag as usize % count] += run.len();
+                tag
+            } else {
+                0
+            };
+            let label = last.map(|(phase, doubt)| phase.label(doubt));
+            for _ in run {
+                hash.update((id.len() as u64).to_le_bytes());
+                hash.update(id);
+                if active {
+                    names.push_str(id);
+                }
+                slots.push(WatchSlot { tag, end: names.len(), last, next: None });
+                phases.push(label);
             }
-            let last = claim.map(|c| (c.phase, c.is_doubted));
-            slots.push(WatchSlot { end: names.len(), last, next: None });
-            phases.push(last.map(|(phase, doubt)| phase.label(doubt)));
         }
-        order.sort_unstable_by_key(|&i| ids[i]);
+        // Convert counts to end offsets, then fill backwards to leave start offsets.
+        for i in 1..=count {
+            buckets[i] += buckets[i - 1];
+        }
+        let mut order = vec![0; buckets[count]];
+        for (i, slot) in slots.iter().enumerate().rev() {
+            if slot.last.is_some_and(|(phase, _)| phase.is_over()) {
+                continue;
+            }
+            let end = &mut buckets[slot.tag as usize % count];
+            *end -= 1;
+            order[*end] = i;
+        }
+        for range in buckets.windows(2) {
+            order[range[0]..range[1]].sort_unstable_by_key(|&i| (slots[i].tag, ids[i]));
+        }
         let token = lines::to_hex(&hash.finalize());
-        *self.watch.lock().unwrap() =
-            Some(Box::new(PhaseWatch { token: token.clone(), names, slots, order, pending: Vec::new() }));
+        *self.watch.lock().unwrap() = Some(Box::new(PhaseWatch {
+            token: token.clone(),
+            names,
+            slots,
+            order,
+            hash: index,
+            buckets,
+            pending: Vec::new(),
+        }));
         (token, phases)
     }
 
@@ -210,7 +257,10 @@ impl Ledger {
             slot.last = Some((phase, doubt));
             let positions = changes.entry(label).or_default();
             let id = watch.id(first);
-            positions.extend(watch.order[start..].iter().copied().take_while(|&i| watch.id(i) == id));
+            let tag = watch.slots[first].tag;
+            positions.extend(
+                watch.order[start..].iter().copied().take_while(|&i| watch.slots[i].tag == tag && watch.id(i) == id),
+            );
         }
         for positions in changes.values_mut() {
             positions.sort_unstable();
@@ -1448,4 +1498,30 @@ fn watch_skips_completed_names_but_preserves_input_offsets() {
     let (_, changes) = l.phase_changes(&token, "other").unwrap();
     assert_eq!(changes["open"], [1, 5]);
     assert_eq!(changes["offered"], [4]);
+}
+
+#[test]
+fn watch_checks_full_ids_even_when_all_tags_match() {
+    use lines::Document;
+    let mut ledger = Ledger::default();
+    ledger.add(0, "deposit p 100").unwrap();
+    let ids = ["ab", "a", "abc", "ab"];
+    let (token, _) = ledger.watch_phases(&ids, "start");
+    {
+        let mut guard = ledger.watch.lock().unwrap();
+        let watch = guard.as_mut().unwrap();
+        // Force one bucket and identical tags, with the target between two other names.
+        let tag = watch.slots[0].tag;
+        watch.buckets = vec![0, ids.len()];
+        for slot in &mut watch.slots {
+            slot.tag = tag;
+        }
+        watch.order.sort_unstable_by_key(|&i| ids[i]);
+    }
+    ledger.add(0, "offer ab p 10").unwrap();
+    let (next, changes) = ledger.phase_changes(&token, "offer").unwrap();
+    assert_eq!(changes["offered"], [0, 3]);
+    ledger.add(0, "cancel ab p").unwrap();
+    let (_, changes) = ledger.phase_changes(&next, "cancel").unwrap();
+    assert_eq!(changes["cancelled"], [0, 3]);
 }
