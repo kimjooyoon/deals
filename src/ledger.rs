@@ -1823,12 +1823,22 @@ impl Ledger {
         assigned: bool,
         most: u64,
     ) -> impl Iterator<Item = (std::borrow::Cow<'a, str>, &'a str)> + 'a {
+        self.proof_rewards(who, assigned, most).map(|(id, proof, _)| (id, proof))
+    }
+
+    /// Same order and eligibility as proof_ids. Return the reward from the same borrowed row.
+    pub fn proof_rewards<'a>(
+        &'a self,
+        who: &'a str,
+        assigned: bool,
+        most: u64,
+    ) -> impl Iterator<Item = (std::borrow::Cow<'a, str>, &'a str, Purse)> + 'a {
         let list = if assigned { format!("verify {who}") } else { "proof".to_owned() };
         let mut read = self.open.views();
         self.list_keys(&list, &price_key(most.min(1_000_000_000))).filter_map(move |key| {
             let id = self.ids.decode(key.rsplit(' ').next()?);
             let c = read(&id)?;
-            (c.payer != who).then_some((id, c.proof))
+            (c.payer != who).then_some((id, c.proof, c.reward))
         })
     }
 
@@ -4316,7 +4326,12 @@ fn demand_views_agree_with_ranked_pages_in_dense_sparse_and_payer_scans() {
                         .iter()
                         .filter(|(_, _, c)| c.by.is_empty() != assigned && c.amount <= most && c.payer != "m")
                         .map(|(_, id, c)| (std::borrow::Cow::Borrowed(id.as_str()), c.proof.as_str()));
-                    assert!(l.proof_ids("m", assigned, most).eq(want));
+                    assert!(l.proof_ids("m", assigned, most).eq(want.clone()));
+                    let rewards = want.map(|(id, proof)| {
+                        let reward = l.active_claim(&id).unwrap().reward;
+                        (id, proof, reward)
+                    });
+                    assert!(l.proof_rewards("m", assigned, most).eq(rewards));
                 }
             }
             let (grouped, all) = l.demand_views("m");
