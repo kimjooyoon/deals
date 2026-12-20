@@ -260,11 +260,7 @@ impl Ledger {
         if let Some(watch) = self.activity_watch.get_mut().unwrap() {
             watch.mark(who);
         }
-        for other in self.sessions.get_mut().unwrap().others.values_mut() {
-            if let Some(watch) = &mut other.activity {
-                watch.mark(who);
-            }
-        }
+        self.sessions.get_mut().unwrap().push(who, WatchEdit::Activity);
     }
 
     /// Consume only net changes. A failed poll must not drain pending updates.
@@ -2078,6 +2074,7 @@ impl Skipped {
 
 #[derive(Default)]
 struct Watches {
+    cursor: usize,
     phases: Option<Box<PhaseWatch>>,
     activity: Option<Box<ActivityWatch>>,
     offers: Option<Box<OfferWatch>>,
@@ -2087,6 +2084,107 @@ struct Watches {
 struct WatchSessions {
     current: u8,
     others: BTreeMap<u8, Watches>,
+    edits: Vec<(Name, WatchEdit)>,
+    bytes: usize,
+    unread: usize,
+    phases: bool,
+    activity: bool,
+    offers: bool,
+}
+
+#[derive(Clone, Copy)]
+enum WatchEdit {
+    Phase(Phase, bool),
+    Activity,
+    Offer(bool),
+}
+
+impl Watches {
+    fn catch_up(&mut self, edits: &[(Name, WatchEdit)]) {
+        for (id, edit) in &edits[self.cursor..] {
+            match *edit {
+                WatchEdit::Phase(phase, doubted) => {
+                    if let Some(watch) = &mut self.phases {
+                        watch.record(id, phase, doubted);
+                    }
+                }
+                WatchEdit::Activity => {
+                    if let Some(watch) = &mut self.activity {
+                        watch.mark(id);
+                    }
+                }
+                WatchEdit::Offer(added) => Ledger::edit_offers(&mut self.offers, id, added),
+            }
+        }
+        self.cursor = 0;
+    }
+}
+
+impl WatchSessions {
+    // Only parked sets consume the journal. A set starts at the tail on each
+    // switch because it received edits directly while it was selected.
+    fn park(
+        &mut self,
+        phases: Option<Box<PhaseWatch>>,
+        activity: Option<Box<ActivityWatch>>,
+        offers: Option<Box<OfferWatch>>,
+    ) {
+        self.phases |= phases.is_some();
+        self.activity |= activity.is_some();
+        self.offers |= offers.is_some();
+        let cursor = self.edits.len();
+        self.others.insert(self.current, Watches { cursor, phases, activity, offers });
+    }
+
+    fn take(&mut self, slot: u8, reset: bool) -> Watches {
+        let Some(mut set) = self.others.remove(&slot) else { return Watches::default() };
+        if set.cursor < self.edits.len() {
+            if !reset {
+                set.catch_up(&self.edits);
+            }
+            self.unread -= 1;
+            if self.unread == 0 {
+                self.flush();
+            }
+        }
+        if reset { Watches::default() } else { set }
+    }
+
+    fn push(&mut self, id: &str, edit: WatchEdit) {
+        // Interest is conservative until the next flush. False positives
+        // only append an extra edit, never suppress a newly parked watch.
+        let needed = match edit {
+            WatchEdit::Phase(..) => self.phases,
+            WatchEdit::Activity => self.activity,
+            WatchEdit::Offer(_) => self.offers,
+        };
+        if !needed || self.others.is_empty() {
+            return;
+        }
+        self.edits.push((Name::from(id), edit));
+        self.bytes += id.len();
+        self.unread = self.others.len();
+        if self.edits.len() >= 8192 || self.bytes >= 256 * 1024 {
+            self.flush();
+        }
+    }
+
+    // Bound retained IDs even if a subscriber never polls again. Apply
+    // every pending edit before recycling the log, including offer exits.
+    fn flush(&mut self) {
+        self.phases = false;
+        self.activity = false;
+        self.offers = false;
+        for set in self.others.values_mut() {
+            set.catch_up(&self.edits);
+            self.phases |= set.phases.is_some();
+            self.activity |= set.activity.is_some();
+            self.offers |= set.offers.is_some();
+        }
+        self.edits.clear();
+        self.bytes = 0;
+        self.unread = 0;
+    }
 }
 
 impl Ledger {
@@ -2102,11 +2200,9 @@ impl Ledger {
         let mut activity = self.activity_watch.lock().unwrap();
         let mut offers = self.offers_since.lock().unwrap();
         if current != slot && (phases.is_some() || activity.is_some() || offers.is_some()) {
-            sessions
-                .others
-                .insert(current, Watches { phases: phases.take(), activity: activity.take(), offers: offers.take() });
+            sessions.park(phases.take(), activity.take(), offers.take());
         }
-        let next = sessions.others.remove(&slot).filter(|_| !reset).unwrap_or_default();
+        let next = sessions.take(slot, reset);
         *phases = next.phases;
         *activity = next.activity;
         *offers = next.offers;
@@ -2117,11 +2213,7 @@ impl Ledger {
         if let Some(watch) = self.watch.get_mut().unwrap() {
             watch.record(id, phase, doubted);
         }
-        for other in self.sessions.get_mut().unwrap().others.values_mut() {
-            if let Some(watch) = &mut other.phases {
-                watch.record(id, phase, doubted);
-            }
-        }
+        self.sessions.get_mut().unwrap().push(id, WatchEdit::Phase(phase, doubted));
     }
 }
 
@@ -2385,9 +2477,7 @@ impl Ledger {
 
     fn offer_changed(&mut self, id: &Name, added: bool) {
         Self::edit_offers(self.offers_since.get_mut().unwrap(), id, added);
-        for other in self.sessions.get_mut().unwrap().others.values_mut() {
-            Self::edit_offers(&mut other.offers, id, added);
-        }
+        self.sessions.get_mut().unwrap().push(id, WatchEdit::Offer(added));
     }
 
     fn edit_offers(slot: &mut Option<Box<OfferWatch>>, id: &Name, added: bool) {
@@ -6882,4 +6972,53 @@ fn an_idle_offer_watch_expires_without_discarding_a_recent_poll() {
     assert!(l.offer_changes(Some("start"), "end").is_none());
     l.select_watches(9, false);
     assert!(l.offer_changes(Some("middle"), "end").unwrap().0.contains("y"));
+}
+
+#[test]
+fn parked_cursors_start_at_the_tail_and_release_the_last_unread_edit() {
+    let mut l = Ledger::default();
+    let (a, _) = l.watch_phases(&["x", "y"], "start");
+    l.select_watches(1, false);
+    let (b, _) = l.watch_phases(&["x", "y"], "start");
+    l.select_watches(2, false);
+    l.record_phase("x", Phase::Offered, false);
+    assert_eq!(l.sessions.get_mut().unwrap().edits.len(), 1);
+    l.select_watches(0, false);
+    let (a, edits) = l.phase_changes(&a, "first").unwrap();
+    assert_eq!(edits["offered"], [0]);
+    l.select_watches(2, false);
+    l.record_phase("y", Phase::Offered, false);
+    l.select_watches(1, false);
+    assert_eq!(l.phase_changes(&b, "second").unwrap().1["offered"], [0, 1]);
+    assert_eq!(l.sessions.get_mut().unwrap().unread, 1);
+    l.select_watches(0, false);
+    assert_eq!(l.phase_changes(&a, "second").unwrap().1["offered"], [1]);
+    assert!(l.sessions.get_mut().unwrap().edits.is_empty());
+    l.record_phase("x", Phase::Paid, false);
+    l.select_watches(1, true);
+    assert!(l.sessions.get_mut().unwrap().edits.is_empty());
+}
+
+#[test]
+fn parked_edits_survive_both_journal_limits_and_continue_after_recycling() {
+    for (count, width) in [(8192, 1), (256, 1024)] {
+        let mut l = Ledger::default();
+        let (token, _) = l.watch_phases(&["x", "y", "z"], "start");
+        l.select_watches(255, false);
+        let id = "x".repeat(width);
+        l.record_phase("y", Phase::Paid, false);
+        for _ in 1..count {
+            l.record_phase(&id, Phase::Offered, false);
+        }
+        assert_eq!(l.sessions.get_mut().unwrap().edits.len(), if width == 1 { 0 } else { count });
+        if width > 1 {
+            l.record_phase(&id, Phase::Offered, false);
+        }
+        assert!(l.sessions.get_mut().unwrap().edits.is_empty());
+        l.record_phase("z", Phase::Paid, false);
+        l.select_watches(0, false);
+        let (next, edits) = l.phase_changes(&token, "after").unwrap();
+        assert_eq!(edits["paid"], [1, 2]);
+        assert!(l.phase_changes(&next, "again").unwrap().1.is_empty());
+    }
 }
