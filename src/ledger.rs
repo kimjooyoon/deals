@@ -299,6 +299,13 @@ pub struct PhaseDelta {
     pub copies: usize,
 }
 
+/// Changed job IDs, once per job. Counts still include repeated positions.
+pub struct PhaseIdDelta {
+    pub watch: String,
+    pub changes: BTreeMap<&'static str, Vec<String>>,
+    pub counts: Option<BTreeMap<&'static str, usize>>,
+}
+
 impl PhaseDelta {
     /// Materialize all positions in input order for flat consumers.
     pub fn expand(&mut self) {
@@ -567,19 +574,21 @@ impl WatchNames {
         names
     }
 
+    fn middle<'a>(&self, names: &'a str, i: usize) -> &'a str {
+        if self.ends.is_empty() {
+            &names[i * self.stride..(i + 1) * self.stride]
+        } else {
+            let start = if i == 0 { 0 } else { self.ends[i - 1] as usize };
+            &names[start..self.ends[i] as usize]
+        }
+    }
+
     fn position(&self, names: &str, count: usize, id: &str) -> Option<usize> {
         let id = id.strip_suffix(&self.suffix)?;
-        if self.ends.is_empty() {
-            if id.len() != self.stride {
-                return None;
-            }
-            watch_index(id, count, |i| &names[i * self.stride..(i + 1) * self.stride])
-        } else {
-            watch_index(id, count, |i| {
-                let start = if i == 0 { 0 } else { self.ends[i - 1] as usize };
-                &names[start..self.ends[i] as usize]
-            })
+        if self.ends.is_empty() && id.len() != self.stride {
+            return None;
         }
+        watch_index(id, count, |i| self.middle(names, i))
     }
 }
 
@@ -1133,7 +1142,7 @@ impl Ledger {
         let mut guard = self.watch.lock().unwrap();
         let watch = guard.as_mut().filter(|watch| watch.token == token)?;
         let mut changes = BTreeMap::<_, Vec<_>>::new();
-        watch.advance(revision, |label, order, range| {
+        watch.advance(revision, |label, order, range, _| {
             let positions = changes.entry(label).or_default();
             if distinct {
                 // Equal names are not necessarily in input order after sorting.
@@ -1162,11 +1171,30 @@ impl Ledger {
         })
     }
 
+    /// Advance the same watch and resolve only changed slots, without expanding
+    /// duplicate input positions or storing an extra copy of the original IDs.
+    pub fn phase_id_delta(&self, token: &str, revision: &str, with_counts: bool) -> Option<PhaseIdDelta> {
+        let mut guard = self.watch.lock().unwrap();
+        let watch = guard.as_mut().filter(|watch| watch.token == token)?;
+        let mut slots = BTreeMap::<_, Vec<_>>::new();
+        watch.advance(revision, |label, _, _, i| slots.entry(label).or_default().push(i));
+        let mut inverse = Vec::new();
+        let changes = slots
+            .into_iter()
+            .map(|(label, indices)| {
+                let mut ids: Vec<_> = indices.into_iter().map(|i| watch.full_id(i, &mut inverse)).collect();
+                ids.sort_unstable();
+                (label, ids)
+            })
+            .collect();
+        Some(PhaseIdDelta { watch: watch.token.clone(), changes, counts: with_counts.then(|| watch.counts.clone()) })
+    }
+
     /// Consume the same net changes without allocating or sorting position lists.
     pub fn phase_counts(&self, token: &str, revision: &str) -> Option<(String, BTreeMap<&'static str, usize>)> {
         let mut guard = self.watch.lock().unwrap();
         let watch = guard.as_mut().filter(|watch| watch.token == token)?;
-        watch.advance(revision, |_, _, _| {});
+        watch.advance(revision, |_, _, _, _| {});
         Some((watch.token.clone(), watch.counts.clone()))
     }
 }
@@ -1177,36 +1205,64 @@ enum WatchOrder<'a> {
 }
 
 impl PhaseWatch {
-    fn advance(&mut self, revision: &str, mut emit: impl FnMut(&'static str, WatchOrder<'_>, std::ops::Range<usize>)) {
+    fn full_id(&self, i: usize, inverse: &mut Vec<u16>) -> String {
+        match self.range.as_ref().map(|r| &r.keys) {
+            None => [&self.prefix, self.id(i)].concat(),
+            Some(WatchKeys::Literal(keys)) => [&self.prefix, keys.middle(&self.names, i), &keys.suffix].concat(),
+            Some(WatchKeys::Decimal(seq)) => {
+                // Only permuted decimal watches need a temporary inverse map.
+                let rank = if seq.positions.is_empty() {
+                    i
+                } else {
+                    if inverse.is_empty() {
+                        inverse.resize(seq.positions.len(), 0);
+                        for (rank, &position) in seq.positions.iter().enumerate() {
+                            inverse[position as usize] = rank as u16;
+                        }
+                    }
+                    inverse[i] as usize
+                };
+                let n = seq.first + seq.step * rank as i64;
+                format!("{}{}{n:0digits$}{}", self.prefix, seq.stem, seq.suffix, digits = seq.digits)
+            }
+        }
+    }
+
+    fn advance(
+        &mut self,
+        revision: &str,
+        mut emit: impl FnMut(&'static str, WatchOrder<'_>, std::ops::Range<usize>, usize),
+    ) {
         let mut changed = false;
-        let mut apply = |mut range: std::ops::Range<usize>, slot: &mut WatchState, literal: Option<&WatchNames>| {
-            let Some((phase, doubt)) = slot.next.take() else { return };
-            let label = phase.label(doubt);
-            let old = slot.last.map_or("missing", |(p, flag)| p.label(flag));
-            if old == label {
-                return;
-            }
-            slot.last = Some((phase, doubt));
-            changed = true;
-            let order = if let Some(keys) = literal {
-                if !keys.through.is_empty() {
-                    let rank = range.start;
-                    let start = if rank == 0 { 0 } else { keys.through[rank - 1] as usize };
-                    range = start..keys.through[rank] as usize;
+        let mut apply =
+            |index: usize, mut range: std::ops::Range<usize>, slot: &mut WatchState, literal: Option<&WatchNames>| {
+                let Some((phase, doubt)) = slot.next.take() else { return };
+                let label = phase.label(doubt);
+                let old = slot.last.map_or("missing", |(p, flag)| p.label(flag));
+                if old == label {
+                    return;
                 }
-                WatchOrder::Packed(&keys.positions)
-            } else {
-                WatchOrder::Wide(&self.order)
+                slot.last = Some((phase, doubt));
+                changed = true;
+                let order = if let Some(keys) = literal {
+                    if !keys.through.is_empty() {
+                        let rank = range.start;
+                        let start = if rank == 0 { 0 } else { keys.through[rank - 1] as usize };
+                        range = start..keys.through[rank] as usize;
+                    }
+                    WatchOrder::Packed(&keys.positions)
+                } else {
+                    WatchOrder::Wide(&self.order)
+                };
+                let n = range.len() * self.copies;
+                emit(label, order, range, index);
+                let previous = self.counts.get_mut(old).unwrap();
+                *previous -= n;
+                if *previous == 0 {
+                    self.counts.remove(old);
+                }
+                *self.counts.entry(label).or_default() += n;
             };
-            let n = range.len() * self.copies;
-            emit(label, order, range);
-            let previous = self.counts.get_mut(old).unwrap();
-            *previous -= n;
-            if *previous == 0 {
-                self.counts.remove(old);
-            }
-            *self.counts.entry(label).or_default() += n;
-        };
         let pending = std::mem::take(&mut self.pending);
         if let Some(range) = &mut self.range {
             let total = range.len.div_ceil(WATCH_PAGE);
@@ -1227,7 +1283,7 @@ impl PhaseWatch {
                             let offset = index as usize;
                             let mut state = WatchState { last: page.get(offset, range.high.get(i)), next: Some(next) };
                             let input = start + offset;
-                            apply(input..input + 1, &mut state, literal);
+                            apply(input, input..input + 1, &mut state, literal);
                             page.push(input, state.last, &mut range.high, shared_pages);
                         }
                         if len <= edits.len() {
@@ -1244,7 +1300,7 @@ impl PhaseWatch {
                 for (offset, state) in rows[..len].iter_mut().enumerate() {
                     if state.next.is_some() {
                         let input = start + offset;
-                        apply(input..input + 1, state, literal);
+                        apply(input, input..input + 1, state, literal);
                     }
                     if offset == 0 {
                         *page = WatchPage::Same(state.last);
@@ -1266,7 +1322,7 @@ impl PhaseWatch {
             for i in pending {
                 let start = if i == 0 { 0 } else { self.slots[i - 1].through };
                 let slot = &mut self.slots[i];
-                apply(start..slot.through, &mut slot.state, None);
+                apply(i, start..slot.through, &mut slot.state, None);
             }
         }
         if changed {
@@ -5920,7 +5976,7 @@ fn watch_bits_match_plain_slots_for_all_states_and_multiple_writes() {
         }
         let poll = |watch: &mut PhaseWatch| {
             let mut changes = Vec::new();
-            watch.advance(&round.to_string(), |label, _, range| changes.push((range.start, label)));
+            watch.advance(&round.to_string(), |label, _, range, _| changes.push((range.start, label)));
             changes.sort_unstable();
             (changes, watch.counts.clone(), watch.token.clone())
         };
@@ -6238,5 +6294,48 @@ fn watch_distinct_changes_keep_first_positions_and_full_counts_across_modes() {
         l.add(0, "cancel a p").unwrap();
         let (_, all) = l.phase_changes(&same.watch, "cancelled").unwrap();
         assert!(all["cancelled"].iter().copied().eq((0..width * copies).filter(|i| ids[i % width] == "a")));
+    }
+}
+
+#[test]
+fn watch_by_id_resolves_slots_literals_and_decimal_permutations() {
+    use lines::Document;
+    for mode in 0..6 {
+        let mut l = Ledger::default();
+        l.add(0, "deposit p 50000").unwrap();
+        let names: Vec<_> = (0..if mode == 0 { 7 } else { 257 })
+            .map(|i| match mode {
+                0 | 1 => format!("중{}끝", i % 5),
+                2 => format!("단어{}끝", "x".repeat(i % 15 + 1)),
+                3 => format!("k{:03}원", (i * 31) % 257),
+                4 => format!("k{:03}원", 1024 - i * 2),
+                _ => format!("k{:02}원", 90 + i * 3),
+            })
+            .collect();
+        let keys: Vec<_> = names.iter().map(String::as_str).collect();
+        let (token, _) = l.watch_repeated_phases("job-", &keys, "start", 3, None).unwrap();
+        let mut expected = BTreeSet::new();
+        for key in keys.iter().step_by(3) {
+            let id = format!("job-{key}");
+            if expected.insert(id.clone()) {
+                l.add(0, &format!("offer {id} p 10")).unwrap();
+            }
+        }
+        assert!(l.phase_id_delta("stale", "x", true).is_none());
+        let delta = l.phase_id_delta(&token, "next", true).unwrap();
+        assert_eq!(
+            delta.counts.unwrap()["offered"],
+            3 * keys.iter().filter(|k| expected.contains(&format!("job-{k}"))).count()
+        );
+        assert_eq!(delta.changes["offered"], expected.into_iter().collect::<Vec<_>>());
+        assert!(l.phase_delta(&token, "stale", false).is_none());
+        let empty = l.phase_id_delta(&delta.watch, "same", false).unwrap();
+        assert!(empty.changes.is_empty() && empty.counts.is_none());
+        l.add(0, &format!("cancel job-{} p", keys[0])).unwrap();
+        let (_, all) = l.phase_changes(&empty.watch, "end").unwrap();
+        assert_eq!(
+            all["cancelled"],
+            (0..keys.len() * 3).filter(|i| keys[i % keys.len()] == keys[0]).collect::<Vec<_>>()
+        );
     }
 }
