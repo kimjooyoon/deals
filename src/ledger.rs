@@ -128,8 +128,83 @@ impl Purchases {
     }
 }
 
+/// One transient subscription. Neither the IDs nor the cursor enter snapshots.
+struct PhaseWatch {
+    token: String,
+    ids: Vec<(Name, usize)>,
+    last: Vec<Option<&'static str>>,
+    pending: BTreeMap<usize, &'static str>,
+}
+
+impl PhaseWatch {
+    fn record(&mut self, id: &str, phase: &'static str) {
+        let start = self.ids.partition_point(|(key, _)| key.as_str() < id);
+        // Coalesce by ID. Expand duplicate positions only when the caller polls.
+        if let Some((key, position)) = self.ids.get(start)
+            && key == id
+        {
+            if self.last[*position] == Some(phase) {
+                self.pending.remove(&start);
+            } else {
+                self.pending.insert(start, phase);
+            }
+        }
+    }
+}
+
+impl Ledger {
+    /// Replace the watch with a baseline for this ordered list at the current revision.
+    pub fn watch_phases(&self, ids: &[&str], revision: &str) -> (String, Vec<Option<&'static str>>) {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(revision);
+        let mut positions = Vec::with_capacity(ids.len());
+        let mut phases = Vec::with_capacity(ids.len());
+        for (i, &id) in ids.iter().enumerate() {
+            hash.update((id.len() as u64).to_le_bytes());
+            hash.update(id);
+            positions.push((Name::from(id), i));
+            phases.push(self.find(id).map(|claim| claim.phase_name()));
+        }
+        positions.sort_unstable();
+        let token = lines::to_hex(&hash.finalize());
+        *self.watch.lock().unwrap() = Some(Box::new(PhaseWatch {
+            token: token.clone(),
+            ids: positions,
+            last: phases.clone(),
+            pending: BTreeMap::new(),
+        }));
+        (token, phases)
+    }
+
+    /// Consume net changes only when the caller still has the matching baseline.
+    pub fn phase_changes(&self, token: &str, revision: &str) -> Option<(String, BTreeMap<&'static str, Vec<usize>>)> {
+        let mut guard = self.watch.lock().unwrap();
+        let watch = guard.as_mut().filter(|watch| watch.token == token)?;
+        let mut changes = BTreeMap::<_, Vec<_>>::new();
+        for (start, phase) in std::mem::take(&mut watch.pending) {
+            let id = &watch.ids[start].0;
+            for (key, position) in &watch.ids[start..] {
+                if key != id {
+                    break;
+                }
+                watch.last[*position] = Some(phase);
+                changes.entry(phase).or_default().push(*position);
+            }
+        }
+        for positions in changes.values_mut() {
+            positions.sort_unstable();
+        }
+        if !changes.is_empty() {
+            watch.token = check::hash(format!("{token}:{revision}").as_bytes());
+        }
+        Some((watch.token.clone(), changes))
+    }
+}
+
 #[derive(Default)]
 pub struct Ledger {
+    watch: std::sync::Mutex<Option<Box<PhaseWatch>>>,
     text: Option<Text>,
     state: Whole<State>,
     /// The tokens that people have.
@@ -928,6 +1003,9 @@ impl Ledger {
         state.checks.extend(change.check);
         state.day += u64::from(change.day);
         if let Some((id, claim)) = change.claim {
+            if let Some(watch) = self.watch.get_mut().unwrap() {
+                watch.record(&id, claim.phase_name());
+            }
             // New offers have passed the duplicate check, have no deadline in the
             // due list and will be indexed together at the end of the initial load.
             if self.rebuild && claim.phase == Phase::Offered {

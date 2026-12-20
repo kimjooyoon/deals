@@ -1873,3 +1873,37 @@ fn dense_payments_match_replay_across_the_cutoff_and_preserve_other_claims() {
         assert_eq!(indexed.find("c0.p").unwrap().phase, Phase::Offered);
     }
 }
+
+#[test]
+fn phase_watch_coalesces_transitions_and_preserves_duplicate_positions() {
+    let mut l = run("deposit ann 1000\ndeposit bob 1000\noffer a ann 10 bob\nclaim a bob");
+    let (token, phases) = l.watch_phases(&["b", "a", "b", "ab", "a"], "initial");
+    assert_eq!(phases, [None, Some("open"), None, None, Some("open")]);
+    for line in ["dispute a dan", "clear a carl", "offer b ann 10", "claim b bob", "pay ann bob 10 other"] {
+        add(&mut l, line).unwrap();
+    }
+    assert!(l.phase_changes("wrong", "second").is_none());
+    let (next, changes) = l.phase_changes(&token, "second").unwrap();
+    assert_eq!(json!(changes), json!({"open":[0,2]}));
+    assert_ne!(token, next);
+    assert!(l.phase_changes(&token, "second").is_none());
+    assert_eq!(l.phase_changes(&next, "second").unwrap(), (next.clone(), Default::default()));
+    for _ in 0..WINDOW {
+        add(&mut l, "day").unwrap();
+    }
+    let (last, changes) = l.phase_changes(&next, "third").unwrap();
+    assert_eq!(json!(changes), json!({"paid":[0,1,2,4]}));
+    l.watch_phases(&["b"], "third");
+    assert!(l.phase_changes(&last, "third").is_none());
+}
+
+#[test]
+fn phase_watch_survives_failed_bulk_settlement_without_partial_updates() {
+    let mut l = run(&settlement_input(1024, "day", 0));
+    let (token, _) = l.watch_phases(&["c1023", "c0", "unknown"], "before");
+    crate::ledger::FAIL_ARCHIVE.set(1024);
+    assert!(l.add(0, "day").is_err());
+    assert!(l.phase_changes(&token, "before").unwrap().1.is_empty());
+    add(&mut l, "day").unwrap();
+    assert_eq!(json!(l.phase_changes(&token, "after").unwrap().1), json!({"paid":[0,1]}));
+}
