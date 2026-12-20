@@ -210,14 +210,7 @@ pub(crate) fn own_todo(ledger: &Ledger, who: &str, id: &str, claim: &Claim) -> O
 }
 
 fn audit(ledger: &Ledger, _: &str) -> Result<Value, String> {
-    let (mut people, mut held) = (0, 0);
-    for (place, purse) in ledger.places() {
-        match place {
-            Place::Person(_) => people += purse.sum(),
-            Place::Reward(_) | Place::Bond(_) | Place::Stake(_) => held += purse.sum(),
-            Place::Fees | Place::Expired | Place::Withdrawn => {}
-        }
-    }
+    let (people, held) = ledger.audited_balances();
     let [issued, fees, expired, withdrawn] =
         [ledger.issued, ledger.fees, ledger.expired, ledger.withdrawn].map(Purse::sum);
     let places = json!({"people": people, "held": held, "fees": fees, "expired": expired, "withdrawn": withdrawn});

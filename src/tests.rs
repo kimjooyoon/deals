@@ -96,8 +96,15 @@ fn no_order_of_events_makes_tokens_or_pays_early() {
             };
             let in_time = today < started[c as usize] + WINDOW;
             let (places, claims) = (all(ledger.places()), ledger.claims());
+            let expected = places.iter().fold((0, 0), |(people, held), (place, purse)| match place {
+                Place::Person(_) => (people + purse.sum(), held),
+                Place::Reward(_) | Place::Bond(_) | Place::Stake(_) => (people, held + purse.sum()),
+                _ => (people, held),
+            });
+            assert_eq!(ledger.audited_balances(), expected, "{line}");
             if ledger.add(0, &line).is_err() {
                 // What is refused changes nothing.
+                assert_eq!(ledger.audited_balances(), expected);
                 assert!(all(ledger.places()) == places && ledger.claims() == claims, "{line}");
                 continue;
             }

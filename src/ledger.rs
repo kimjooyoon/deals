@@ -584,6 +584,8 @@ impl OpenClaims {
 
 #[derive(Default)]
 pub struct Ledger {
+    // An independent count of actual balances, valid only until the next edit or snapshot load.
+    audited: std::sync::OnceLock<(u64, u64)>,
     // Immutable paid results only. Keep this local to the ledger and out of snapshots.
     recent_sources: std::sync::Mutex<Vec<Origin>>,
     exact_marker: std::sync::Mutex<Option<ExactMarker>>,
@@ -1227,6 +1229,22 @@ impl Ledger {
             }
         }
         all.into_iter().find(|other| other != who && self.knows(other))
+    }
+
+    pub(crate) fn audited_balances(&self) -> (u64, u64) {
+        *self.audited.get_or_init(|| {
+            let people = self.people.from("").map(|(_, purse)| purse.sum()).sum();
+            let held = self
+                .open
+                .rows
+                .value_views(Claim::borrowed)
+                .map(|row| {
+                    let claim = row.expect("same claim layout");
+                    claim.reward.sum() + claim.bond.sum() + claim.stake.sum()
+                })
+                .sum();
+            (people, held)
+        })
     }
 
     /// Where tokens are.
@@ -1889,6 +1907,7 @@ impl lines::Document for Ledger {
     }
 
     fn parts(&mut self) -> Vec<&mut dyn Part> {
+        self.audited.take();
         self.prepare_lists();
         let mut parts = self.over.parts();
         parts.extend(self.people.parts());
@@ -1962,6 +1981,7 @@ impl lines::Document for Ledger {
             Some((_, claim)) => claim.archive(|claim| self.over.prepare_next(claim))?,
             None => None,
         };
+        self.audited.take();
         // Only ordinary payments can drop all their rows together. Bound the scan
         // to 32 list rows per payment. During replay only deadlines are indexed,
         // so separately bound the scan of open records, including unclaimed offers.
