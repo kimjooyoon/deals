@@ -1907,3 +1907,87 @@ fn phase_watch_survives_failed_bulk_settlement_without_partial_updates() {
     add(&mut l, "day").unwrap();
     assert_eq!(json!(l.phase_changes(&token, "after").unwrap().1), json!({"paid":[0,1]}));
 }
+
+#[test]
+fn dense_deadlines_match_sparse_lookups_with_disputes_and_mixed_balances() {
+    use crate::ledger::FAIL_ARCHIVE;
+    let mut text = String::from(
+        "grant payer 103\ndeposit payer 50000\ngrant maker 77\ndeposit maker 100000\ndeposit rival 1000\n",
+    );
+    for (id, who) in [("self", "payer"), ("outside", "rival")] {
+        text += &format!("offer {id} payer 21 maker\nclaim {id} maker\ndispute {id} {who}\n");
+    }
+    text += &"day\n".repeat((JUDGE_WINDOW - WINDOW) as usize);
+    for i in 0..1024 {
+        text += &format!("offer task.{i} payer 21 maker\nclaim task.{i} maker\n");
+    }
+    text += &"day\n".repeat(WINDOW as usize - 1);
+    let mut dense = run(&text);
+    text += "deposit other 50000\n";
+    for i in 0..1100 {
+        text += &format!("offer waiting{i} other 10\n");
+    }
+    let mut sparse = run(&text);
+    for l in [&mut dense, &mut sparse] {
+        drop(l.parts());
+        let before = all(l.places());
+        FAIL_ARCHIVE.set(1025);
+        assert!(l.add(0, "day").unwrap_err().contains("injected archive error"));
+        assert_eq!(all(l.places()), before);
+        assert_eq!(l.day, JUDGE_WINDOW - 1);
+        add(l, "day").unwrap();
+        assert_eq!(l.find("self").unwrap().phase, Phase::Lapsed);
+        assert_eq!(l.find("outside").unwrap().phase, Phase::Open);
+        assert_eq!(l.list("due", "").count(), 1);
+        assert_eq!(ask(l, "audit", "")["adds_up"], true);
+    }
+    for who in ["maker", "payer", "rival"] {
+        assert_eq!(has(&dense, who), has(&sparse, who));
+    }
+    assert_eq!(dense.fees, sparse.fees);
+    assert_eq!(dense.usage("payer"), sparse.usage("payer"));
+    for i in 0..1024 {
+        let id = format!("task.{i}");
+        assert_eq!(dense.find(&id), sparse.find(&id));
+        assert_eq!(dense.find(&id).unwrap().phase, Phase::Paid);
+    }
+}
+
+#[test]
+fn a_fully_paid_batch_releases_mixed_bonds_once_and_accepts_new_work() {
+    use crate::ledger::FAIL_ARCHIVE;
+    let n = 1024;
+    let reward = 21;
+    let bond = reward * BOND_MULTIPLE;
+    let mut l = run(&format!("grant p 8\ndeposit p {}\ngrant m 19\ndeposit m {}", n * reward - 8, n * bond - 19));
+    for i in 0..n {
+        add(&mut l, &format!("offer job{i} p {reward} m")).unwrap();
+        add(&mut l, &format!("claim job{i} m")).unwrap();
+    }
+    for _ in 1..WINDOW {
+        add(&mut l, "day").unwrap();
+    }
+    drop(l.parts());
+    FAIL_ARCHIVE.set(n as usize);
+    assert!(l.add(0, "day").is_err());
+    assert_eq!(l.list("due", "").count(), n as usize);
+    assert_eq!(has(&l, "m"), (0, 0));
+    assert_eq!(l.fees, Purse::default());
+    add(&mut l, "day").unwrap();
+    let free = 19 + 8 - fee(reward);
+    let maker = (free, n * (reward + bond - fee(reward)) - free);
+    assert_eq!(has(&l, "m"), maker);
+    assert_eq!(l.fees, Purse { free: fee(reward), earned: (n - 1) * fee(reward) });
+    assert_eq!(l.find("job0").unwrap().payout(), Some(Purse { free: 8 - fee(reward), earned: 13 }));
+    for list in ["due", "of p", "of m", "mine p", "offers"] {
+        assert_eq!(l.list(list, "").count(), 0);
+    }
+    drop(l.parts());
+    add(&mut l, "day").unwrap();
+    assert_eq!(has(&l, "m"), maker);
+    for line in ["deposit p 21", "offer again p 21 m", "claim again m"] {
+        add(&mut l, line).unwrap();
+    }
+    assert_eq!(l.list("due", "").next().unwrap().1, "again");
+    assert_eq!(ask(&l, "audit", "")["adds_up"], true);
+}

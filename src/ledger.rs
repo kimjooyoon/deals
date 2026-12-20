@@ -777,7 +777,6 @@ impl Ledger {
                     change.brings = true;
                 }
                 (claim.by, claim.phase, claim.since) = (who.into(), Phase::Paid, self.day);
-                change.moves = hand_over(Place::Reward(id.into()), who, claim.reward).into();
                 change.claim = Some((id.into(), claim));
             }
             ["check", program] => {
@@ -925,7 +924,6 @@ impl Ledger {
         }
     }
 
-    /// The claim, if it is in this phase.
     /// What happens to a claim on the day when it is due, or to an offer that can't pay what it promised any more.
     fn end(id: &str, claim: Claim) -> Change {
         let moves = match claim.phase {
@@ -938,7 +936,7 @@ impl Ledger {
                 .zip(claim.people())
                 .map(|((place, part), who)| (place, Place::Person(who.clone()), part))
                 .collect(),
-            Phase::Paid => release(id, &claim, true),
+            Phase::Paid => Vec::new(), // apply credits the maker once, including any bond.
             _ => unreachable!("only the outcomes of ending"),
         };
         Change { moves, claim: Some((id.into(), claim)), ..Change::default() }
@@ -1010,10 +1008,23 @@ impl lines::Document for Ledger {
         };
         let ended: Vec<_> = if change.day {
             let day = self.day + 1;
-            self.list("due", "")
-                .take_while(|(.., claim)| Ledger::due(claim) <= day)
-                .map(|(_, id, claim)| prepare(id, claim.ending(day)))
-                .collect::<Result<_, _>>()?
+            let due = self.lists.prefix_len(&format!("due {day:010} "), usize::MAX);
+            if due >= 1024 && self.open.prefix_len("", due * 2 + 1) <= due * 2 {
+                // One day advances at a time. Equal deadlines have the same ID order as open.
+                let mut ended = Vec::with_capacity(due);
+                for (id, claim) in self.open.from("") {
+                    if claim.deadline() == Some(day) {
+                        ended.push(prepare(id.into(), claim.ending(day))?);
+                    }
+                }
+                debug_assert_eq!(ended.len(), due);
+                ended
+            } else {
+                self.list("due", "")
+                    .take_while(|(.., claim)| Ledger::due(claim) <= day)
+                    .map(|(_, id, claim)| prepare(id, claim.ending(day)))
+                    .collect::<Result<_, _>>()?
+            }
         } else if change.expires_rewards {
             self.settle();
             self.list("offers", "")
@@ -1039,7 +1050,11 @@ impl lines::Document for Ledger {
             && ended.iter().all(|(_, claim, _)| claim.phase == Phase::Paid)
             && (!self.rebuild || self.open.prefix_len("", ended.len() * 16 + 1) <= ended.len() * 16)
             && self.lists.prefix_len("", ended.len() * 32 + 1) <= ended.len() * 32;
-        if already_removed {
+        if already_removed && self.open.prefix_len("", ended.len() + 1) == ended.len() {
+            // Each due claim occurs once. With no survivors all open indexes are empty.
+            self.open = Map::default();
+            self.lists = Map::default();
+        } else if already_removed {
             let paid: HashSet<&[u8]> = ended.iter().map(|(id, _, _)| id.as_bytes()).collect();
             let first = *paid.iter().min().unwrap();
             let last = *paid.iter().max().unwrap();
@@ -1072,7 +1087,14 @@ impl Ledger {
         state.judges.extend(change.judge);
         state.checks.extend(change.check);
         state.day += u64::from(change.day);
-        if let Some((id, claim)) = change.claim {
+        if let Some((id, mut claim)) = change.claim {
+            if claim.phase == Phase::Paid {
+                // All paid claims release the reward and return the bond to the same maker.
+                let (fee, mut credit) = std::mem::take(&mut claim.reward).split_fee();
+                add(&mut credit, std::mem::take(&mut claim.bond));
+                add(&mut self.state.fees, fee);
+                self.put(&Place::Person(claim.by.clone()), &mut None, |purse| add(purse, credit));
+            }
             if let Some(watch) = self.watch.get_mut().unwrap() {
                 watch.record(&id, &claim);
             }
@@ -1195,10 +1217,13 @@ impl Claim {
         }
     }
 
+    fn deadline(&self) -> Option<u64> {
+        matches!(self.phase, Phase::Open | Phase::Disputed).then(|| Ledger::due(self))
+    }
+
     /// Its place in the list of what ends by itself.
     fn due(&self, id: &str) -> Option<Name> {
-        let is_due = matches!(self.phase, Phase::Open | Phase::Disputed);
-        is_due.then(|| name!("due {:010} {id}", Ledger::due(self)))
+        self.deadline().map(|day| name!("due {day:010} {id}"))
     }
 
     /// The other lists that an open claim is in, with its place in each: first what it is sorted by, and then its name. So a
@@ -1358,7 +1383,7 @@ pub fn bond(reward: u64) -> u64 {
     reward * BOND_MULTIPLE
 }
 
-/// The only way for tokens to get from one person to another.
+/// Split a transfer into fee and proceeds.
 fn hand_over(from: Place, to: &str, part: Purse) -> [(Place, Place, Purse); 2] {
     let (fee, part) = part.split_fee();
     [(from.clone(), Place::Fees, fee), (from, Place::Person(to.into()), part)]
@@ -1375,24 +1400,17 @@ fn pay_judge(moves: &mut Vec<(Place, Place, Purse)>, who: &str, reward: u64) {
 
 /// Ends a claim that was found wrong, and pays those judges who said so.
 fn refute(id: &str, claim: &Claim, judges: &[&str]) -> Vec<(Place, Place, Purse)> {
-    let mut moves = release(id, claim, false);
-    moves.push((Place::Stake(id.into()), Place::Person(claim.disputed_by.clone()), claim.stake));
+    // The payer gets the reward back and up to its amount from the bond, less a fee.
+    // The remainder goes to fees so a payer cannot profit by paying two judges to lie.
+    let [(reward_at, reward), (bond_at, mut bond), (stake_at, stake)] = claim.places(id);
+    let part = bond.take(claim.amount.min(bond.sum())).unwrap_or_default();
+    let mut moves = Vec::with_capacity(5 + judges.len());
+    moves.push((bond_at.clone(), Place::Fees, bond));
+    moves.push((reward_at, Place::Person(claim.payer.clone()), reward));
+    moves.extend(hand_over(bond_at, &claim.payer, part));
+    moves.push((stake_at, Place::Person(claim.disputed_by.clone()), stake));
     judges.iter().for_each(|judge| pay_judge(&mut moves, judge, claim.amount));
     moves
-}
-
-/// Ends a claim: the winner gets back what they set aside, and as much as the reward from the loser, less a fee. What is
-/// left of a bond goes to the fees as well. With all of it, a payer could pay two judges to lie.
-fn release(id: &str, claim: &Claim, is_right: bool) -> Vec<(Place, Place, Purse)> {
-    let [(reward_at, reward), (bond_at, mut bond), _] = claim.places(id);
-    if is_right {
-        let back = (bond_at, Place::Person(claim.by.clone()), bond);
-        return [back].into_iter().chain(hand_over(reward_at, &claim.by, reward)).collect();
-    }
-    // (there is less if free tokens ended meanwhile)
-    let part = bond.take(claim.amount.min(bond.sum())).unwrap_or_default();
-    let back = (reward_at, Place::Person(claim.payer.clone()), reward);
-    [(bond_at.clone(), Place::Fees, bond), back].into_iter().chain(hand_over(bond_at, &claim.payer, part)).collect()
 }
 
 fn more_than_fee(digits: &str) -> Result<u64, String> {
