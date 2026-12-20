@@ -1644,14 +1644,14 @@ impl Ledger {
         // (every day asks for these)
         let was_due = before.as_ref().and_then(|claim| claim.due(key));
         if was_due != is_due {
-            was_due.into_iter().for_each(|place| self.lists.remove(&place));
+            was_due.into_iter().for_each(|place| self.lists.remove_owned(place));
             is_due.into_iter().for_each(|place| self.lists.insert(place, ()));
         }
         if !self.rebuild {
             let lists = || before.map_or(Vec::new(), |claim| claim.lists(key));
             if is_over {
                 for place in self.changed.remove(&id).unwrap_or_else(lists) {
-                    self.lists.remove(&place);
+                    self.lists.remove_owned(place);
                 }
             } else {
                 self.changed.entry(id.clone()).or_insert_with(lists);
