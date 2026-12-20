@@ -540,6 +540,9 @@ impl ListIds {
             && keys.iter().map(|key| key.len()).sum::<usize>() >= 24 * keys.len();
         if ranks {
             ids.ranges = Vec::with_capacity(count).into();
+        } else if ids.dictionary.prefixes.is_empty() && count >= 16384 && prefix.len() >= 4 {
+            // At least three bytes saved per index key, after trying longer prefixes and ranks.
+            ids.dictionary.prefixes.push(prefix.into());
         }
         (ids, ranks)
     }
@@ -651,8 +654,9 @@ struct OpenClaims {
 
 impl OpenClaims {
     // Validated proofs are either empty or a scheme and 64 hex digits.
-    // The first 64 recurring proofs use one byte. The rest use two base-64 digits.
-    const SLOTS: usize = 4096;
+    // Use every printable non-space ASCII byte. Codes stay internal to open rows.
+    const RADIX: usize = (b'~' - b'!' + 1) as usize;
+    const SLOTS: usize = Self::RADIX * Self::RADIX;
 
     fn proof_at(&self, slot: usize) -> &str {
         let (len, bytes) = self.proofs[slot].as_flattened().split_first().unwrap();
@@ -716,15 +720,15 @@ impl OpenClaims {
         };
         self.proof_buffer = std::mem::take(&mut c.proof);
         self.counts[slot] += 1;
-        let digits = [b'!' + (slot / 64) as u8, b'!' + (slot % 64) as u8];
-        c.proof = std::str::from_utf8(&digits[usize::from(slot < 64)..]).unwrap().into();
+        let digits = [b'!' + (slot / Self::RADIX) as u8, b'!' + (slot % Self::RADIX) as u8];
+        c.proof = std::str::from_utf8(&digits[usize::from(slot < Self::RADIX)..]).unwrap().into();
         c
     }
 
     fn code(proof: &str) -> Option<usize> {
         match proof.as_bytes() {
             [code] => Some(usize::from(*code - b'!')),
-            [a, b] => Some(usize::from(*a - b'!') * 64 + usize::from(*b - b'!')),
+            [a, b] => Some(usize::from(*a - b'!') * Self::RADIX + usize::from(*b - b'!')),
             _ => None,
         }
     }
@@ -787,7 +791,19 @@ impl OpenClaims {
     }
 
     fn values(&self) -> impl Iterator<Item = Claim<&str>> {
-        self.rows.value_views(Claim::borrowed).map(|c| self.borrow(c.expect("same claim layout")))
+        // Repeated proof slots need UTF-8 validation only once per dense scan.
+        let slots = if self.rows.scan_bound() >= 4 * self.proofs.len() {
+            (0..self.proofs.len()).map(|i| self.proof_at(i)).collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        self.rows.value_views(Claim::borrowed).map(move |c| {
+            let mut c = c.expect("same claim layout");
+            if let Some(slot) = Self::code(c.proof) {
+                c.proof = slots.get(slot).copied().unwrap_or_else(|| self.proof_at(slot));
+            }
+            c
+        })
     }
 }
 
@@ -3370,6 +3386,25 @@ fn a_single_outlier_cannot_break_order_or_hide_a_shared_group() {
 }
 
 #[test]
+fn short_shared_prefix_preserves_order_for_late_arrivals() {
+    let mut open = Map::default();
+    for i in 0..16384 {
+        open.insert(name!("job-{i:05}"), Claim::default());
+    }
+    open.parts();
+    let (ids, ranks) = ListIds::choose(&open, 16384);
+    assert!(!ranks);
+    assert_eq!(ids.dictionary.prefixes.as_slice(), ["job-"]);
+    let names = ["job", "job-", "job-00000", "job-00000가", "job-16383", "job.", "주문"];
+    let codes = names.map(|id| ids.encode(id).unwrap());
+    assert_eq!(codes[2].len(), 6);
+    assert!(codes.windows(2).all(|pair| pair[0] < pair[1]));
+    for (code, id) in codes.iter().zip(names) {
+        assert_eq!(ids.decode(code), id);
+    }
+}
+
+#[test]
 fn ordered_codes_preserve_dictionary_entries_gaps_and_cursors() {
     let mut ids = ListIds::default();
     let mut all = vec![String::new(), "a".into(), "힣".into()];
@@ -3734,27 +3769,28 @@ fn recurring_proofs_enter_after_unique_orders_and_never_alias() {
     assert_eq!(open.recent.len(), OpenClaims::SLOTS);
     // An evicted hint starts over. Even a false hit stores only the incoming proof.
     open.recent.clear();
-    open.recent.insert(open.hash.hash_one(&claim(4096).proof));
-    let first = open.pack(claim(4096));
+    open.recent.insert(open.hash.hash_one(&claim(OpenClaims::SLOTS).proof));
+    let first = open.pack(claim(OpenClaims::SLOTS));
     assert_eq!(first.proof.len(), 1);
     for i in 1..OpenClaims::SLOTS {
         assert_eq!(open.pack(claim(i)), claim(i));
         let stored = open.pack(claim(i));
-        assert_eq!(stored.proof.len(), if i < 64 { 1 } else { 2 });
+        assert_eq!(stored.proof.len(), if i < OpenClaims::RADIX { 1 } else { 2 });
         assert_eq!(OpenClaims::code(&stored.proof), Some(i));
+        assert!(stored.proof.bytes().all(|b| b.is_ascii_graphic()));
         assert_ne!(stored.proof, first.proof);
         assert_eq!(open.expand(stored), claim(i));
     }
     assert_eq!(open.proofs.len(), OpenClaims::SLOTS);
     for _ in 0..2 {
-        assert_eq!(open.pack(claim(8192)), claim(8192));
-        assert_eq!(open.pack(claim(4096)), first);
+        assert_eq!(open.pack(claim(OpenClaims::SLOTS + 1)), claim(OpenClaims::SLOTS + 1));
+        assert_eq!(open.pack(claim(OpenClaims::SLOTS)), first);
     }
-    open.tags.insert(open.hash.hash_one(&claim(8192).proof), 0);
-    assert_eq!(open.pack(claim(8192)), claim(8192));
+    open.tags.insert(open.hash.hash_one(&claim(OpenClaims::SLOTS + 1).proof), 0);
+    assert_eq!(open.pack(claim(OpenClaims::SLOTS + 1)), claim(OpenClaims::SLOTS + 1));
     open.tags.clear();
-    assert_eq!(open.pack(claim(4096)), first);
-    assert_eq!(open.expand(first), claim(4096));
+    assert_eq!(open.pack(claim(OpenClaims::SLOTS)), first);
+    assert_eq!(open.expand(first), claim(OpenClaims::SLOTS));
 }
 
 #[test]
