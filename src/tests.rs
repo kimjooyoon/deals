@@ -2462,3 +2462,45 @@ fn activity_watch_tracks_paid_receipts_and_net_balances_independently() {
     l.watch_activity(&["m"], "end");
     assert!(l.activity_changes(&next, "end").is_none());
 }
+
+#[test]
+fn activity_watch_expands_reordered_and_repeated_payers_once_per_position() {
+    for (block, copies) in [
+        (vec![], 1),
+        (vec!["하나"], 1000),
+        (vec!["z", "가", "a", "가", "나다", "z", "aa", "0"], 125),
+        (vec!["xyz1", "abc2", "xyz1", "abc1", "xyz2"], 199),
+        (vec!["가나", "가다", "다나", "다나", "가나", "가다", "다나"], 1),
+    ] {
+        let payers = block.repeat(copies);
+        let mut l = ledger();
+        for line in ["deposit z 11", "grant 가 10", "deposit abc2 2"] {
+            add(&mut l, line).unwrap();
+        }
+        let (mut token, mut rows) = l.watch_activity(&payers, "start");
+        let all = |l: &Ledger| payers.iter().map(|p| l.activity(p)).collect::<Vec<_>>();
+        assert_eq!(rows, all(&l));
+        for (i, events) in [
+            "deposit a 12\ndeposit 가 1\ndeposit 가 2\ndeposit 하나 1\ndeposit xyz1 1\ndeposit 다나 1",
+            "season\ndeposit 0 1\ndeposit aa 1\ndeposit 나다 1\ndeposit xyz2 2\ndeposit 가나 2",
+            "deposit xyz1 4\ndeposit abc1 1\ndeposit 하나 3\ndeposit 가다 4\ndeposit z 2",
+            "deposit absent 10",
+        ]
+        .iter()
+        .enumerate()
+        {
+            for line in events.lines() {
+                add(&mut l, line).unwrap();
+            }
+            let expected = all(&l);
+            let delta =
+                expected.iter().enumerate().filter(|(i, v)| rows[*i] != **v).map(|(i, &v)| (i, v)).collect::<Vec<_>>();
+            let (next, changes) = l.activity_changes(&token, &i.to_string()).unwrap();
+            assert_eq!(changes, delta);
+            assert_eq!(next == token, changes.is_empty());
+            assert!(l.activity_changes(&next, "again").unwrap().1.is_empty());
+            token = next;
+            rows = expected;
+        }
+    }
+}

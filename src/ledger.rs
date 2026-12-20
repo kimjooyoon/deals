@@ -156,11 +156,37 @@ impl Purchases {
 /// Paid jobs, gross rewards, last payment day, free and earned funds.
 pub type Activity = (u64, u64, Option<u64>, u64, u64);
 
-#[derive(Default)]
 struct ActivityWatch {
     token: String,
-    accounts: HashMap<Name, (Activity, Vec<usize>)>,
-    pending: HashSet<Name>,
+    names: String,
+    slots: Vec<ActivitySlot>,
+    order: Vec<usize>,
+    width: usize,
+    len: usize,
+    pending: Vec<usize>,
+}
+
+struct ActivitySlot {
+    end: usize,
+    through: usize,
+    last: Activity,
+    pending: bool,
+}
+
+impl ActivityWatch {
+    fn payer(&self, i: usize) -> &str {
+        let start = if i == 0 { 0 } else { self.slots[i - 1].end };
+        &self.names[start..self.slots[i].end]
+    }
+
+    fn mark(&mut self, who: &str) {
+        if let Some(i) = watch_index(who, self.slots.len(), |i| self.payer(i))
+            && !self.slots[i].pending
+        {
+            self.pending.push(i);
+            self.slots[i].pending = true;
+        }
+    }
 }
 
 impl Ledger {
@@ -178,27 +204,61 @@ impl Ledger {
         hash.update(b"activity:");
         hash.update((revision.len() as u64).to_le_bytes());
         hash.update(revision);
-        let mut watch = Box::<ActivityWatch>::default();
-        let mut rows = Vec::with_capacity(payers.len());
-        for (i, &payer) in payers.iter().enumerate() {
+        for &payer in payers {
             hash.update((payer.len() as u64).to_le_bytes());
             hash.update(payer);
-            let (row, positions) =
-                watch.accounts.entry(payer.into()).or_insert_with(|| (self.activity(payer), Vec::new()));
-            rows.push(*row);
-            positions.push(i);
+        }
+        // Only the first repeating block needs an index. Keep the token bound to the full input.
+        let len = payers.len();
+        let width = watch_period(payers);
+        let block = &payers[..width];
+        let order = watch_order(block);
+        let position = |i: usize| if order.is_empty() { i } else { order[i] };
+        let mut rows = vec![Activity::default(); len];
+        // Size both buffers by distinct payers, including non-periodic duplicates.
+        let (mut count, mut bytes) = (0, 0);
+        for i in 0..width {
+            let payer = block[position(i)];
+            if i == 0 || payer != block[position(i - 1)] {
+                count += 1;
+                bytes += payer.len();
+            }
+        }
+        let mut names = String::with_capacity(bytes);
+        let mut slots = Vec::with_capacity(count);
+        let mut i = 0;
+        while i < width {
+            let payer = block[position(i)];
+            names.push_str(payer);
+            let last = self.activity(payer);
+            while i < width && block[position(i)] == payer {
+                rows[position(i)] = last;
+                i += 1;
+            }
+            slots.push(ActivitySlot { end: names.len(), through: i, last, pending: false });
+        }
+        if width < len {
+            let (first, rest) = rows.split_at_mut(width);
+            for copy in rest.chunks_exact_mut(width) {
+                copy.copy_from_slice(first);
+            }
         }
         let token = lines::to_hex(&hash.finalize());
-        watch.token = token.clone();
-        *self.activity_watch.lock().unwrap() = Some(watch);
+        *self.activity_watch.lock().unwrap() = Some(Box::new(ActivityWatch {
+            token: token.clone(),
+            names,
+            slots,
+            order,
+            width,
+            len,
+            pending: Vec::new(),
+        }));
         (token, rows)
     }
 
-    fn mark_activity(&mut self, who: &Name) {
-        if let Some(watch) = self.activity_watch.get_mut().unwrap()
-            && watch.accounts.contains_key(who)
-        {
-            watch.pending.insert(who.clone());
+    fn mark_activity(&mut self, who: &str) {
+        if let Some(watch) = self.activity_watch.get_mut().unwrap() {
+            watch.mark(who);
         }
     }
 
@@ -207,12 +267,17 @@ impl Ledger {
         let mut guard = self.activity_watch.lock().unwrap();
         let watch = guard.as_mut().filter(|w| w.token == token)?;
         let mut changes = Vec::new();
-        for payer in watch.pending.drain() {
-            let row = self.activity(&payer);
-            let (old, positions) = watch.accounts.get_mut(&payer).unwrap();
-            if row != *old {
-                *old = row;
-                changes.extend(positions.iter().map(|&i| (i, row)));
+        while let Some(i) = watch.pending.pop() {
+            let row = self.activity(watch.payer(i));
+            let start = if i == 0 { 0 } else { watch.slots[i - 1].through };
+            let slot = &mut watch.slots[i];
+            slot.pending = false;
+            if row != slot.last {
+                slot.last = row;
+                for j in start..slot.through {
+                    let pos = if watch.order.is_empty() { j } else { watch.order[j] };
+                    changes.extend((pos..watch.len).step_by(watch.width).map(|k| (k, row)));
+                }
             }
         }
         if !changes.is_empty() {
@@ -246,6 +311,19 @@ struct WatchSlot {
 
 fn watch_key(id: &str) -> (usize, &str) {
     (id.len(), id)
+}
+
+fn watch_index<'a>(id: &str, mut hi: usize, name: impl Fn(usize) -> &'a str) -> Option<usize> {
+    let mut lo = 0;
+    while lo < hi {
+        let i = lo + (hi - lo) / 2;
+        match watch_key(name(i)).cmp(&watch_key(id)) {
+            std::cmp::Ordering::Less => lo = i + 1,
+            std::cmp::Ordering::Greater => hi = i,
+            std::cmp::Ordering::Equal => return Some(i),
+        }
+    }
+    None
 }
 
 // Any exact repetition count divides the input length. Test its prime factors
@@ -314,28 +392,12 @@ impl PhaseWatch {
 
     fn record(&mut self, id: &str, phase: Phase, doubted: bool) {
         let Some(id) = id.strip_prefix(&self.prefix) else { return };
-        let (mut lo, mut hi) = (0, self.slots.len());
-        while lo < hi {
-            let i = lo + (hi - lo) / 2;
-            let name = self.id(i);
-            match watch_key(name).cmp(&watch_key(id)) {
-                std::cmp::Ordering::Less => {
-                    lo = i + 1;
-                    continue;
-                }
-                std::cmp::Ordering::Greater => {
-                    hi = i;
-                    continue;
-                }
-                std::cmp::Ordering::Equal => {}
-            }
-            let slot = &mut self.slots[i];
-            if slot.next.is_none() {
-                self.pending.push(i);
-            }
-            slot.next = Some((phase, doubted));
-            return;
+        let Some(i) = watch_index(id, self.slots.len(), |i| self.id(i)) else { return };
+        let slot = &mut self.slots[i];
+        if slot.next.is_none() {
+            self.pending.push(i);
         }
+        slot.next = Some((phase, doubted));
     }
 }
 
