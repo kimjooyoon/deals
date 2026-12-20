@@ -767,6 +767,7 @@ pub struct Ledger {
     audited: std::sync::OnceLock<(u64, u64)>,
     // Immutable paid results only. Keep this local to the ledger and out of snapshots.
     recent_sources: std::sync::Mutex<Vec<Origin>>,
+    demand_marker: std::sync::Mutex<Option<DemandMarker>>,
     exact_marker: std::sync::Mutex<Option<ExactMarker>>,
     exact_changes: VecDeque<ExactChange>,
     skipped: std::sync::Mutex<Option<Box<Skipped>>>,
@@ -795,6 +796,21 @@ pub struct Ledger {
     /// Latest original paid delivery per maker and proof. References never replace originals.
     sources: lines::Table,
     source_rows: lines::Array<u32>,
+}
+
+/// Session-local identity for one maker's text demand. Excluded proof orders
+/// only affect the number scanned and skipped. Never use as a payment revision.
+#[derive(Clone, Debug)]
+pub struct DemandMarker(std::sync::Arc<str>, isize);
+
+impl DemandMarker {
+    /// Net change to both counters, or None when a full scan is needed.
+    pub fn skipped_since(&self, previous: &Self) -> Option<isize> {
+        if !std::sync::Arc::ptr_eq(&self.0, &previous.0) {
+            return None;
+        }
+        self.1.checked_sub(previous.1)
+    }
 }
 
 /// In-memory identity for one maker's exact reward inputs. Never a ledger revision or payment authority.
@@ -851,6 +867,36 @@ struct OfferWatch {
 }
 
 impl Ledger {
+    /// A switch of maker or a new ledger always starts a fresh ranking.
+    pub fn demand_marker(&self, who: &str) -> DemandMarker {
+        let mut slot = self.demand_marker.lock().unwrap();
+        if let Some(current) = slot.as_ref()
+            && current.0.as_ref() == who
+        {
+            return current.clone();
+        }
+        slot.insert(DemandMarker(who.into(), 0)).clone()
+    }
+
+    fn demand_changed(&mut self, claim: &Claim, added: bool) {
+        let slot = self.demand_marker.get_mut().unwrap();
+        let Some(current) = slot else { return };
+        let who = current.0.as_ref();
+        if claim.proof.is_empty() || (!claim.by.is_empty() && claim.by.as_str() != who) {
+            return;
+        }
+        // Resolve a coded offer before its slot is released. A registered
+        // check is immutable. Conservatively rescan even for program checks.
+        let proof = self.open.lookup(&claim.proof).unwrap_or(&claim.proof);
+        if (claim.payer.as_str() == who || !proof.starts_with("check-"))
+            && let Some(next) = current.1.checked_add(if added { 1 } else { -1 })
+        {
+            current.1 = next;
+        } else {
+            *slot = None;
+        }
+    }
+
     /// Equal markers imply identical eligible exact offers and earnings for this maker.
     /// Switching makers or reopening the ledger conservatively invalidates the prior marker.
     pub fn exact_marker(&self, who: &str) -> ExactMarker {
@@ -2343,6 +2389,7 @@ impl Ledger {
                 watch.record(&id, phase, claim.is_doubted);
             }
             if phase == Phase::Offered {
+                self.demand_changed(&claim, true);
                 self.exact_offer_changed(&claim, true);
                 self.offer_changed(&id, true);
                 self.inserted_offer(&id, &claim);
@@ -2389,6 +2436,7 @@ impl Ledger {
         let mut before = None;
         self.open.rows.update(id.clone(), |there| before = std::mem::replace(there, next));
         if let Some(old) = before.as_ref().filter(|c| c.phase == Phase::Offered) {
+            self.demand_changed(old, false);
             self.exact_offer_changed(old, false);
             // The remaining indexes only distinguish empty and nonempty proofs.
             self.open.release(old);
@@ -3819,4 +3867,42 @@ fn paid_proof_storage_can_be_reused_after_mismatch_and_archive_failure() {
     }
     assert_eq!(ledger.paid_source("m", &proof(1)).unwrap(), "b1");
     assert_eq!(ledger.paid_source("m", &proof(2)).unwrap(), "src2");
+}
+
+#[test]
+fn demand_tracks_skipped_proofs_and_invalidates_on_text_changes() {
+    use lines::Document;
+    let mut l = Ledger::default();
+    let rule = format!("check-{}", check::hash(b"has x"));
+    let digest = format!("sha256-{}", check::hash(b"x"));
+    for event in ["deposit p 500", "deposit m 100", "check 6861732078", &format!("offer existing p 20 {digest}")] {
+        l.add(0, event).unwrap();
+    }
+    let initial = l.demand_marker("m");
+    for (event, expected) in [
+        ("cancel existing p".to_string(), -1),
+        ("offer manual p 20".into(), -1),
+        (format!("offer private p 20 other {rule}"), -1),
+        (format!("offer self m 20 {rule}"), 0),
+        (format!("offer hash p 30 m {digest}"), 1),
+        ("prove hash m 78".into(), 0),
+        ("cancel self m".into(), -1),
+    ] {
+        l.add(0, &event).unwrap();
+        assert_eq!(l.demand_marker("m").skipped_since(&initial), Some(expected));
+    }
+    for line in [
+        format!("offer one p 20 {rule}"),
+        format!("offer two p 20 m {rule}"),
+        "cancel one p".into(),
+        "cancel two p".into(),
+    ] {
+        let before = l.demand_marker("m");
+        l.add(0, &line).unwrap();
+        assert_eq!(l.demand_marker("m").skipped_since(&before), None);
+    }
+    let end = l.demand_marker("m");
+    assert_eq!(l.demand_marker("other").skipped_since(&end), None);
+    assert_eq!(l.demand_marker("m").skipped_since(&end), None);
+    assert_eq!(Ledger::default().demand_marker("m").skipped_since(&end), None);
 }
