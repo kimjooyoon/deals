@@ -116,15 +116,17 @@ struct Purchases {
 }
 
 impl Purchases {
-    fn counts(claim: &Claim) -> bool {
-        claim.phase == Phase::Paid && claim.amount > 0
+    fn record(&mut self, claim: &Claim) {
+        if claim.phase == Phase::Paid {
+            self.payment(claim.amount, claim.since);
+        }
     }
 
-    fn record(&mut self, claim: &Claim) {
-        if Self::counts(claim) {
+    fn payment(&mut self, amount: u64, day: u64) {
+        if amount > 0 {
             self.jobs += 1;
-            self.gross += claim.amount;
-            self.last = self.last.max(Some(claim.since));
+            self.gross += amount;
+            self.last = self.last.max(Some(day));
         }
     }
 }
@@ -156,7 +158,7 @@ impl PhaseWatch {
         &self.names[start..self.slots[i].end]
     }
 
-    fn record(&mut self, id: &str, claim: &Claim) {
+    fn record(&mut self, id: &str, phase: Phase, doubted: bool) {
         let tag = self.hash.hash_one(id) as u32;
         let bucket = tag as usize % (self.buckets.len() - 1);
         let base = self.buckets[bucket];
@@ -173,7 +175,7 @@ impl PhaseWatch {
             if slot.next.is_none() {
                 self.pending.push(base + offset);
             }
-            slot.next = Some((claim.phase, claim.is_doubted));
+            slot.next = Some((phase, doubted));
         }
     }
 }
@@ -322,6 +324,29 @@ impl std::ops::Deref for Ledger {
     fn deref(&self) -> &State {
         &self.state
     }
+}
+
+/// The archive already holds the complete receipt. Only these fields are needed to post a payment.
+struct Payment {
+    by: Name,
+    payer: Name,
+    reward: Purse,
+    bond: Purse,
+    archive: lines::Prepared<Claim>,
+}
+
+impl Payment {
+    fn new(claim: Claim, archive: lines::Prepared<Claim>) -> Self {
+        debug_assert_eq!(claim.phase, Phase::Paid);
+        debug_assert_eq!(claim.amount, claim.reward.sum());
+        debug_assert_eq!(claim.stake, Purse::default());
+        Self { by: claim.by, payer: claim.payer, reward: claim.reward, bond: claim.bond, archive }
+    }
+}
+
+enum Ending {
+    Pay(Payment),
+    Other(Box<Claim>, Option<lines::Prepared<Claim>>),
 }
 
 /// What an event does.
@@ -936,7 +961,7 @@ impl Ledger {
                 .zip(claim.people())
                 .map(|((place, part), who)| (place, Place::Person(who.clone()), part))
                 .collect(),
-            Phase::Paid => Vec::new(), // apply credits the maker once, including any bond.
+            Phase::Paid => Vec::new(), // pay credits the maker once, including any bond.
             _ => unreachable!("only the outcomes of ending"),
         };
         Change { moves, claim: Some((id.into(), claim)), ..Change::default() }
@@ -1004,7 +1029,12 @@ impl lines::Document for Ledger {
         // Discover and encode the whole event before publishing any change to balances or the day.
         let prepare = |id: Name, mut claim: Claim| {
             let archive = claim.archive()?;
-            Ok::<_, String>((id, claim, archive))
+            let ending = if claim.phase == Phase::Paid {
+                Ending::Pay(Payment::new(claim, archive.unwrap()))
+            } else {
+                Ending::Other(Box::new(claim), archive)
+            };
+            Ok::<_, String>((id, ending))
         };
         let ended: Vec<_> = if change.day {
             let day = self.day + 1;
@@ -1047,7 +1077,7 @@ impl lines::Document for Ledger {
         let already_removed = change.day
             && ended.len() >= 1024
             && self.changed.is_empty()
-            && ended.iter().all(|(_, claim, _)| claim.phase == Phase::Paid)
+            && ended.iter().all(|(_, end)| matches!(end, Ending::Pay(_)))
             && (!self.rebuild || self.open.prefix_len("", ended.len() * 16 + 1) <= ended.len() * 16)
             && self.lists.prefix_len("", ended.len() * 32 + 1) <= ended.len() * 32;
         if already_removed && self.open.prefix_len("", ended.len() + 1) == ended.len() {
@@ -1055,7 +1085,7 @@ impl lines::Document for Ledger {
             self.open = Map::default();
             self.lists = Map::default();
         } else if already_removed {
-            let paid: HashSet<&[u8]> = ended.iter().map(|(id, _, _)| id.as_bytes()).collect();
+            let paid: HashSet<&[u8]> = ended.iter().map(|(id, _)| id.as_bytes()).collect();
             let first = *paid.iter().min().unwrap();
             let last = *paid.iter().max().unwrap();
             // Every list key ends in the exact claim ID. IDs cannot contain spaces.
@@ -1063,16 +1093,59 @@ impl lines::Document for Ledger {
             self.open.retain_keys(keep);
             self.lists.retain_keys(|key| keep(key.rsplit(|b| *b == b' ').next().unwrap()));
         }
-        self.apply(change, archive, false);
-        for (id, claim, archive) in ended {
-            self.apply(Self::end(&id, claim), archive, already_removed);
+        self.apply(change, archive);
+        for (id, ending) in ended {
+            match ending {
+                Ending::Pay(payment) => self.pay(id, payment, already_removed),
+                Ending::Other(claim, archive) => self.apply(Self::end(&id, *claim), archive),
+            }
         }
         Ok(())
     }
 }
 
 impl Ledger {
-    fn apply(&mut self, mut change: Change, archive: Option<lines::Prepared<Claim>>, already_removed: bool) {
+    fn pay(&mut self, id: Name, payment: Payment, removed: bool) {
+        let Payment { by, payer, reward, bond, archive } = payment;
+        let (fee, mut credit) = reward.split_fee();
+        add(&mut credit, bond);
+        add(&mut self.state.fees, fee);
+        let product = Self::product(&id, &by);
+        self.put(&Place::Person(by), &mut None, |purse| add(purse, credit));
+        if let Some(watch) = self.watch.get_mut().unwrap() {
+            watch.record(&id, Phase::Paid, false);
+        }
+        self.commit(&id, payer, &product, archive, reward.sum());
+        if !removed {
+            self.update_open(id, Phase::Paid, None);
+        }
+    }
+
+    fn product(id: &str, maker: &str) -> Name {
+        let product = id.rsplit_once('.').map_or("", |(_, product)| product);
+        name!("{maker} {product}")
+    }
+
+    fn commit(&mut self, id: &str, payer: Name, product: &str, archive: lines::Prepared<Claim>, gross: u64) {
+        let groups = [&*payer, first(id), product];
+        let day = self.day;
+        match self.over.commit_with_history(id, groups, archive, 0) {
+            Prior::One(first) => {
+                let mut totals = Purchases::default();
+                totals.record(&first);
+                totals.payment(gross, day);
+                if totals.jobs > 0 {
+                    self.purchases.insert(payer, totals);
+                }
+            }
+            Prior::Many if gross > 0 => {
+                self.purchases.update(payer, |entry| entry.get_or_insert_default().payment(gross, day))
+            }
+            _ => {}
+        }
+    }
+
+    fn apply(&mut self, mut change: Change, archive: Option<lines::Prepared<Claim>>) {
         if let Some((place, part)) = change.issued {
             add(&mut self.state.issued, part);
             self.put(&place, &mut None, |purse| add(purse, part));
@@ -1087,36 +1160,10 @@ impl Ledger {
         state.judges.extend(change.judge);
         state.checks.extend(change.check);
         state.day += u64::from(change.day);
-        if let Some((id, mut claim)) = change.claim {
-            if claim.phase == Phase::Paid {
-                // All paid claims release the reward and return the bond to the same maker.
-                let (fee, mut credit) = std::mem::take(&mut claim.reward).split_fee();
-                add(&mut credit, std::mem::take(&mut claim.bond));
-                add(&mut self.state.fees, fee);
-                self.put(&Place::Person(claim.by.clone()), &mut None, |purse| add(purse, credit));
-            }
-            if let Some(watch) = self.watch.get_mut().unwrap() {
-                watch.record(&id, &claim);
-            }
-            // New offers have passed the duplicate check, have no deadline in the
-            // due list and will be indexed together at the end of the initial load.
-            if self.rebuild && claim.phase == Phase::Offered {
-                self.open.insert(id, claim);
-                return;
-            }
-            let is_undecided = |claim: &Claim| {
-                matches!(claim.phase, Phase::Disputed | Phase::Lapsed) && claim.disputed_by == claim.payer
-            };
-            let has_lapsed = matches!(claim.phase, Phase::Lapsed | Phase::Open) && claim.judged_by.is_empty();
-            let (phase, is_over, is_due, is_now) =
-                (claim.phase, claim.phase.is_over(), claim.due(&id), is_undecided(&claim));
-            // (no name has a space in it)
-            let failed = matches!(phase, Phase::Refuted | Phase::Ignored);
-            // (the product is what follows the last dot)
-            let product = id.rsplit_once('.').map_or("", |(_, product)| product);
-            let of_product = (failed || phase == Phase::Paid).then(|| name!("{} {product}", claim.by));
-            if is_over {
-                if change.brings && phase == Phase::Paid && !claim.proof.is_empty() {
+        if let Some((id, claim)) = change.claim {
+            let phase = claim.phase;
+            if phase == Phase::Paid {
+                if change.brings && !claim.proof.is_empty() {
                     let key = name!("{} {}", claim.by, claim.proof);
                     let row = self.over.next_number();
                     if let Some((slot, _)) = self.source_slot(&key, &claim.by, &claim.proof) {
@@ -1126,67 +1173,75 @@ impl Ledger {
                         self.source_rows.push(row);
                     }
                 }
+                self.pay(id, Payment::new(claim, archive.unwrap()), false);
+                return;
+            }
+            if let Some(watch) = self.watch.get_mut().unwrap() {
+                watch.record(&id, phase, claim.is_doubted);
+            }
+            if self.rebuild && phase == Phase::Offered {
+                self.open.insert(id, claim);
+                return;
+            }
+            if phase.is_over() {
+                let failed = matches!(phase, Phase::Refuted | Phase::Ignored);
+                let product = failed.then(|| Self::product(&id, &claim.by));
                 debug_assert_eq!((claim.reward, claim.bond, claim.stake), Default::default());
-                let groups = [&*claim.payer, first(&id), of_product.as_deref().unwrap_or_default()];
-                let archive = archive.expect("prepared before applying a finished claim");
-                match self.over.commit_with_history(&id, groups, archive, 0) {
-                    Prior::One(first) => {
-                        let mut totals = Purchases::default();
-                        totals.record(&first);
-                        totals.record(&claim);
-                        if totals.jobs > 0 {
-                            self.purchases.insert(claim.payer.clone(), totals);
-                        }
-                    }
-                    Prior::Many if Purchases::counts(&claim) => {
-                        self.purchases
-                            .update(claim.payer.clone(), |entry| entry.get_or_insert_default().record(&claim));
-                    }
-                    _ => {}
-                }
-                // Named deposits, withdrawals and transfers never occupied an open claim or a deadline.
-                if phase == Phase::Given || already_removed {
+                self.commit(&id, claim.payer.clone(), product.as_deref().unwrap_or_default(), archive.unwrap(), 0);
+                if phase == Phase::Given {
                     return;
                 }
+                for name in (phase == Phase::Refuted).then(|| claim.by.clone()).into_iter().chain(product) {
+                    self.lost.update(name, |count| *count = Some(count.unwrap_or(0) + 1));
+                }
             }
-            let of_maker = (phase == Phase::Refuted).then(|| claim.by.clone());
-            for name in of_maker.into_iter().chain(of_product.filter(|_| failed)) {
-                self.lost.update(name, |count| *count = Some(count.unwrap_or(0) + 1));
-            }
-            let mut before = None;
-            self.open.update(id.clone(), |there| before = std::mem::replace(there, (!is_over).then_some(claim)));
-            if let Some(before) = before.as_ref().filter(|before| is_undecided(before) != is_now) {
-                self.undecided.update(before.payer.clone(), |count| {
-                    let known = count.unwrap_or(0);
-                    *count = Some(if is_now { known + 1 } else { known - 1 });
-                });
-            }
-            if !matches!(phase, Phase::Disputed | Phase::Paid)
-                && before.as_ref().is_some_and(|before| before.phase == Phase::Disputed)
-            {
-                self.state.ended += 1;
-                self.state.lapsed += u64::from(has_lapsed);
-            }
-            // (every day asks for these)
-            let was_due = before.as_ref().and_then(|claim| claim.due(&id));
-            if was_due != is_due {
-                was_due.into_iter().for_each(|place| self.lists.remove(&place));
-                is_due.into_iter().for_each(|place| self.lists.insert(place, ()));
-            }
-            if !self.rebuild {
-                let lists = || before.map_or(Vec::new(), |claim| claim.lists(&id));
-                if is_over {
-                    for place in self.changed.remove(&id).unwrap_or_else(lists) {
-                        self.lists.remove(&place);
-                    }
-                } else {
-                    self.changed.entry(id.clone()).or_insert_with(lists);
-                    // Every previously indexed open claim has a payer row. Deadlines alone
-                    // are kept current during replay and need no per-claim change history.
-                    if self.changed.len() == 1024 && self.lists.prefix_len("of ", 1) == 0 {
-                        self.changed = HashMap::new();
-                        self.rebuild = true;
-                    }
+            self.update_open(id, phase, Some(claim));
+        }
+    }
+
+    fn update_open(&mut self, id: Name, phase: Phase, claim: Option<Claim>) {
+        // Only a payment has discarded its claim. A lapsed dispute still counts against its payer.
+        debug_assert_eq!(claim.is_none(), phase == Phase::Paid);
+        let is_undecided =
+            |claim: &Claim| matches!(claim.phase, Phase::Disputed | Phase::Lapsed) && claim.disputed_by == claim.payer;
+        let is_now = claim.as_ref().is_some_and(is_undecided);
+        let has_lapsed = matches!(phase, Phase::Lapsed | Phase::Open)
+            && claim.as_ref().is_some_and(|claim| claim.judged_by.is_empty());
+        let is_over = phase.is_over();
+        let is_due = claim.as_ref().and_then(|claim| claim.due(&id));
+        let mut before = None;
+        self.open.update(id.clone(), |there| before = std::mem::replace(there, claim.filter(|_| !is_over)));
+        if let Some(before) = before.as_ref().filter(|before| is_undecided(before) != is_now) {
+            self.undecided.update(before.payer.clone(), |count| {
+                let known = count.unwrap_or(0);
+                *count = Some(if is_now { known + 1 } else { known - 1 });
+            });
+        }
+        if !matches!(phase, Phase::Disputed | Phase::Paid)
+            && before.as_ref().is_some_and(|before| before.phase == Phase::Disputed)
+        {
+            self.state.ended += 1;
+            self.state.lapsed += u64::from(has_lapsed);
+        }
+        // (every day asks for these)
+        let was_due = before.as_ref().and_then(|claim| claim.due(&id));
+        if was_due != is_due {
+            was_due.into_iter().for_each(|place| self.lists.remove(&place));
+            is_due.into_iter().for_each(|place| self.lists.insert(place, ()));
+        }
+        if !self.rebuild {
+            let lists = || before.map_or(Vec::new(), |claim| claim.lists(&id));
+            if is_over {
+                for place in self.changed.remove(&id).unwrap_or_else(lists) {
+                    self.lists.remove(&place);
+                }
+            } else {
+                self.changed.entry(id.clone()).or_insert_with(lists);
+                // Every previously indexed open claim has a payer row. Deadlines alone
+                // are kept current during replay and need no per-claim change history.
+                if self.changed.len() == 1024 && self.lists.prefix_len("of ", 1) == 0 {
+                    self.changed = HashMap::new();
+                    self.rebuild = true;
                 }
             }
         }

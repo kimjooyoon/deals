@@ -1991,3 +1991,32 @@ fn a_fully_paid_batch_releases_mixed_bonds_once_and_accepts_new_work() {
     assert_eq!(l.list("due", "").next().unwrap().1, "again");
     assert_eq!(ask(&l, "audit", "")["adds_up"], true);
 }
+
+#[test]
+fn staged_payments_keep_full_receipts_and_dont_count_expired_rewards() {
+    use crate::ledger::FAIL_ARCHIVE;
+    let mut l = run(
+        "grant p 10\ndeposit p 100\ndeposit m 500\noffer old.a p 10 m\nclaim old.a m 61\nseason\noffer new.b p 21 m\nclaim new.b m 62\ndispute new.b dan\nclear new.b carl",
+    );
+    let (watch, _) = l.watch_phases(&["old.a", "new.b", "old.a"], "before");
+    for _ in 1..WINDOW {
+        add(&mut l, "day").unwrap();
+    }
+    let before = all(l.places());
+    FAIL_ARCHIVE.set(2);
+    assert!(l.add(0, "day").unwrap_err().contains("injected archive error"));
+    assert_eq!(before, all(l.places()));
+    assert_eq!(l.phase_changes(&watch, "failed").unwrap().1.len(), 0);
+    assert_eq!(l.usage("p")["paid_jobs"], 0);
+    add(&mut l, "day").unwrap();
+    assert_eq!(l.phase_changes(&watch, "after").unwrap().1["paid"], [0, 1, 2]);
+    drop(l.parts());
+    let receipt = l.find("new.b").unwrap();
+    assert_eq!(receipt.judged_by, "carl");
+    assert_eq!(receipt.disputed_by, "dan");
+    assert_eq!(receipt.content, Some(0));
+    assert_eq!(receipt.payout(), Some(Purse { free: 0, earned: 21 - fee(21) }));
+    assert_eq!(l.find("old.a").unwrap().payout(), Some(Purse::default()));
+    assert_eq!(l.usage("p"), json!({"payer":"p","day":WINDOW,"paid_jobs":1,"gross_rewards":21,"last_paid_day":WINDOW}));
+    assert_eq!(ask(&l, "audit", "")["adds_up"], true);
+}
