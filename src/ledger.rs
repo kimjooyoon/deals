@@ -412,6 +412,8 @@ impl ListIds {
 
 #[derive(Default)]
 pub struct Ledger {
+    // Immutable paid results only. Keep this local to the ledger and out of snapshots.
+    recent_sources: std::sync::Mutex<Vec<Origin>>,
     skipped: std::sync::Mutex<Option<Box<Skipped>>>,
     watch: std::sync::Mutex<Option<Box<PhaseWatch>>>,
     offers_since: std::sync::Mutex<Option<Box<OfferWatch>>>,
@@ -438,6 +440,13 @@ pub struct Ledger {
     /// Latest original paid delivery per maker and proof. References never replace originals.
     sources: lines::Table,
     source_rows: lines::Array<u32>,
+}
+
+struct Origin {
+    id: Name,
+    maker: Name,
+    proof: Name,
+    at: u64,
 }
 
 // One consecutive run of rejected orders. Bounds remain valid when the endpoint
@@ -566,7 +575,9 @@ impl Ledger {
             });
         let mut best = BinaryHeap::new();
         let mut floor = cost;
+        // Two alternating proofs are common in multi-source batches. Scope misses to this query.
         let mut last = None;
+        let mut previous = None;
         let mut scanned = 0;
         let mut seek = range.count > 0;
         let mut record = !seek;
@@ -597,8 +608,12 @@ impl Ledger {
                 None
             } else {
                 if last.as_ref().is_none_or(|(proof, _)| proof != c.proof) {
-                    let paid = self.paid_source(who, &c.proof);
-                    last = Some((c.proof, paid));
+                    if previous.as_ref().is_some_and(|(proof, _)| proof == c.proof) {
+                        std::mem::swap(&mut previous, &mut last);
+                    } else {
+                        let paid = self.paid_source(who, &c.proof);
+                        previous = last.replace((c.proof, paid));
+                    }
                 }
                 last.as_ref().and_then(|(_, src)| src.as_ref())
             };
@@ -1146,11 +1161,22 @@ impl Ledger {
                 }
                 if event == "reuse" {
                     // A paid proof is immutable. Copy its original offset, even across many reuses.
-                    let source = existing(content, Phase::Paid)?;
-                    if source.by != who || source.proof != claim.proof || source.content.is_none() {
-                        return Err(format!("{content} needs a paid proof by {who} with the same check as {id}"));
-                    }
-                    claim.content = source.content;
+                    let mut recent = self.recent_sources.lock().unwrap();
+                    let cached = recent.iter().find(|s| s.id == content && s.maker == who && s.proof == claim.proof);
+                    claim.content = Some(if let Some(source) = cached {
+                        source.at
+                    } else {
+                        let source = existing(content, Phase::Paid)?;
+                        let Some(at) = source.content.filter(|_| source.by == who && source.proof == claim.proof)
+                        else {
+                            return Err(format!("{content} needs a paid proof by {who} with the same check as {id}"));
+                        };
+                        if recent.len() == 4 {
+                            recent.remove(0);
+                        }
+                        recent.push(Origin { id: content.into(), maker: source.by, proof: source.proof, at });
+                        at
+                    });
                 } else {
                     if !self.is_right(&claim.proof, &check::bytes(content)?)? {
                         let wanted = self.rules(&claim.proof).unwrap_or(claim.proof.to_string());
@@ -1651,13 +1677,18 @@ impl Ledger {
             is_due.into_iter().for_each(|place| self.lists.insert(place, ()));
         }
         if !self.rebuild {
-            let lists = || before.map_or(Vec::new(), |claim| claim.lists(key));
             if is_over {
-                for place in self.changed.remove(&id).unwrap_or_else(lists) {
-                    self.lists.remove_owned(place);
+                if let Some(places) = self.changed.remove(&id) {
+                    for place in places {
+                        self.lists.remove_owned(place);
+                    }
+                } else if let Some(before) = before {
+                    before.each_list(key, &mut |place| {
+                        self.lists.remove_owned(name!("{place}"));
+                    });
                 }
             } else {
-                self.changed.entry(id.clone()).or_insert_with(lists);
+                self.changed.entry(id.clone()).or_insert_with(|| before.map_or(Vec::new(), |claim| claim.lists(key)));
                 // Every previously indexed open claim has a payer row. Deadlines alone
                 // are kept current during replay and need no per-claim change history.
                 if self.changed.len() == 1024 && self.lists.prefix_len("of ", 1) == 0 {
@@ -2336,4 +2367,37 @@ fn a_doubled_ranked_market_rebuilds_after_deadline_updates() {
     }
     assert_eq!(ledger.ids.encode("00001-long-ranked-order-id").unwrap().len(), 4);
     assert_eq!(ledger.list("of p", "00001-long-ranked-order-id").count(), 2047);
+}
+
+#[test]
+fn reuse_keeps_source_identity_across_hits_evictions_and_replacement_proofs() {
+    use lines::Document;
+    let mut ledger = Ledger::default();
+    let proof = format!("check-{}", check::hash(b"has x"));
+    let other = format!("sha256-{}", check::hash(b"x"));
+    ledger.add(0, "check 6861732078").unwrap();
+    ledger.add(0, "deposit p 1000").unwrap();
+    for i in 0..6 {
+        ledger.add(0, &format!("offer s{i} p 10 {proof}")).unwrap();
+        ledger.add(100 + i, &format!("prove s{i} m 78{i:02x}")).unwrap();
+        ledger.add(0, &format!("offer j{i} p 10 {proof}")).unwrap();
+        ledger.add(0, &format!("reuse j{i} m s{i}")).unwrap();
+        assert_eq!(ledger.find(&format!("j{i}")).unwrap().content, Some(100 + i));
+    }
+    assert_eq!(ledger.recent_sources.lock().unwrap().len(), 4);
+    ledger.add(0, &format!("offer open p 10 {proof}")).unwrap();
+    ledger.add(0, &format!("offer diff p 10 {other}")).unwrap();
+    ledger.settle();
+    for line in ["reuse open rival s5", "reuse diff m s5", "reuse open m missing", "reuse open m open"] {
+        assert!(ledger.add(0, line).is_err(), "{line}");
+    }
+    assert_eq!(ledger.find("open").unwrap().phase, Phase::Offered);
+    assert_eq!(ledger.find("diff").unwrap().phase, Phase::Offered);
+    ledger.add(0, "reuse open m s5").unwrap();
+    assert_eq!(ledger.find("open").unwrap().content, Some(105));
+    ledger.add(0, &format!("offer old p 10 {proof}")).unwrap();
+    ledger.add(0, "reuse old m s0").unwrap();
+    assert_eq!(ledger.find("old").unwrap().content, Some(100));
+    assert_eq!(ledger.paid_source("m", &proof).unwrap(), "s5");
+    assert_eq!(ledger.recent_sources.lock().unwrap().len(), 4);
 }
