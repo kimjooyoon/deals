@@ -1384,6 +1384,33 @@ impl lines::Document for Ledger {
         self.change(line).map(|_| ())
     }
 
+    fn prepare_batch<'a>(&mut self, verbs: impl Iterator<Item = &'a str>) {
+        let mut payments = 0;
+        for verb in verbs {
+            if !matches!(verb, "reuse" | "prove") {
+                return;
+            }
+            payments += 1;
+        }
+        if payments < 1024 || self.rebuild {
+            return;
+        }
+        // Every successful proof closes one distinct offer. Only rebuild if at most
+        // one survivor per eight payments remains. A failed append discards this state.
+        let limit = payments + payments / 8;
+        if self.open.prefix_len("", limit + 1) > limit {
+            return;
+        }
+        self.changed = HashMap::new();
+        self.rebuild = true;
+        // Deadlines must stay live even before settle. Otherwise release all old keys now.
+        if self.lists.prefix_len("due ", 1) == 0 {
+            self.lists = Map::default();
+            self.ids = ListIds::default();
+        }
+        self.over.prefetch_appends(payments);
+    }
+
     fn settle(&mut self) {
         self.prepare_lists();
         if std::mem::take(&mut self.rebuild) {
@@ -2400,4 +2427,67 @@ fn reuse_keeps_source_identity_across_hits_evictions_and_replacement_proofs() {
     assert_eq!(ledger.find("old").unwrap().content, Some(100));
     assert_eq!(ledger.paid_source("m", &proof).unwrap(), "s5");
     assert_eq!(ledger.recent_sources.lock().unwrap().len(), 4);
+}
+
+#[test]
+fn dense_proof_batches_rebuild_only_near_exhaustion_and_keep_deadlines() {
+    use lines::Document;
+    let hash = format!("sha256-{}", check::hash(b"x"));
+    for (n, left, due, expected) in [
+        (1023, 0, false, false),
+        (1024, 129, false, false),
+        (1024, 128, true, true),
+        (1024, 10, false, true),
+        (1024, 0, false, true),
+    ] {
+        let mut bulk = Ledger::default();
+        let mut each = Ledger::default();
+        let id = |i: usize| format!("{i:05}-long-independent-proof-request");
+        for ledger in [&mut bulk, &mut each] {
+            ledger.add(0, "deposit p 100000").unwrap();
+            ledger.add(0, "deposit m 500").unwrap();
+            ledger.add(0, &format!("offer src p 10 {hash}")).unwrap();
+            ledger.add(0, "prove src m 78").unwrap();
+            for i in 0..n + left {
+                let maker = if i % 3 == 0 { " m" } else { "" };
+                ledger.add(0, &format!("offer {} p {}{maker} {hash}", id(i), 10 + i % 7)).unwrap();
+            }
+            if due {
+                ledger.add(0, "offer timed p 10").unwrap();
+                ledger.add(0, "claim timed m").unwrap();
+                ledger.add(0, &format!("cancel {} p", id(n))).unwrap();
+            }
+            ledger.settle();
+            drop(ledger.parts());
+        }
+        bulk.prepare_batch(std::iter::repeat_n("reuse", n).chain(["day"]));
+        assert!(!bulk.rebuild);
+        bulk.prepare_batch((0..n).map(|i| if i % 2 == 0 { "reuse" } else { "prove" }));
+        assert_eq!(bulk.rebuild, expected);
+        if expected && !due {
+            assert_eq!(bulk.lists.prefix_len("", 1), 0);
+        }
+        for i in 0..n {
+            let event = if i % 2 == 0 { format!("reuse {} m src", id(i)) } else { format!("prove {} m 78", id(i)) };
+            bulk.add(i as u64, &event).unwrap();
+            each.add(i as u64, &event).unwrap();
+        }
+        drop(bulk.parts());
+        if due {
+            assert_eq!(bulk.list("due", "").count(), 1);
+            for _ in 0..WINDOW {
+                bulk.add(0, "day").unwrap();
+                each.add(0, "day").unwrap();
+            }
+            assert_eq!(bulk.find("timed").unwrap().phase, Phase::Paid);
+        }
+        bulk.settle();
+        each.settle();
+        assert_eq!(bulk.claims(), each.claims());
+        assert_eq!(bulk.usage("p"), each.usage("p"));
+        for name in ["due", "of p", "of m", "offers", "mine p", "proof", "verify m"] {
+            assert!(bulk.list(name, "").eq(each.list(name, "")), "{n} {left} {name}");
+        }
+        assert!(bulk.offer_ids("").eq(each.offer_ids("")));
+    }
 }
