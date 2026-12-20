@@ -790,20 +790,24 @@ impl OpenClaims {
         move |id| read(id).expect("same claim layout").map(|c| self.borrow(c))
     }
 
-    fn values(&self) -> impl Iterator<Item = Claim<&str>> {
+    fn scan_borrower<'a>(&'a self) -> impl Fn(Claim<&'a str>) -> Claim<&'a str> {
         // Repeated proof slots need UTF-8 validation only once per dense scan.
         let slots = if self.rows.scan_bound() >= 4 * self.proofs.len() {
             (0..self.proofs.len()).map(|i| self.proof_at(i)).collect::<Vec<_>>()
         } else {
             Vec::new()
         };
-        self.rows.value_views(Claim::borrowed).map(move |c| {
-            let mut c = c.expect("same claim layout");
+        move |mut c| {
             if let Some(slot) = Self::code(c.proof) {
                 c.proof = slots.get(slot).copied().unwrap_or_else(|| self.proof_at(slot));
             }
             c
-        })
+        }
+    }
+
+    fn values(&self) -> impl Iterator<Item = Claim<&str>> {
+        let borrow = self.scan_borrower();
+        self.rows.value_views(Claim::borrowed).map(move |c| borrow(c.expect("same claim layout")))
     }
 }
 
@@ -1905,11 +1909,11 @@ impl Ledger {
         let dense = matches
             .map_or_else(|| self.dense_market(who, public, assigned), |n| n >= self.open.rows.scan_bound().div_ceil(4));
         dense.then(|| {
+            let borrow = self.open.scan_borrower();
             self.open.rows.entry_views(Claim::borrowed).filter_map(move |(id, row)| {
                 let c = row.expect("same claim layout");
                 let visible = if c.by.is_empty() { public } else { assigned && c.by == who };
-                (visible && c.phase == Phase::Offered && !c.proof.is_empty() && c.payer != who)
-                    .then(|| (id, self.open.borrow(c)))
+                (visible && c.phase == Phase::Offered && !c.proof.is_empty() && c.payer != who).then(|| (id, borrow(c)))
             })
         })
     }
