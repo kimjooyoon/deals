@@ -1392,7 +1392,8 @@ impl lines::Document for Ledger {
             }
             payments += 1;
         }
-        if payments < 1024 || self.rebuild {
+        // Lines already applied one statement. Include a full 1024-order arrival page.
+        if payments < 1023 || self.rebuild {
             return;
         }
         // Every successful proof closes one distinct offer. Only rebuild if at most
@@ -2434,7 +2435,10 @@ fn dense_proof_batches_rebuild_only_near_exhaustion_and_keep_deadlines() {
     use lines::Document;
     let hash = format!("sha256-{}", check::hash(b"x"));
     for (n, left, due, expected) in [
-        (1023, 0, false, false),
+        (1022, 0, false, false),
+        (1023, 0, false, true),
+        (1023, 127, false, true),
+        (1023, 128, false, false),
         (1024, 129, false, false),
         (1024, 128, true, true),
         (1024, 10, false, true),
