@@ -150,7 +150,8 @@ pub struct Ledger {
     /// Positive totals for payers with at least two archived claims. A single record is its own summary.
     purchases: Map<Purchases>,
     /// Latest original paid delivery per maker and proof. References never replace originals.
-    sources: Map<Name>,
+    sources: lines::Table,
+    source_rows: lines::Array<u32>,
 }
 
 /// What follows from the events.
@@ -259,7 +260,23 @@ impl Ledger {
 
     /// Look up one public result without reading the content or walking the archive.
     pub fn paid_source(&self, maker: &str, proof: &str) -> Option<Name> {
-        self.sources.get(&name!("{maker} {proof}"))
+        self.source_slot(&name!("{maker} {proof}"), maker, proof).map(|(_, id)| id)
+    }
+
+    // The table stores only a short hash. Always check both fields against the archived claim.
+    fn source_slot(&self, key: &str, maker: &str, proof: &str) -> Option<(usize, Name)> {
+        let mut found = None;
+        self.sources.find(key, |slot| {
+            let row = self.source_rows[slot as usize];
+            if let Some((id, claim)) = self.over.entry(row)
+                && claim.by == maker
+                && claim.proof == proof
+            {
+                found = Some((slot as usize, id.into()));
+            }
+            found.is_some()
+        });
+        found
     }
 
     pub fn has(&self, id: &str) -> bool {
@@ -817,6 +834,7 @@ impl lines::Document for Ledger {
         parts.extend(self.people.parts());
         parts.extend(self.purchases.parts());
         parts.extend(self.sources.parts());
+        parts.push(&mut self.source_rows);
         parts.extend(self.undecided.parts());
         parts.extend(self.lost.parts());
         parts.extend(self.open.parts());
@@ -897,10 +915,17 @@ impl Ledger {
             // (the product is what follows the last dot)
             let product = id.rsplit_once('.').map_or("", |(_, product)| product);
             let of_product = (failed || phase == Phase::Paid).then(|| name!("{} {product}", claim.by));
-            if change.brings && phase == Phase::Paid && !claim.proof.is_empty() {
-                self.sources.insert(name!("{} {}", claim.by, claim.proof), id.clone());
-            }
             if is_over {
+                if change.brings && phase == Phase::Paid && !claim.proof.is_empty() {
+                    let key = name!("{} {}", claim.by, claim.proof);
+                    let row = self.over.next_number();
+                    if let Some((slot, _)) = self.source_slot(&key, &claim.by, &claim.proof) {
+                        self.source_rows[slot] = row;
+                    } else {
+                        self.sources.push(&key);
+                        self.source_rows.push(row);
+                    }
+                }
                 debug_assert_eq!((claim.reward, claim.bond, claim.stake), Default::default());
                 let groups = [&*claim.payer, first(&id), of_product.as_deref().unwrap_or_default()];
                 let archive = archive.expect("prepared before applying a finished claim");
@@ -1209,4 +1234,16 @@ fn archive_fault() -> Result<(), String> {
         return Err(std::io::Error::other("injected archive error").to_string());
     }
     Ok(())
+}
+
+#[test]
+fn a_matching_table_hash_alone_cannot_select_another_source() {
+    let mut ledger = Ledger::default();
+    let claim = Claim { by: "maker".into(), proof: "proof".into(), ..Claim::default() };
+    ledger.over.push("job", ["", "", ""], &claim).unwrap();
+    ledger.sources.push("same bucket");
+    ledger.source_rows.push(0);
+    assert!(ledger.source_slot("same bucket", "maker", "proof").is_some());
+    assert!(ledger.source_slot("same bucket", "other", "proof").is_none());
+    assert!(ledger.source_slot("same bucket", "maker", "different").is_none());
 }

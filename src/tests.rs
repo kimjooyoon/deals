@@ -1760,3 +1760,39 @@ fn original_sources_follow_the_maker_and_proof_not_later_references() {
     assert!(l.paid_source("p", &proof).is_none());
     assert!(l.paid_source("maker", "check-unknown").is_none());
 }
+
+#[test]
+fn source_rows_survive_growth_replacement_and_replay() {
+    let folder = std::env::temp_dir().join(format!("source-rows-{}", std::process::id()));
+    std::fs::create_dir(&folder).unwrap();
+    let path = folder.join("market.deals");
+    let cache = folder.join("cache");
+    let open = || Store::<Ledger>::with_keys(path.to_str().unwrap(), folder.join("keys")).with_cache(cache.clone());
+    let proof = |i: usize| format!("sha256-{}", sha(&(i as u64).to_le_bytes()));
+    let orders = |range: std::ops::Range<usize>| {
+        let mut data = String::new();
+        for i in range {
+            let hex = hex(&(i as u64).to_le_bytes());
+            data += &format!("offer j{i} p 10 {}\nprove j{i} maker {hex}\n", proof(i));
+        }
+        data
+    };
+    std::fs::write(&path, format!("deposit p 100000\n{}", orders(0..4200))).unwrap();
+    assert_eq!(open().read().unwrap().paid_source("maker", &proof(0)).as_deref(), Some("j0"));
+    let update = format!("offer latest p 10 {}\nprove latest maker 0000000000000000\n", proof(0));
+    open().add(&(update + &orders(4200..8500))).unwrap();
+    for rebuild in [false, true] {
+        if rebuild {
+            std::fs::remove_dir_all(&cache).unwrap();
+        }
+        let mut reader = open();
+        let l = reader.read().unwrap();
+        assert_eq!(l.paid_source("maker", &proof(0)).as_deref(), Some("latest"));
+        for i in 1..8500 {
+            assert_eq!(l.paid_source("maker", &proof(i)).unwrap(), format!("j{i}"));
+        }
+        assert!(l.paid_source("other", &proof(0)).is_none());
+        assert!(l.paid_source("maker", &proof(8500)).is_none());
+    }
+    std::fs::remove_dir_all(folder).unwrap();
+}
