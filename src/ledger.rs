@@ -850,12 +850,22 @@ impl PhaseWatch {
 
     fn record(&mut self, id: &str, phase: Phase, doubted: bool) {
         let Some(id) = id.strip_prefix(&self.prefix) else { return };
-        if let Some(range) = &mut self.range {
-            let index = match &range.keys {
+        let index = if let Some(range) = &self.range {
+            match &range.keys {
                 WatchKeys::Decimal(seq) => seq.position(id),
                 WatchKeys::Literal(keys) => keys.position(&self.names, range.len, id),
-            };
-            let Some(i) = index.filter(|&i| i < range.len) else { return };
+            }
+            .filter(|&i| i < range.len)
+        } else {
+            watch_index(id, self.slots.len(), |i| self.id(i))
+        };
+        if let Some(i) = index {
+            self.record_at(i, phase, doubted);
+        }
+    }
+
+    fn record_at(&mut self, i: usize, phase: Phase, doubted: bool) {
+        if let Some(range) = &mut self.range {
             range.ensure_page(i, range.len, true);
             let page = &mut range.pages[i / WATCH_PAGE - range.offset];
             // Queue a page once even when all its rows change before the poll.
@@ -864,7 +874,6 @@ impl PhaseWatch {
             }
             return;
         }
-        let Some(i) = watch_index(id, self.slots.len(), |i| self.id(i)) else { return };
         let slot = &mut self.slots[i].state;
         if slot.next.is_none() {
             self.pending.push(i);
@@ -1329,16 +1338,29 @@ enum WatchOrder<'a> {
 }
 
 impl PhaseWatch {
+    fn append_id(&self, id: &mut String, i: usize, inverse: &mut Vec<u16>) {
+        use std::fmt::Write;
+        match self.range.as_ref().map(|r| &r.keys) {
+            None => id.push_str(self.id(i)),
+            Some(WatchKeys::Literal(keys)) => {
+                id.push_str(keys.middle(&self.names, i));
+                id.push_str(&keys.suffix);
+            }
+            Some(WatchKeys::Decimal(seq)) => {
+                let n = seq.first + seq.step * seq.rank(i, inverse) as i64;
+                write!(id, "{}{n:0digits$}{}", seq.stem, seq.suffix, digits = seq.digits).unwrap();
+            }
+        }
+    }
+
     fn sorted_ids(&self, indices: Vec<usize>, inverse: &mut Vec<u16>, prefix: &str) -> Vec<String> {
         let mut ids: Vec<_> = indices
             .into_iter()
-            .map(|i| match self.range.as_ref().map(|r| &r.keys) {
-                None => [prefix, self.id(i)].concat(),
-                Some(WatchKeys::Literal(keys)) => [prefix, keys.middle(&self.names, i), &keys.suffix].concat(),
-                Some(WatchKeys::Decimal(seq)) => {
-                    let n = seq.first + seq.step * seq.rank(i, inverse) as i64;
-                    format!("{prefix}{}{n:0digits$}{}", seq.stem, seq.suffix, digits = seq.digits)
-                }
+            .map(|i| {
+                let mut id = String::with_capacity(prefix.len() + 16);
+                id.push_str(prefix);
+                self.append_id(&mut id, i, inverse);
+                id
             })
             .collect();
         ids.sort_unstable();
@@ -3499,6 +3521,41 @@ impl lines::Document for Ledger {
 
     fn check(&self, line: &str) -> Result<(), String> {
         self.change(line, &mut Name::default()).map(|_| ())
+    }
+
+    fn resume_from(&mut self, previous: &mut Self) -> bool {
+        // An offer stream tracks additions and removals outside any fixed set.
+        // Replay it normally. Ranking markers deliberately expire on reload.
+        if previous.offers_since.get_mut().unwrap().is_some() {
+            return false;
+        }
+        if let Some(mut watch) = previous.watch.get_mut().unwrap().take() {
+            // Claims never disappear. Preserve unpolled edits and the original
+            // baseline, replacing only the latest state for each watched ID.
+            let mut id = watch.prefix.clone();
+            let mut inverse = Vec::new();
+            {
+                let mut read = self.claim_views();
+                for i in 0..watch.range.as_ref().map_or(watch.slots.len(), |r| r.len) {
+                    id.truncate(watch.prefix.len());
+                    watch.append_id(&mut id, i, &mut inverse);
+                    if let Some(c) = read(&id) {
+                        watch.record_at(i, c.phase, c.is_doubted);
+                    }
+                }
+            }
+            *self.watch.get_mut().unwrap() = Some(watch);
+        }
+        if let Some(mut activity) = previous.activity_watch.get_mut().unwrap().take() {
+            // The next poll compares totals to the original baseline.
+            activity.pending.clear();
+            for (i, slot) in activity.slots.iter_mut().enumerate() {
+                slot.pending = true;
+                activity.pending.push(i);
+            }
+            *self.activity_watch.get_mut().unwrap() = Some(activity);
+        }
+        true
     }
 
     fn prepare_batch<'a>(&mut self, verbs: impl Iterator<Item = &'a str>) {
@@ -6546,4 +6603,63 @@ fn watch_sparse_numbers_preserve_tokens_positions_and_packed_ranks() {
         let (_, changes) = ledger.phase_changes(&delta.watch, "t").unwrap();
         assert_eq!(changes["cancelled"], (0..copies).map(|i| i * keys.len() + 1).collect::<Vec<_>>());
     }
+}
+
+#[test]
+fn peer_refresh_preserves_pending_phase_and_activity_baselines() {
+    use lines::Document;
+    for mode in 0..5 {
+        let values: Vec<u32> = (0..257).map(|i| i * 3 + i % 2).collect();
+        let names: Vec<_> = match mode {
+            0 => vec!["a".into(), "b".into(), "a".into()],
+            1 => (0..257).map(|i| format!("{}-tail", i % 193)).collect(),
+            2 => (0..257).map(|i| format!("{:03}", i * 11 % 257)).collect(),
+            3 => values.iter().map(|n| format!("{n:03}")).collect(),
+            _ => (0..257).rev().map(|i| format!("{i:03}")).collect(),
+        };
+        let ids: Vec<_> = names.iter().map(String::as_str).collect();
+        let mut previous = Ledger::default();
+        let mut peer = Ledger::default();
+        let mut replay = Ledger::default();
+        let register = |l: &Ledger| {
+            let token = if mode == 3 {
+                l.watch_sparse_phases("j", 3, values.clone(), "a", 2, |_| {}).unwrap().0
+            } else {
+                l.watch_repeated_phases("j", &ids, "a", 2, None).unwrap().0
+            };
+            (token, l.watch_activity(&["p", "m", "p", "m"], "a").0)
+        };
+        let (token, activity) = register(&previous);
+        assert_eq!(register(&replay), (token.clone(), activity.clone()));
+        for ledger in [&mut previous, &mut peer, &mut replay] {
+            ledger.add(0, "deposit p 10000").unwrap();
+            ledger.add(0, &format!("offer j{} p 20", ids[0])).unwrap();
+        }
+        for ledger in [&mut peer, &mut replay] {
+            ledger.add(0, &format!("cancel j{} p", ids[0])).unwrap();
+            ledger.add(0, &format!("pay p m 10 j{}", ids[1])).unwrap();
+            ledger.settle();
+        }
+        assert!(peer.resume_from(&mut previous));
+        let changes = |l: &Ledger| {
+            let mut d = l.phase_delta(&token, "b", true).unwrap();
+            d.expand();
+            assert!(!d.changes.is_empty());
+            (d.changes, d.counts, d.watch, l.activity_changes(&activity, "b").unwrap())
+        };
+        assert_eq!(changes(&peer), changes(&replay));
+    }
+}
+
+#[test]
+fn peer_refresh_declines_an_open_offer_stream_without_consuming_watches() {
+    use lines::Document;
+    let mut reader = Ledger::default();
+    let token = reader.watch_phases(&["job"], "old").0;
+    reader.offer_changes(None, "old").unwrap();
+    assert!(!Ledger::default().resume_from(&mut reader));
+    reader.add(0, "deposit p 100").unwrap();
+    reader.add(0, "offer job p 10").unwrap();
+    assert_eq!(reader.phase_counts(&token, "new").unwrap().1["offered"], 1);
+    assert!(reader.offer_changes(Some("old"), "new").unwrap().0.contains("job"));
 }
