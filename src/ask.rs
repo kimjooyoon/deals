@@ -59,7 +59,7 @@ fn show(purse: Purse) -> Value {
     }
 }
 
-impl Claim {
+impl<N> Claim<N> {
     /// The public phase, including a dispute awaiting a second judge.
     pub fn phase_name(&self) -> &'static str {
         self.phase.label(self.is_doubted)

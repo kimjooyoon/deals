@@ -356,6 +356,7 @@ impl Ledger {
         let width = watch_period(ids);
         let copies = ids.len().checked_div(width).unwrap_or(1) * repeat;
         let ids = &ids[..width];
+        let mut read_claim = self.claim_views();
         let mut order = watch_order(ids);
         if let Some(out) = &mut phases {
             out.resize(ids.len(), None);
@@ -376,7 +377,7 @@ impl Ledger {
                 buffer.push_str(id);
                 buffer.as_str()
             };
-            let last = self.find(full).map(|c| (c.phase, c.is_doubted));
+            let last = read_claim(full).map(|c| (c.phase, c.is_doubted));
             let label = last.map(|(phase, doubt)| phase.label(doubt));
             *counts.entry(label.unwrap_or("missing")).or_default() += (end - read) * copies;
             if let Some(out) = &mut phases {
@@ -706,16 +707,14 @@ impl OpenClaims {
 
     // Only offered rows can carry proofs. Deadline batches remove only
     // manually claimed jobs, never coded offers.
-    fn release(&mut self, mut c: Claim) -> Claim {
+    fn release(&mut self, c: &Claim) {
         if let Some(slot) = Self::code(&c.proof) {
-            let (proof, count) = &mut self.proofs[slot];
-            c.proof = proof.clone();
+            let (_, count) = &mut self.proofs[slot];
             *count -= 1;
             if *count == 0 {
                 self.vacant |= 1 << slot;
             }
         }
-        c
     }
 
     fn expand(&self, mut c: Claim) -> Claim {
@@ -888,7 +887,9 @@ impl Ledger {
     fn exact_offer_changed(&mut self, claim: &Claim, added: bool) {
         let marker = self.exact_marker.get_mut().unwrap();
         let Some(current) = marker else { return };
-        if !claim.proof.starts_with("sha256-")
+        // Removal sees the stored code before its slot is released.
+        let proof = self.open.lookup(&claim.proof).unwrap_or(&claim.proof);
+        if !proof.starts_with("sha256-")
             || claim.payer.as_str() == current.0.as_ref()
             || (!claim.by.is_empty() && claim.by.as_str() != current.0.as_ref())
         {
@@ -902,7 +903,7 @@ impl Ledger {
         current.1 += 1;
         let maker = current.0.clone();
         let earned = claim.reward.split_fee().1.earned;
-        let payout = if earned > 0 && self.paid_source(&maker, &claim.proof).is_some() { earned } else { 0 };
+        let payout = if earned > 0 && self.paid_source(&maker, proof).is_some() { earned } else { 0 };
         if self.exact_changes.len() == EXACT_HISTORY {
             self.exact_changes.pop_front();
         }
@@ -1265,7 +1266,7 @@ struct Change {
     expires_rewards: bool,
 }
 
-impl Claim {
+impl<N> Claim<N> {
     /// Net reward paid to the maker. Bond returns and dispute proceeds are separate.
     pub fn payout(&self) -> Option<Purse> {
         (self.phase == Phase::Paid).then(|| {
@@ -1273,7 +1274,9 @@ impl Claim {
             Purse { free, earned: self.amount - fee(self.amount) - free }
         })
     }
+}
 
+impl Claim {
     /// Finished claims have released every holding. Encode their final state before moving any tokens.
     fn archive(
         &mut self,
@@ -1337,21 +1340,36 @@ impl Ledger {
         self.open.get(id).or_else(|| self.over.get(id))
     }
 
+    /// Read active and archived claims without copying names or proofs.
+    /// Prefer the last successful store for runs of offers or receipts.
+    pub fn claim_views<'a>(&'a self) -> impl FnMut(&str) -> Option<Claim<&'a str>> {
+        let mut active = self.open.views();
+        let mut archive = self.over.views::<Claim<&str>>();
+        let mut closed = false;
+        move |id| {
+            let claim = if closed { archive(id).or_else(|| active(id)) } else { active(id).or_else(|| archive(id)) };
+            if let Some(c) = &claim {
+                closed = c.phase.is_over();
+            }
+            claim
+        }
+    }
+
     /// Look up one public result without reading the content or walking the archive.
     pub fn paid_source(&self, maker: &str, proof: &str) -> Option<Name> {
-        self.source_slot(&name!("{maker} {proof}"), maker, proof).map(|(_, id)| id)
+        self.source_slot(&name!("{maker} {proof}"), maker, proof).map(|(_, id)| id.into())
     }
 
     // The table stores only a short hash. Always check both fields against the archived claim.
-    fn source_slot(&self, key: &str, maker: &str, proof: &str) -> Option<(usize, Name)> {
+    fn source_slot(&self, key: &str, maker: &str, proof: &str) -> Option<(usize, &str)> {
         let mut found = None;
         self.sources.find(key, |slot| {
             let row = self.source_rows[slot as usize];
-            if let Some((id, claim)) = self.over.entry(row)
+            if let Some((id, claim)) = self.over.entry_view::<Claim<&str>>(row)
                 && claim.by == maker
                 && claim.proof == proof
             {
-                found = Some((slot as usize, id.into()));
+                found = Some((slot as usize, id));
             }
             found.is_some()
         });
@@ -2347,11 +2365,12 @@ impl Ledger {
         let key = short.as_deref().unwrap_or(&id);
         let is_due = claim.as_ref().and_then(|claim| claim.due(key));
         let next = claim.filter(|_| !is_over).map(|c| self.open.pack(c));
-        let mut old = None;
-        self.open.rows.update(id.clone(), |there| old = std::mem::replace(there, next));
-        let before = old.map(|c| self.open.release(c));
+        let mut before = None;
+        self.open.rows.update(id.clone(), |there| before = std::mem::replace(there, next));
         if let Some(old) = before.as_ref().filter(|c| c.phase == Phase::Offered) {
             self.exact_offer_changed(old, false);
+            // The remaining indexes only distinguish empty and nonempty proofs.
+            self.open.release(old);
             self.offer_changed(&id, false);
         }
         if let Some(prefix) = self.skipped.get_mut().unwrap()
@@ -3709,5 +3728,37 @@ fn repeated_watch_preserves_tokens_phases_and_cursor_on_rejection() {
             assert_eq!(phases.len(), 4 * n);
             assert_eq!(l.phase_counts(&token, "rev").unwrap().1, counts);
         }
+    }
+}
+
+#[test]
+fn borrowed_claims_match_owned_across_coded_offers_and_paid_receipts() {
+    use lines::Document;
+    let mut ledger = Ledger::default();
+    let proof = format!("sha256-{}", check::hash(b"x"));
+    for line in [
+        "deposit p 10000",
+        &format!("offer src p 10 {proof}"),
+        "prove src m 78",
+        &format!("offer first p 20 {proof}"),
+        &format!("offer second p 30 {proof}"),
+        &format!("offer third p 40 {proof}"),
+        "pay p m 20 gift",
+    ] {
+        ledger.add(0, line).unwrap();
+    }
+    assert_eq!(ledger.open.rows.get("second").unwrap().proof.len(), 1);
+    let marker = ledger.exact_marker("m");
+    ledger.add(0, "reuse second m src").unwrap();
+    ledger.add(0, "cancel third p").unwrap();
+    ledger.settle();
+    let changes: Vec<_> = ledger.exact_changes_since(&marker).unwrap().collect();
+    assert_eq!(changes, [ExactChange::Removed(28), ExactChange::Removed(38)]);
+    let mut read = ledger.claim_views();
+    for id in ["first", "second", "third", "gift", "absent", "src", "first", "first", "second", "absent"] {
+        let full = ledger.find(id);
+        let view = read(id);
+        assert_eq!(view, full.as_ref().map(Claim::borrowed));
+        assert_eq!(view.as_ref().and_then(|c| c.payout()), full.as_ref().and_then(|c| c.payout()));
     }
 }
