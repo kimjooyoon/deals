@@ -2706,19 +2706,29 @@ impl lines::Document for Ledger {
             && ended.iter().all(|(_, end)| matches!(end, Ending::Pay(_)))
             && (!self.rebuild || self.open.rows.prefix_len("", ended.len() * 16 + 1) <= ended.len() * 16)
             && self.lists.prefix_len("", ended.len() * 32 + 1) <= ended.len() * 32;
-        if already_removed && self.open.rows.prefix_len("", ended.len() + 1) == ended.len() {
+        // As with proof batches, rebuild when at most one survivor remains
+        // per eight payments. Count only far enough to decide both cases.
+        let limit = ended.len() + ended.len() / 8;
+        let open = already_removed.then(|| self.open.rows.prefix_len("", limit + 1));
+        if open == Some(ended.len()) {
             // Each due claim occurs once. With no survivors all open indexes are empty.
             self.open = OpenClaims::default();
             self.lists = Map::default();
             self.ids = ListIds::default();
-        } else if already_removed && self.rebuild && ended.is_sorted_by(|a, b| a.0 < b.0) {
+        } else if open.is_some_and(|n| self.rebuild || n <= limit) && ended.is_sorted_by(|a, b| a.0 < b.0) {
             // Both scans visit live IDs in order. Only deadlines survive a pending
             // index rebuild, so no set of paid names or cursor decoding is needed.
             let mut paid = ended.iter().peekable();
             self.open.rows.retain_keys(|id| paid.next_if(|(name, _)| name.as_bytes() == id).is_none());
             debug_assert!(paid.next().is_none());
-            let today = format!("due {:010} ", self.day + 1);
-            self.lists.retain_keys(|key| key.starts_with(b"due ") && !key.starts_with(today.as_bytes()));
+            self.rebuild = true;
+            if self.lists.prefix_len("due ", ended.len() + 1) == ended.len() {
+                self.lists = Map::default();
+                self.ids = ListIds::default();
+            } else {
+                let today = format!("due {:010} ", self.day + 1);
+                self.lists.retain_keys(|key| key.starts_with(b"due ") && !key.starts_with(today.as_bytes()));
+            }
         } else if already_removed {
             let paid: HashSet<&[u8]> = ended.iter().map(|(id, _)| id.as_bytes()).collect();
             let first = *paid.iter().min().unwrap();
@@ -4771,5 +4781,54 @@ fn short_price_ranks_seek_like_decimal_cursors_even_between_digits() {
                 assert_eq!(public.partition_point(|x| x < &seek), packed.partition_point(|x| x < &rank), "{seek}");
             }
         }
+    }
+}
+
+#[test]
+fn dense_payments_keep_later_deadlines_live_until_indexes_are_rebuilt() {
+    use lines::Document;
+    for (left, later) in [(1, false), (128, true), (129, true)] {
+        let mut ledger = Ledger::default();
+        for line in ["deposit p 1000000", "deposit m 1000000"] {
+            ledger.add(0, line).unwrap();
+        }
+        for i in 0..1024 + left {
+            let id = format!("{i:05}-long-order-name-for-ranking");
+            ledger.add(0, &format!("offer {id} p 20 m")).unwrap();
+            if i >= left {
+                ledger.add(0, &format!("claim {id} m")).unwrap();
+            }
+        }
+        ledger.add(0, "day").unwrap();
+        if later {
+            ledger.add(0, "claim 00000-long-order-name-for-ranking m").unwrap();
+        }
+        ledger.settle();
+        assert!(!ledger.ids.ranges.is_empty());
+        drop(ledger.parts());
+        for _ in 1..WINDOW {
+            ledger.add(0, "day").unwrap();
+        }
+        assert_eq!(ledger.rebuild, left <= 128);
+        assert_eq!(ledger.list("due", "").count(), usize::from(later));
+        assert_eq!(ledger.find("01023-long-order-name-for-ranking").unwrap().phase, Phase::Paid);
+        ledger.add(0, "offer extra p 20 m").unwrap();
+        ledger.add(0, "claim extra m").unwrap();
+        assert_eq!(ledger.list("due", "").count(), 1 + usize::from(later));
+        ledger.add(0, "day").unwrap();
+        ledger.settle();
+        assert_eq!(
+            ledger.find("00000-long-order-name-for-ranking").unwrap().phase,
+            if later { Phase::Paid } else { Phase::Offered }
+        );
+        assert_eq!(ledger.list("due", "").count(), 1);
+        assert_eq!(ledger.list("offers", "").count(), left - usize::from(later));
+        for _ in 1..WINDOW {
+            ledger.add(0, "day").unwrap();
+        }
+        ledger.settle();
+        assert_eq!(ledger.find("extra").unwrap().phase, Phase::Paid);
+        assert_eq!(ledger.list("due", "").count(), 0);
+        assert_eq!(ledger.list("of p", "").count(), left - usize::from(later));
     }
 }
