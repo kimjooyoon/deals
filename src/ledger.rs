@@ -463,31 +463,54 @@ impl ListIds {
 struct OpenClaims {
     rows: Map<Claim>,
     proofs: Whole<Vec<Name>>,
+    // Hints are local to one reader. A collision can only admit a literal early.
+    recent: Vec<u64>,
+    tags: Vec<u64>,
+    hash: RandomState,
 }
 
 impl OpenClaims {
     // Validated proofs are either empty or a scheme and 64 hex digits.
-    // Reserve one-byte strings for the first few distinct proofs. Later
-    // proofs stay literal, bounding memory even for all-unique orders.
-    const SLOTS: usize = 16;
+    // Spend one-byte codes on recurring proofs, even after a long stream
+    // of unrelated orders. Never evict a code still used by a saved row.
+    const SLOTS: usize = 64;
 
     fn pack(&mut self, mut c: Claim) -> Claim {
-        if !c.proof.is_empty() {
-            debug_assert!(c.proof.len() > 1);
-            let slot = self.proofs.iter().position(|proof| proof == c.proof).unwrap_or(self.proofs.len());
-            if slot < Self::SLOTS {
-                if slot == self.proofs.len() {
-                    self.proofs.push(c.proof);
-                }
-                c.proof = name!("{}", char::from(b'a' + slot as u8));
-            }
+        if c.proof.is_empty() {
+            return c;
         }
+        debug_assert!(c.proof.len() > 1);
+        // Rebuild the small lookup index lazily when reopening a snapshot.
+        if self.tags.len() != self.proofs.len() {
+            self.tags = self.proofs.iter().map(|p| self.hash.hash_one(p)).collect();
+        }
+        let tag = self.hash.hash_one(&c.proof);
+        let slot = self.tags.iter().position(|&t| t == tag).unwrap_or(self.proofs.len());
+        if slot == Self::SLOTS {
+            return c;
+        }
+        if slot == self.proofs.len() {
+            if !self.recent.contains(&tag) {
+                if self.recent.len() == Self::SLOTS {
+                    // FIFO would miss every order in a 65-proof cycle.
+                    self.recent.swap_remove(tag as usize % Self::SLOTS);
+                }
+                self.recent.push(tag);
+                return c;
+            }
+            self.proofs.push(c.proof);
+            self.tags.push(tag);
+        } else if self.proofs[slot] != c.proof {
+            // A tag never establishes proof identity.
+            return c;
+        }
+        c.proof = name!("{}", char::from(b'!' + slot as u8));
         c
     }
 
     fn lookup(&self, proof: &str) -> Option<&Name> {
         match proof.as_bytes() {
-            [code] => Some(&self.proofs[usize::from(*code - b'a')]),
+            [code] => Some(&self.proofs[usize::from(*code - b'!')]),
             _ => None,
         }
     }
@@ -2996,6 +3019,42 @@ fn borrowed_claim_matches_every_field_before_and_after_packing() {
     }
     open.remove("id");
     assert!(open.view("id", Claim::borrowed).unwrap().is_none());
+}
+
+#[test]
+fn recurring_proofs_enter_after_unique_orders_and_never_alias() {
+    let mut open = OpenClaims::default();
+    let claim = |i| Claim { proof: name!("sha256-{i:064x}"), ..Claim::default() };
+    for i in 0..1024 {
+        assert_eq!(open.pack(claim(i)), claim(i));
+    }
+    assert!(open.proofs.is_empty());
+    assert_eq!(open.recent.len(), OpenClaims::SLOTS);
+    // An evicted hint starts over. Even a false hit stores only the incoming proof.
+    open.recent.clear();
+    for i in 0..OpenClaims::SLOTS {
+        assert_eq!(open.pack(claim(2000 + i)), claim(2000 + i));
+    }
+    open.recent[0] = open.hash.hash_one(&claim(4096).proof);
+    let first = open.pack(claim(4096));
+    assert_eq!(first.proof.len(), 1);
+    for i in 1..OpenClaims::SLOTS {
+        assert_eq!(open.pack(claim(i)), claim(i));
+        let stored = open.pack(claim(i));
+        assert_eq!(stored.proof.len(), 1);
+        assert_ne!(stored.proof, first.proof);
+        assert_eq!(open.expand(stored), claim(i));
+    }
+    assert_eq!(open.proofs.len(), OpenClaims::SLOTS);
+    for _ in 0..2 {
+        assert_eq!(open.pack(claim(8192)), claim(8192));
+        assert_eq!(open.pack(claim(4096)), first);
+    }
+    open.tags[0] = open.hash.hash_one(&claim(8192).proof);
+    assert_eq!(open.pack(claim(8192)), claim(8192));
+    open.tags.clear();
+    assert_eq!(open.pack(claim(4096)), first);
+    assert_eq!(open.expand(first), claim(4096));
 }
 
 #[test]

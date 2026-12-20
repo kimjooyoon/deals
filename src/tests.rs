@@ -2260,10 +2260,10 @@ fn pooled_and_literal_proofs_survive_reload_cancellation_and_payment() {
     let path = folder.join("market.deals");
     let cache = folder.join("cache");
     let open = || Store::<Ledger>::with_keys(path.to_str().unwrap(), folder.join("keys")).with_cache(cache.clone());
-    let proofs: Vec<_> = (0..32u8).map(|v| format!("sha256-{}", sha(&[v]))).collect();
+    let proofs: Vec<_> = (0..65u8).map(|v| format!("sha256-{}", sha(&[v]))).collect();
     let mut data = String::from("deposit p 1000000\noffer manual p 20\n");
     for i in 0..4096 {
-        data += &format!("offer job.{i:04} p 20 {}\n", proofs[i % 32]);
+        data += &format!("offer job.{i:04} p 20 {}\n", proofs[i % 65]);
     }
     std::fs::write(&path, data).unwrap();
     let verify = |closed: usize| {
@@ -2274,7 +2274,7 @@ fn pooled_and_literal_proofs_survive_reload_cancellation_and_payment() {
         assert!(ledger.active_claim("manual").unwrap().proof.is_empty());
         for i in 0..4096 {
             let id = format!("job.{i:04}");
-            let proof = &proofs[i % 32];
+            let proof = &proofs[i % 65];
             assert_eq!(all[&id].proof.as_str(), proof);
             assert_eq!(ledger.find(&id).unwrap().proof.as_str(), proof);
             assert_eq!(ledger.active_claim(&id).map(|c| c.proof), (i >= closed).then_some(proof.as_str()));
@@ -2285,13 +2285,13 @@ fn pooled_and_literal_proofs_survive_reload_cancellation_and_payment() {
     assert!(std::fs::read_dir(&cache).unwrap().flatten().any(|f| f.path().extension().is_some_and(|e| e == "lines")));
     verify(0);
     let mut changes = String::new();
-    for i in 0..32 {
+    for i in 0..65 {
         changes +=
-            &format!("prove job.{i:04} m {i:02x}\nreuse job.{:04} m job.{i:04}\ncancel job.{:04} p\n", i + 32, i + 64);
+            &format!("prove job.{i:04} m {i:02x}\nreuse job.{:04} m job.{i:04}\ncancel job.{:04} p\n", i + 65, i + 130);
     }
     open().add(&changes).unwrap();
-    verify(96);
+    verify(195);
     std::fs::remove_dir_all(&cache).unwrap();
-    verify(96);
+    verify(195);
     std::fs::remove_dir_all(folder).unwrap();
 }
