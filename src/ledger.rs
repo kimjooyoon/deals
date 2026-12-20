@@ -1342,6 +1342,8 @@ impl Ledger {
 }
 
 impl lines::Document for Ledger {
+    // Both check and add start with the same fallible change calculation.
+    const VALIDATES_ON_ADD: bool = true;
     const SOURCE: &'static str = env!("SOURCE");
 
     fn new(text: Text) -> Self {
