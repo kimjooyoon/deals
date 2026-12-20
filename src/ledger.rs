@@ -1463,6 +1463,21 @@ impl Ledger {
         Some(PhaseIdDelta { watch: watch.token.clone(), changes, counts: with_counts.then(|| watch.counts.clone()) })
     }
 
+    /// Inspect all serialized sessions at one ledger head. None means no
+    /// phase watch. Reading an alert never advances a watch or its token.
+    pub fn phase_alerts(&self) -> [Option<bool>; 256] {
+        let mut sessions = self.sessions.lock().unwrap();
+        if !sessions.edits.is_empty() {
+            sessions.flush();
+        }
+        let mut alerts = [None; 256];
+        alerts[sessions.current as usize] = self.watch.lock().unwrap().as_deref().map(PhaseWatch::has_changes);
+        for (&slot, set) in &sessions.others {
+            alerts[slot as usize] = set.phases.as_deref().map(PhaseWatch::has_changes);
+        }
+        alerts
+    }
+
     /// Consume the same net changes without allocating or sorting position lists.
     pub fn phase_counts(&self, token: &str, revision: &str) -> Option<(String, BTreeMap<&'static str, usize>)> {
         let mut guard = self.watch.lock().unwrap();
@@ -1505,6 +1520,25 @@ impl PhaseWatch {
             .collect();
         ids.sort_unstable();
         ids
+    }
+
+    fn has_changes(&self) -> bool {
+        let changed = |state: &WatchState| {
+            state.next.is_some_and(|(phase, doubt)| {
+                state.last.is_none_or(|(old, flag)| phase.label(doubt) != old.label(flag))
+            })
+        };
+        self.pending.iter().any(|&i| {
+            let Some(range) = &self.range else { return changed(&self.slots[i].state) };
+            match &range.pages[i - range.offset] {
+                WatchPage::UniformEdit(state) => changed(state),
+                WatchPage::Dirty(rows) => rows.iter().any(changed),
+                WatchPage::Few { original, edits, count } => edits[..*count as usize].iter().any(|&(offset, next)| {
+                    changed(&WatchState { last: original.get(offset as usize, range.high.get(i)), next: Some(next) })
+                }),
+                _ => unreachable!(),
+            }
+        })
     }
 
     fn advance(
@@ -7260,4 +7294,47 @@ fn compressed_phase_runs_clip_strides_and_preserve_packed_positions() {
             assert_eq!(direct.changes[label], ranks);
         }
     }
+}
+
+#[test]
+fn phase_alerts_are_repeatable_and_inspect_only_net_changes() {
+    let mut l = Ledger::default();
+    assert_eq!(l.phase_alerts(), [None; 256]);
+    let (a, _) = l.watch_phases(&["j001", "j002", "j001"], "a");
+    l.select_watches(255, false);
+    let (b, _) = l.watch_numbered_phases("j", 3, (0..512).step_by(1), "a", 1, |_| {}).unwrap();
+    l.select_watches(7, false);
+    let (c, _) = l.watch_phases(&["other"], "a");
+    for i in 0..256 {
+        l.record_phase(&format!("j{i:03}"), Phase::Offered, false);
+    }
+    let mut expected = [None; 256];
+    expected[0] = Some(true);
+    expected[255] = Some(true);
+    expected[7] = Some(false);
+    assert_eq!(l.phase_alerts(), expected);
+    assert_eq!(l.phase_alerts(), expected);
+    l.select_watches(0, false);
+    let (a, edits) = l.phase_changes(&a, "b").unwrap();
+    assert_eq!(edits["offered"], [0, 1, 2]);
+    expected[0] = Some(false);
+    assert_eq!(l.phase_alerts(), expected);
+    l.select_watches(255, false);
+    let (b, edits) = l.phase_changes(&b, "b").unwrap();
+    assert_eq!(edits["offered"].len(), 256);
+    expected[255] = Some(false);
+    for i in 0..8 {
+        let id = format!("j{i:03}");
+        l.record_phase(&id, Phase::Open, false);
+        assert_eq!(l.phase_alerts()[255], Some(true));
+        l.record_phase(&id, Phase::Offered, false);
+        assert_eq!(l.phase_alerts(), expected);
+    }
+    assert_eq!(l.phase_changes(&b, "c").unwrap().0, b);
+    l.select_watches(0, false);
+    assert_eq!(l.phase_changes(&a, "c").unwrap().0, a);
+    l.select_watches(7, false);
+    assert_eq!(l.phase_changes(&c, "c").unwrap().0, c);
+    l.select_watches(255, true);
+    assert_eq!(l.phase_alerts()[255], None);
 }
