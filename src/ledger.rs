@@ -5,7 +5,7 @@
 //!
 //! Every event only moves tokens from one place to another, so that none appear or vanish.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, RandomState};
 
 use lines::events::{self, By, Event};
@@ -462,6 +462,7 @@ pub struct Ledger {
     // Immutable paid results only. Keep this local to the ledger and out of snapshots.
     recent_sources: std::sync::Mutex<Vec<Origin>>,
     exact_marker: std::sync::Mutex<Option<ExactMarker>>,
+    exact_additions: VecDeque<u64>,
     skipped: std::sync::Mutex<Option<Box<Skipped>>>,
     watch: std::sync::Mutex<Option<Box<PhaseWatch>>>,
     offers_since: std::sync::Mutex<Option<Box<OfferWatch>>>,
@@ -492,11 +493,13 @@ pub struct Ledger {
 
 /// In-memory identity for one maker's exact reward inputs. Never a ledger revision or payment authority.
 #[derive(Clone, Debug)]
-pub struct ExactMarker(std::sync::Arc<str>);
+pub struct ExactMarker(std::sync::Arc<str>, u64);
+
+const EXACT_HISTORY: usize = 512;
 
 impl PartialEq for ExactMarker {
     fn eq(&self, other: &Self) -> bool {
-        std::sync::Arc::ptr_eq(&self.0, &other.0)
+        self.1 == other.1 && std::sync::Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
@@ -543,18 +546,44 @@ impl Ledger {
         {
             return current.clone();
         }
-        marker.insert(ExactMarker(who.into())).clone()
+        marker.insert(ExactMarker(who.into(), 0)).clone()
     }
 
-    fn exact_offer_changed(&mut self, claim: &Claim) {
-        let marker = self.exact_marker.get_mut().unwrap();
-        if let Some(current) = marker
-            && claim.proof.starts_with("sha256-")
-            && claim.payer.as_str() != current.0.as_ref()
-            && (claim.by.is_empty() || claim.by.as_str() == current.0.as_ref())
-        {
-            *marker = None;
+    /// Positive exact payouts added since a market query. A removal, a maker or
+    /// source change, or a gap beyond the bounded history requires a fresh search.
+    pub fn exact_additions_since(&self, previous: &ExactMarker) -> Option<impl Iterator<Item = u64> + '_> {
+        let guard = self.exact_marker.lock().unwrap();
+        let current = guard.as_ref()?;
+        if !std::sync::Arc::ptr_eq(&current.0, &previous.0) {
+            return None;
         }
+        let count = usize::try_from(current.1.checked_sub(previous.1)?).ok()?;
+        let start = self.exact_additions.len().checked_sub(count)?;
+        Some(self.exact_additions.range(start..).copied().filter(|&v| v > 0))
+    }
+
+    fn exact_offer_changed(&mut self, claim: &Claim, added: bool) {
+        let marker = self.exact_marker.get_mut().unwrap();
+        let Some(current) = marker else { return };
+        if !claim.proof.starts_with("sha256-")
+            || claim.payer.as_str() == current.0.as_ref()
+            || (!claim.by.is_empty() && claim.by.as_str() != current.0.as_ref())
+        {
+            return;
+        }
+        if !added || current.1 == u64::MAX {
+            *marker = None;
+            return;
+        }
+        // Each generation starts at zero. Only its own tail can be read.
+        current.1 += 1;
+        let maker = current.0.clone();
+        let earned = claim.reward.split_fee().1.earned;
+        let payout = if earned > 0 && self.paid_source(&maker, &claim.proof).is_some() { earned } else { 0 };
+        if self.exact_additions.len() == EXACT_HISTORY {
+            self.exact_additions.pop_front();
+        }
+        self.exact_additions.push_back(payout);
     }
 
     /// Start with None, then drain net offer membership changes since the last poll.
@@ -1789,7 +1818,7 @@ impl Ledger {
                 watch.record(&id, phase, claim.is_doubted);
             }
             if phase == Phase::Offered {
-                self.exact_offer_changed(&claim);
+                self.exact_offer_changed(&claim, true);
                 self.offer_changed(&id, true);
                 self.inserted_offer(&id, &claim);
             }
@@ -1833,7 +1862,7 @@ impl Ledger {
         let mut before = None;
         self.open.update(id.clone(), |there| before = std::mem::replace(there, claim.filter(|_| !is_over)));
         if let Some(old) = before.as_ref().filter(|c| c.phase == Phase::Offered) {
-            self.exact_offer_changed(old);
+            self.exact_offer_changed(old, false);
             self.offer_changed(&id, false);
         }
         if let Some(prefix) = self.skipped.get_mut().unwrap()
@@ -2838,4 +2867,31 @@ fn exact_marker_follows_maker_scope_and_offer_lifetime() {
     assert_ne!(before, ledger.exact_marker("rival"));
     assert_ne!(before, ledger.exact_marker("m"));
     assert_ne!(before, Ledger::default().exact_marker("m"));
+}
+
+#[test]
+fn exact_history_rejects_gaps_and_never_crosses_makers() {
+    use lines::Document;
+    let mut l = Ledger::default();
+    let proof = format!("sha256-{}", check::hash(b"x"));
+    for line in ["deposit p 100000", &format!("offer src p 10 {proof}"), "prove src m 78"] {
+        l.add(0, line).unwrap();
+    }
+    let start = l.exact_marker("m");
+    l.add(0, &format!("offer first p 30 {proof}")).unwrap();
+    let second = l.exact_marker("m");
+    for i in 0..EXACT_HISTORY {
+        l.add(0, &format!("offer j{i} p 20 {proof}")).unwrap();
+    }
+    assert!(l.exact_additions_since(&start).is_none());
+    assert_eq!(l.exact_additions_since(&second).unwrap().collect::<Vec<_>>(), vec![19; EXACT_HISTORY]);
+    let rival = l.exact_marker("other");
+    assert!(l.exact_additions_since(&second).is_none());
+    l.add(0, &format!("offer last p 80 {proof}")).unwrap();
+    assert_eq!(l.exact_additions_since(&rival).unwrap().count(), 0);
+    let back = l.exact_marker("m");
+    l.add(0, &format!("offer new p 40 m {proof}")).unwrap();
+    assert_eq!(l.exact_additions_since(&back).unwrap().collect::<Vec<_>>(), [38]);
+    l.add(0, "cancel first p").unwrap();
+    assert!(l.exact_additions_since(&back).is_none());
 }
