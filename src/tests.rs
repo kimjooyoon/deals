@@ -1485,3 +1485,16 @@ fn paid_work_excludes_bonds_transfers_and_rewards_expired_before_settlement() {
     assert_eq!(l.find("job").unwrap().payout(), Some(Purse::default()));
     assert_eq!(l.find("gift").unwrap().payout(), None);
 }
+
+#[test]
+fn largest_offer_fits_a_receipt() {
+    let mut l = ledger();
+    let hash = sha(b"x");
+    add(&mut l, "grant p 1000000000").unwrap();
+    assert!(add(&mut l, &format!("offer big p 1000000001 sha256-{hash}")).is_err());
+    add(&mut l, &format!("offer job p 1000000000 sha256-{hash}")).unwrap();
+    add(&mut l, "prove job maker 78").unwrap();
+    let paid = l.find("job").unwrap().payout().unwrap();
+    assert_eq!(paid, Purse { free: 1_000_000_000 - fee(1_000_000_000), earned: 0 });
+    assert_eq!(paid, l.purse(&Place::Person("maker".into())));
+}

@@ -87,7 +87,7 @@ pub struct Claim {
     /// The reward that was offered, or once it is paid, what was left of it.
     pub amount: u64,
     /// Free units received from the reward after fees, at payment time. Never a holding.
-    pub paid_free: u64,
+    pub paid_free: u32,
     pub disputed_by: Name,
     /// The last judge who said something of it, and whether they found it wrong and another one still has to agree.
     pub judged_by: Name,
@@ -189,8 +189,10 @@ struct Change {
 impl Claim {
     /// Net reward paid to the maker. Bond returns and dispute proceeds are separate.
     pub fn payout(&self) -> Option<Purse> {
-        (self.phase == Phase::Paid)
-            .then(|| Purse { free: self.paid_free, earned: self.amount - fee(self.amount) - self.paid_free })
+        (self.phase == Phase::Paid).then(|| {
+            let free = u64::from(self.paid_free);
+            Purse { free, earned: self.amount - fee(self.amount) - free }
+        })
     }
 
     /// Finished claims have released every holding. Encode their final state before moving any tokens.
@@ -201,7 +203,9 @@ impl Claim {
         #[cfg(test)]
         archive_fault()?;
         if self.phase == Phase::Paid {
-            self.paid_free = self.reward.split_fee().1.free;
+            // Individual offers are capped at one billion units.
+            self.paid_free =
+                u32::try_from(self.reward.split_fee().1.free).map_err(|_| "Reward exceeds receipt limit")?;
         }
         let held = (self.reward, self.bond, self.stake);
         (self.reward, self.bond, self.stake) = Default::default();
