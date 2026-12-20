@@ -1700,3 +1700,43 @@ fn small_proof_sets_do_not_need_the_payer_index() {
     assert!(l.payer_proofs("maker").is_none());
     assert_eq!(l.proof_candidates("maker", "").count(), 127);
 }
+
+#[test]
+fn reuse_requires_a_paid_proof_by_the_same_maker_and_preserves_the_first_offset() {
+    let proof = format!("sha256-{}", sha(b"x"));
+    let other = format!("sha256-{}", sha(b"y"));
+    let mut l = run(&format!(
+        "deposit buyer 500\ndeposit maker 50\noffer a buyer 10 {proof}\noffer b buyer 21 maker {proof}\noffer c buyer 11 {proof}\noffer diff buyer 10 {other}\noffer mine maker 5 {proof}\noffer restricted buyer 5 another {proof}\noffer judged buyer 10\noffer cancelled buyer 15 {proof}\ncancel cancelled buyer"
+    ));
+    refused(&l, "reuse b maker a");
+    l.add(123, "prove a maker 78").unwrap();
+    l.settle();
+    let before = l.claims();
+    for line in [
+        "reuse b maker missing",
+        "reuse b maker b",
+        "reuse b maker cancelled",
+        "reuse c another a",
+        "reuse b another a",
+        "reuse diff maker a",
+        "reuse mine maker a",
+        "reuse restricted maker a",
+        "reuse judged maker a",
+        "reuse cancelled maker a",
+        "reuse a maker a",
+    ] {
+        assert!(l.add(456, line).is_err(), "{line}");
+    }
+    assert_eq!(l.claims(), before);
+    l.add(456, "reuse b maker a").unwrap();
+    l.add(789, "reuse c maker b").unwrap();
+    l.settle();
+    for id in ["a", "b", "c"] {
+        let c = l.find(id).unwrap();
+        assert_eq!(c.phase, Phase::Paid);
+        assert_eq!(c.content, Some(123));
+    }
+    refused(&l, "reuse c maker a");
+    assert_eq!(has(&l, "maker"), (0, 50 - 5 + 9 + 19 + 10));
+    assert_eq!(l.usage("buyer")["paid_jobs"], 3);
+}

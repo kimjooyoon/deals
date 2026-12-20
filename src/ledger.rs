@@ -483,7 +483,7 @@ impl Ledger {
         let words = events::words(&EVENTS, line)?;
         let existing = |id: &str, wanted: Phase| {
             let claim = self.find(id).ok_or_else(|| format!("there is no claim {id}"))?;
-            if words.first() == Some(&"prove") && claim.proof.is_empty() {
+            if matches!(words.first(), Some(&"prove" | &"reuse")) && claim.proof.is_empty() {
                 return Err(format!("{id} has no hash, so people have to judge it: claim it"));
             }
             if claim.phase == wanted { Ok(claim) } else { Err(format!("{id} is {:?}, not {wanted:?}", claim.phase)) }
@@ -588,17 +588,26 @@ impl Ledger {
                 change.brings = content.first().map(|content| check::bytes(content)).transpose()?.is_some();
                 change.claim = Some((id.into(), claim));
             }
-            ["prove", id, who, content] => {
+            [event @ ("prove" | "reuse"), id, who, content] => {
                 let mut claim = existing(id, Phase::Offered)?;
                 if who == claim.payer || !claim.by.is_empty() && claim.by != who {
                     return Err(format!("{id} isn't for {who} to prove"));
                 }
-                if !self.is_right(&claim.proof, &check::bytes(content)?)? {
-                    let wanted = self.rules(&claim.proof).unwrap_or(claim.proof.to_string());
-                    return Err(format!("this isn't what {id} wants, which is {wanted}"));
+                if event == "reuse" {
+                    // A paid proof is immutable. Copy its original offset, even across many reuses.
+                    let source = existing(content, Phase::Paid)?;
+                    if source.by != who || source.proof != claim.proof || source.content.is_none() {
+                        return Err(format!("{content} needs a paid proof by {who} with the same check as {id}"));
+                    }
+                    claim.content = source.content;
+                } else {
+                    if !self.is_right(&claim.proof, &check::bytes(content)?)? {
+                        let wanted = self.rules(&claim.proof).unwrap_or(claim.proof.to_string());
+                        return Err(format!("this isn't what {id} wants, which is {wanted}"));
+                    }
+                    change.brings = true;
                 }
                 (claim.by, claim.phase, claim.since) = (who.into(), Phase::Paid, self.day);
-                change.brings = true;
                 change.moves = hand_over(Place::Reward(id.into()), who, claim.reward).into();
                 change.claim = Some((id.into(), claim));
             }
@@ -1037,7 +1046,7 @@ fn first(id: &str) -> &str {
 }
 
 /// How each event is written, who signs it, and what it does. A `#` starts a comment.
-pub const EVENTS: [Event; 16] = [
+pub const EVENTS: [Event; 17] = [
     Event("grant WHO N", By::Admin, "free tokens, which end with the season"),
     Event("deposit WHO N [NAME]", By::Admin, "tokens from outside"),
     Event(
@@ -1068,6 +1077,11 @@ pub const EVENTS: [Event; 16] = [
         "a program that can tell whether content is right: rules in words, or a WebAssembly module",
     ),
     Event("prove NAME WHO HEX", By::Word(2), "gives the content of an offer, for all to read, and is paid at once"),
+    Event(
+        "reuse NAME WHO NAME",
+        By::Word(2),
+        "delivers the same maker’s paid content from the last NAME under an identical proof",
+    ),
     Event("judge WHO", By::Admin, "they may decide disputes from now on"),
     Event(
         "dispute NAME WHO",
