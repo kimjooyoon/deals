@@ -274,6 +274,55 @@ impl Ledger {
     }
 }
 
+// The final field of every secondary key is the ID. Keep a shared
+// prefix once per snapshot. Three ordered tags preserve lexical order
+// even for unrelated IDs inserted between rebuilds.
+#[derive(Default, Serialize, Deserialize)]
+struct IdPrefix(Name);
+
+impl IdPrefix {
+    fn choose(open: &Map<Claim>) -> Self {
+        let prefix = open.common_prefix();
+        if prefix.len() >= 16 { Self(prefix.into()) } else { Self::default() }
+    }
+
+    fn encode(&self, id: &str) -> Option<Name> {
+        if self.0.is_empty() {
+            return None;
+        }
+        Some(if let Some(rest) = id.strip_prefix(self.0.as_str()) {
+            name!("1{rest}")
+        } else if id < self.0.as_str() {
+            name!("0{id}")
+        } else {
+            name!("2{id}")
+        })
+    }
+
+    fn decode<'a>(&self, id: &'a str) -> std::borrow::Cow<'a, str> {
+        if self.0.is_empty() {
+            return id.into();
+        }
+        if let Some(rest) = id.strip_prefix('1') { format!("{}{rest}", self.0).into() } else { id[1..].into() }
+    }
+
+    fn seek(&self, key: &mut String) {
+        if self.0.is_empty() {
+            return;
+        }
+        // Partial cursors can stop before the ID, including inside a price.
+        let fields = match key.split(' ').next().unwrap() {
+            "mine" | "for" | "verify" | "in" => 3,
+            _ => 2,
+        };
+        if let Some((i, _)) = key.match_indices(' ').nth(fields - 1) {
+            let id = self.encode(&key[i + 1..]).unwrap();
+            key.truncate(i + 1);
+            key.push_str(&id);
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Ledger {
     skipped: std::sync::Mutex<Option<Box<Skipped>>>,
@@ -288,6 +337,7 @@ pub struct Ledger {
     open: Map<Claim>,
     /// In which lists those are, see [`Claim::lists`], and when they are due.
     lists: Map<()>,
+    ids: Whole<IdPrefix>,
     /// The claims that changed since the lists were right, with the places in them that they had then. Most claims are
     /// over before anybody asks for a list.
     changed: HashMap<Name, Vec<Name>>,
@@ -675,10 +725,19 @@ impl Ledger {
         );
         let list = format!("{list} ");
         let start = list.len();
-        let there = self.lists.from(&format!("{list}{from}")).take_while(move |(key, ())| key.starts_with(&list));
+        let mut seek = format!("{list}{from}");
+        self.ids.seek(&mut seek);
+        let there = self.lists.from(&seek).take_while(move |(key, ())| key.starts_with(&list));
         there.filter_map(move |(key, ())| {
-            let id = key.rsplit(' ').next()?;
-            Some((key[start..].into(), id.into(), self.open.get(id)?))
+            let raw = key.rsplit(' ').next()?;
+            let id: Name = self.ids.decode(raw).into();
+            let claim = self.open.get(&id)?;
+            let place = if self.ids.0.is_empty() {
+                key[start..].into()
+            } else {
+                name!("{}{id}", &key[start..key.len() - raw.len()])
+            };
+            Some((place, id, claim))
         })
     }
 
@@ -728,7 +787,7 @@ impl Ledger {
             return None;
         }
         Some(mine().filter_map(move |(key, ())| {
-            let c = self.open.get(key.rsplit(' ').next()?)?;
+            let c = self.open.get(&self.ids.decode(key.rsplit(' ').next()?))?;
             (c.phase == Phase::Offered && !c.proof.is_empty() && (c.by.is_empty() || c.by == who)).then_some(c)
         }))
     }
@@ -1157,9 +1216,12 @@ impl lines::Document for Ledger {
     fn settle(&mut self) {
         self.prepare_lists();
         if std::mem::take(&mut self.rebuild) {
+            *self.ids = IdPrefix::choose(&self.open);
             // An unassigned offer appears under its payer, deadline, price and kind.
             self.lists = Map::build_set(self.open.prefix_len("", usize::MAX) * 4, |add| {
                 for (id, claim) in self.open.from("") {
+                    let short = self.ids.encode(id);
+                    let id = short.as_deref().unwrap_or(id);
                     if let Some(due) = claim.due(id) {
                         add(format_args!("{due}"));
                     }
@@ -1169,7 +1231,10 @@ impl lines::Document for Ledger {
             return;
         }
         for (id, before) in std::mem::take(&mut self.changed) {
-            let after = self.open.get(&id).map_or(Vec::new(), |claim| claim.lists(&id));
+            let after = self
+                .open
+                .get(&id)
+                .map_or(Vec::new(), |claim| claim.lists(self.ids.encode(&id).as_deref().unwrap_or(&id)));
             before.iter().filter(|place| !after.contains(place)).for_each(|place| self.lists.remove(place));
             after.into_iter().filter(|place| !before.contains(place)).for_each(|place| self.lists.insert(place, ()));
         }
@@ -1186,6 +1251,7 @@ impl lines::Document for Ledger {
         parts.extend(self.lost.parts());
         parts.extend(self.open.parts());
         parts.extend(self.lists.parts());
+        parts.push(&mut self.ids);
         parts.push(&mut self.state);
         parts
     }
@@ -1261,10 +1327,18 @@ impl lines::Document for Ledger {
             let paid: HashSet<&[u8]> = ended.iter().map(|(id, _)| id.as_bytes()).collect();
             let first = *paid.iter().min().unwrap();
             let last = *paid.iter().max().unwrap();
-            // Every list key ends in the exact claim ID. IDs cannot contain spaces.
+            // The last field encodes the exact claim ID. IDs cannot contain spaces.
             let keep = |id: &[u8]| id < first || id > last || !paid.contains(id);
             self.open.retain_keys(keep);
-            self.lists.retain_keys(|key| keep(key.rsplit(|b| *b == b' ').next().unwrap()));
+            let ids = &self.ids;
+            self.lists.retain_keys(|key| {
+                let raw = key.rsplit(|b| *b == b' ').next().unwrap();
+                if ids.0.is_empty() {
+                    keep(raw)
+                } else {
+                    keep(ids.decode(std::str::from_utf8(raw).unwrap()).as_bytes())
+                }
+            });
         }
         self.apply(change, archive);
         for (id, ending) in ended {
@@ -1389,7 +1463,9 @@ impl Ledger {
         let has_lapsed = matches!(phase, Phase::Lapsed | Phase::Open)
             && claim.as_ref().is_some_and(|claim| claim.judged_by.is_empty());
         let is_over = phase.is_over();
-        let is_due = claim.as_ref().and_then(|claim| claim.due(&id));
+        let short = self.ids.encode(&id);
+        let key = short.as_deref().unwrap_or(&id);
+        let is_due = claim.as_ref().and_then(|claim| claim.due(key));
         let mut before = None;
         self.open.update(id.clone(), |there| before = std::mem::replace(there, claim.filter(|_| !is_over)));
         if let Some(prefix) = self.skipped.get_mut().unwrap()
@@ -1410,13 +1486,13 @@ impl Ledger {
             self.state.lapsed += u64::from(has_lapsed);
         }
         // (every day asks for these)
-        let was_due = before.as_ref().and_then(|claim| claim.due(&id));
+        let was_due = before.as_ref().and_then(|claim| claim.due(key));
         if was_due != is_due {
             was_due.into_iter().for_each(|place| self.lists.remove(&place));
             is_due.into_iter().for_each(|place| self.lists.insert(place, ()));
         }
         if !self.rebuild {
-            let lists = || before.map_or(Vec::new(), |claim| claim.lists(&id));
+            let lists = || before.map_or(Vec::new(), |claim| claim.lists(key));
             if is_over {
                 for place in self.changed.remove(&id).unwrap_or_else(lists) {
                     self.lists.remove(&place);
@@ -1910,5 +1986,60 @@ fn large_appends_switch_only_when_the_old_index_is_small_enough() {
         l.settle();
         assert_eq!(l.list("of p", "").count(), old + added);
         assert_eq!(l.list("offers", "").count(), old + added);
+    }
+}
+
+#[test]
+fn shared_ids_keep_cursors_when_unrelated_names_arrive() {
+    use lines::Document;
+    let mut packed = Ledger::default();
+    let mut plain = Ledger::default();
+    let prefix = "market-공유주문-2026-";
+    for ledger in [&mut packed, &mut plain] {
+        ledger.add(0, "deposit p 1000000").unwrap();
+        ledger.add(0, "deposit m 1000000").unwrap();
+    }
+    let proof = format!("sha256-{}", "a".repeat(64));
+    for i in 0..1024 {
+        let suffix = match i % 4 {
+            0 => String::new(),
+            1 => " m".into(),
+            2 => format!(" {proof}"),
+            _ => format!(" m {proof}"),
+        };
+        let line = format!("offer {prefix}{i} p 10{suffix}");
+        packed.add(0, &line).unwrap();
+        plain.add(0, &line).unwrap();
+        plain.settle();
+    }
+    packed.settle();
+    assert_eq!(packed.ids.0, prefix);
+    assert!(plain.ids.0.is_empty());
+    drop(packed.parts());
+    for line in [
+        "offer a p 10",
+        "offer 시장 p 10",
+        "offer market p 10",
+        &format!("offer {prefix} p 10"),
+        &format!("claim {prefix}0 m"),
+        "claim a m",
+        &format!("claim {prefix}1 m"),
+        "claim 시장 m",
+    ] {
+        for ledger in [&mut packed, &mut plain] {
+            ledger.add(0, line).unwrap();
+            ledger.settle();
+        }
+    }
+    for list in ["offers", "mine p", "work", "of p", "of m", "for m", "proof", "verify m", "due"] {
+        let expected: Vec<_> = plain.list(list, "").collect();
+        assert!(!expected.is_empty());
+        assert!(packed.list(list, "").eq(expected.iter().cloned()), "{list}");
+        for (at, (place, ..)) in expected.iter().enumerate().step_by(97) {
+            assert!(packed.list(list, place).take(5).eq(expected[at..].iter().take(5).cloned()), "{list} {place}");
+        }
+        for from in ["0", "market", "market-공", prefix, "9999999990 ", "z", "하"] {
+            assert!(packed.list(list, from).take(3).eq(plain.list(list, from).take(3)), "{list} {from}");
+        }
     }
 }

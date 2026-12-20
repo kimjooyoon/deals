@@ -2081,3 +2081,46 @@ fn appends_over_settled_offers_preserve_old_deadlines_and_proof_orders() {
         assert_eq!(batch.find("old").unwrap().phase, Phase::Paid);
     }
 }
+
+#[test]
+fn bulk_payment_removes_only_matching_compressed_ids() {
+    let prefix = "shared-deadline-market-";
+    let mut l = ledger();
+    for line in settlement_input(1024, "day", 0).replace(" c", &format!(" {prefix}")).lines() {
+        l.add(0, line).unwrap();
+    }
+    l.settle();
+    drop(l.parts());
+    for line in ["deposit ann 1000", "offer a ann 10", "offer z ann 10", &format!("offer {prefix}keep ann 10"), "day"] {
+        add(&mut l, line).unwrap();
+    }
+    let ids: Vec<_> = l.list("offers", "").map(|(_, id, _)| id.to_string()).collect();
+    assert_eq!(ids, ["a", &format!("{prefix}keep"), "z"]);
+    assert_eq!(l.list("of ann", "").count(), 3);
+    assert_eq!(l.list("due", "").count(), 0);
+    assert_eq!(l.find(&format!("{prefix}0")).unwrap().phase, Phase::Paid);
+}
+
+#[test]
+fn grouped_proofs_follow_shared_ids_and_new_outliers() {
+    let mut l = ledger();
+    let proof = format!("sha256-{}", crate::hash(b"x"));
+    for i in 0..256 {
+        l.add(0, &format!("deposit payer{i} 10000")).unwrap();
+    }
+    for i in 0..1024 {
+        l.add(0, &format!("offer market-2026-shared-{i} payer{} 10 {proof}", i % 256)).unwrap();
+    }
+    l.settle();
+    drop(l.parts());
+    for id in ["alpha", "zulu"] {
+        add(&mut l, &format!("offer {id} payer0 10 maker {proof}")).unwrap();
+    }
+    let mut grouped = l.payer_proofs("maker").unwrap().collect::<Vec<_>>();
+    let mut ranked = l.proof_candidates("maker", "").map(|(_, _, c)| c).collect::<Vec<_>>();
+    assert_eq!(ranked.len(), 1026);
+    for rows in [&mut grouped, &mut ranked] {
+        rows.sort_by(|a, b| (&a.payer, &a.by).cmp(&(&b.payer, &b.by)));
+    }
+    assert_eq!(grouped, ranked);
+}
