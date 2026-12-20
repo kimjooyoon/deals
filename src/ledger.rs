@@ -675,10 +675,9 @@ impl ListIds {
         } else if ids.dictionary.prefixes.is_empty() && count >= 16384 {
             // At most 512 disjoint groups. A missed group uses a literal gap
             // code, so only split a short shared prefix with broad coverage.
-            for width in [prefix.len() + 3, prefix.len() + 2] {
-                if width < 4 {
-                    continue;
-                }
+            // A few unrelated IDs can erase the common prefix. Try whole
+            // UTF-8 prefixes from longest to shortest on the bounded sample.
+            for width in (4..=MIN.max(prefix.len() + 3)).rev() {
                 let mut hits = 0;
                 for group in keys.chunk_by(|a, b| a.get(..width) == b.get(..width)) {
                     if group.len() >= 2
@@ -3745,6 +3744,33 @@ fn a_single_outlier_cannot_break_order_or_hide_a_shared_group() {
     assert_eq!(ids.dictionary.prefixes.as_slice(), ["project-공동주문-"]);
     assert!(ids.encode("project-공동주문-1234").unwrap().len() < 8);
     assert_eq!(ids.decode(&ids.encode("다른주문").unwrap()), "다른주문");
+}
+
+#[test]
+fn short_index_prefixes_survive_unrelated_endpoints_and_unicode_gaps() {
+    let mut open = Map::default();
+    for i in 0..16384 {
+        let id = if i % 2 == 0 { name!("task-{i:05}") } else { name!("주문-{i:05}") };
+        open.insert(id, OpenRow(Claim::default()));
+    }
+    open.insert("a".into(), OpenRow(Claim::default()));
+    open.insert("힣".into(), OpenRow(Claim::default()));
+    for _ in 0..2 {
+        assert_eq!(open.common_prefix(), "");
+        let (ids, ranks) = ListIds::choose(&open, 16386);
+        assert!(!ranks);
+        assert!((2..=512).contains(&ids.dictionary.prefixes.len()));
+        for key in ["task-01234", "주문-01235"] {
+            assert!(ids.encode(key).unwrap().len() < key.len());
+        }
+        let names = ["a", "task-", "task-01234", "task-01234가", "task-99999", "주", "주문-01235", "힣"];
+        let codes = names.map(|id| ids.encode(id).unwrap());
+        assert!(codes.windows(2).all(|w| w[0] < w[1]));
+        for (id, code) in names.into_iter().zip(codes) {
+            assert_eq!(ids.decode(&code), id);
+        }
+        open.parts();
+    }
 }
 
 #[test]
