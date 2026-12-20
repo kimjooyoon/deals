@@ -461,6 +461,7 @@ impl ListIds {
 pub struct Ledger {
     // Immutable paid results only. Keep this local to the ledger and out of snapshots.
     recent_sources: std::sync::Mutex<Vec<Origin>>,
+    exact_marker: std::sync::Mutex<Option<ExactMarker>>,
     skipped: std::sync::Mutex<Option<Box<Skipped>>>,
     watch: std::sync::Mutex<Option<Box<PhaseWatch>>>,
     offers_since: std::sync::Mutex<Option<Box<OfferWatch>>>,
@@ -487,6 +488,16 @@ pub struct Ledger {
     /// Latest original paid delivery per maker and proof. References never replace originals.
     sources: lines::Table,
     source_rows: lines::Array<u32>,
+}
+
+/// In-memory identity for one maker's exact reward inputs. Never a ledger revision or payment authority.
+#[derive(Clone, Debug)]
+pub struct ExactMarker(std::sync::Arc<str>);
+
+impl PartialEq for ExactMarker {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 struct Origin {
@@ -523,6 +534,29 @@ struct OfferWatch {
 }
 
 impl Ledger {
+    /// Equal markers imply identical eligible exact offers and earnings for this maker.
+    /// Switching makers or reopening the ledger conservatively invalidates the prior marker.
+    pub fn exact_marker(&self, who: &str) -> ExactMarker {
+        let mut marker = self.exact_marker.lock().unwrap();
+        if let Some(current) = marker.as_ref()
+            && current.0.as_ref() == who
+        {
+            return current.clone();
+        }
+        marker.insert(ExactMarker(who.into())).clone()
+    }
+
+    fn exact_offer_changed(&mut self, claim: &Claim) {
+        let marker = self.exact_marker.get_mut().unwrap();
+        if let Some(current) = marker
+            && claim.proof.starts_with("sha256-")
+            && claim.payer.as_str() != current.0.as_ref()
+            && (claim.by.is_empty() || claim.by.as_str() == current.0.as_ref())
+        {
+            *marker = None;
+        }
+    }
+
     /// Start with None, then drain net offer membership changes since the last poll.
     /// A missing or overflowing session requires a new baseline at the current revision.
     pub fn offer_changes(&self, since: Option<&str>, current: &str) -> Option<(BTreeSet<Name>, BTreeSet<Name>)> {
@@ -1727,6 +1761,13 @@ impl Ledger {
             let phase = claim.phase;
             if phase == Phase::Paid {
                 if change.brings && !claim.proof.is_empty() {
+                    // A newly paid original may unlock an offer that predates the current watch.
+                    let marker = self.exact_marker.get_mut().unwrap();
+                    if marker.as_ref().is_some_and(|m| m.0.as_ref() == claim.by.as_str())
+                        && claim.proof.starts_with("sha256-")
+                    {
+                        *marker = None;
+                    }
                     let key = name!("{} {}", claim.by, claim.proof);
                     let row = self.over.next_number();
                     if let Some((slot, _)) = self.source_slot(&key, &claim.by, &claim.proof) {
@@ -1748,6 +1789,7 @@ impl Ledger {
                 watch.record(&id, phase, claim.is_doubted);
             }
             if phase == Phase::Offered {
+                self.exact_offer_changed(&claim);
                 self.offer_changed(&id, true);
                 self.inserted_offer(&id, &claim);
             }
@@ -1790,7 +1832,8 @@ impl Ledger {
         let is_due = claim.as_ref().and_then(|claim| claim.due(key));
         let mut before = None;
         self.open.update(id.clone(), |there| before = std::mem::replace(there, claim.filter(|_| !is_over)));
-        if before.as_ref().is_some_and(|c| c.phase == Phase::Offered) {
+        if let Some(old) = before.as_ref().filter(|c| c.phase == Phase::Offered) {
+            self.exact_offer_changed(old);
             self.offer_changed(&id, false);
         }
         if let Some(prefix) = self.skipped.get_mut().unwrap()
@@ -2765,4 +2808,34 @@ fn prefixed_watch_keeps_suffixes_and_matches_full_watch_tokens() {
     assert_eq!(changes.len(), 2);
     assert_eq!(changes[ledger.find("건-a").unwrap().phase_name()], [0, 3]);
     assert_eq!(changes[ledger.find("건-나").unwrap().phase_name()], [2]);
+}
+
+#[test]
+fn exact_marker_follows_maker_scope_and_offer_lifetime() {
+    use lines::Document;
+    let mut ledger = Ledger::default();
+    let proof = format!("sha256-{}", check::hash(b"x"));
+    let marker = ledger.exact_marker("m");
+    for line in [
+        "deposit p 1000",
+        "deposit m 100",
+        "offer manual p 20",
+        &format!("offer own m 20 {proof}"),
+        &format!("offer private p 20 rival {proof}"),
+        "prove private rival 78",
+    ] {
+        ledger.add(0, line).unwrap();
+        assert_eq!(marker, ledger.exact_marker("m"));
+    }
+    for line in
+        [&format!("offer old p 20 {proof}"), &format!("offer src p 10 m {proof}"), "prove src m 78", "cancel old p"]
+    {
+        let before = ledger.exact_marker("m");
+        ledger.add(0, line).unwrap();
+        assert_ne!(before, ledger.exact_marker("m"));
+    }
+    let before = ledger.exact_marker("m");
+    assert_ne!(before, ledger.exact_marker("rival"));
+    assert_ne!(before, ledger.exact_marker("m"));
+    assert_ne!(before, Ledger::default().exact_marker("m"));
 }
