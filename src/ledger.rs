@@ -156,6 +156,7 @@ impl Purchases {
 /// One transient subscription. Neither the IDs nor the cursor enter snapshots.
 struct PhaseWatch {
     token: String,
+    prefix: String,
     names: String,
     slots: Vec<WatchSlot>,
     hash: RandomState,
@@ -181,6 +182,7 @@ impl PhaseWatch {
     }
 
     fn record(&mut self, id: &str, phase: Phase, doubted: bool) {
+        let Some(id) = id.strip_prefix(&self.prefix) else { return };
         let tag = self.hash.hash_one(id) as u32;
         let bucket = tag as usize % (self.buckets.len() - 1);
         let base = self.buckets[bucket];
@@ -205,6 +207,17 @@ impl PhaseWatch {
 impl Ledger {
     /// Replace the watch with a baseline for this ordered list at the current revision.
     pub fn watch_phases(&self, ids: &[&str], revision: &str) -> (String, Vec<Option<&'static str>>) {
+        self.watch_prefixed_phases("", ids, revision)
+    }
+
+    /// Watch literal prefix + suffix pairs. Store only suffixes but bind the token to full IDs.
+    pub fn watch_prefixed_phases(
+        &self,
+        prefix: &str,
+        ids: &[&str],
+        revision: &str,
+    ) -> (String, Vec<Option<&'static str>>) {
+        let mut buffer = prefix.to_owned();
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
         hash.update(revision);
@@ -216,7 +229,14 @@ impl Ledger {
         let mut phases = Vec::with_capacity(ids.len());
         for run in ids.chunk_by(|a, b| a == b) {
             let id = run[0];
-            let last = self.find(id).map(|c| (c.phase, c.is_doubted));
+            let full = if prefix.is_empty() {
+                id
+            } else {
+                buffer.truncate(prefix.len());
+                buffer.push_str(id);
+                buffer.as_str()
+            };
+            let last = self.find(full).map(|c| (c.phase, c.is_doubted));
             let active = last.is_none_or(|(phase, _)| !phase.is_over());
             let tag = if active {
                 let tag = index.hash_one(id) as u32;
@@ -227,8 +247,8 @@ impl Ledger {
             };
             let label = last.map(|(phase, doubt)| phase.label(doubt));
             for _ in run {
-                hash.update((id.len() as u64).to_le_bytes());
-                hash.update(id);
+                hash.update((full.len() as u64).to_le_bytes());
+                hash.update(full);
                 if active {
                     names.push_str(id);
                 }
@@ -254,6 +274,7 @@ impl Ledger {
         }
         let token = lines::to_hex(&hash.finalize());
         *self.watch.lock().unwrap() = Some(Box::new(PhaseWatch {
+            prefix: prefix.to_owned(),
             token: token.clone(),
             names,
             slots,
@@ -2724,4 +2745,24 @@ fn active_claim_tracks_packed_offers_and_excludes_paid_jobs() {
     assert!(ledger.active_claim("id").is_none());
     assert!(ledger.find("id").is_some());
     assert!(ledger.active_claim("missing").is_none());
+}
+
+#[test]
+fn prefixed_watch_keeps_suffixes_and_matches_full_watch_tokens() {
+    use lines::Document;
+    let mut ledger = Ledger::default();
+    for line in ["deposit p 1000", "offer 건-a p 10", "pay p m 20 건-old"] {
+        ledger.add(0, line).unwrap();
+    }
+    let full = ledger.watch_phases(&["건-a", "건-old", "건-나", "건-a"], "rev");
+    let packed = ledger.watch_prefixed_phases("건-", &["a", "old", "나", "a"], "rev");
+    assert_eq!(packed, full);
+    assert_eq!(ledger.watch.lock().unwrap().as_ref().unwrap().names, "a나a");
+    for line in ["offer 나 p 20", "offer other-나 p 20", "cancel 건-a p", "offer 건-나 p 20"] {
+        ledger.add(0, line).unwrap();
+    }
+    let (_, changes) = ledger.phase_changes(&packed.0, "next").unwrap();
+    assert_eq!(changes.len(), 2);
+    assert_eq!(changes[ledger.find("건-a").unwrap().phase_name()], [0, 3]);
+    assert_eq!(changes[ledger.find("건-나").unwrap().phase_name()], [2]);
 }
