@@ -886,12 +886,13 @@ impl lines::Document for Ledger {
             None => None,
         };
         // Only ordinary payments can drop all their rows together. Bound the scan
-        // to 32 list rows per payment and use individual updates for sparse batches.
+        // to 32 list rows per payment. During replay only deadlines are indexed,
+        // so separately bound the scan of open records, including unclaimed offers.
         let already_removed = change.day
             && ended.len() >= 1024
-            && !self.rebuild
             && self.changed.is_empty()
             && ended.iter().all(|(_, claim, _)| claim.phase == Phase::Paid)
+            && (!self.rebuild || self.open.prefix_len("", ended.len() * 16 + 1) <= ended.len() * 16)
             && self.lists.prefix_len("", ended.len() * 32 + 1) <= ended.len() * 32;
         if already_removed {
             let paid: HashSet<&[u8]> = ended.iter().map(|(id, _, _)| id.as_bytes()).collect();

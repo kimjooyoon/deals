@@ -1843,10 +1843,10 @@ fn dense_payments_match_replay_across_the_cutoff_and_preserve_other_claims() {
             for line in text.lines() {
                 l.add(0, line).unwrap();
             }
-            l.settle();
             l
         };
         let mut indexed = replay(&text);
+        indexed.settle();
         drop(indexed.parts());
         let before = indexed.claims();
         FAIL_ARCHIVE.set(n - usize::from(disputed));
@@ -1854,8 +1854,15 @@ fn dense_payments_match_replay_across_the_cutoff_and_preserve_other_claims() {
         assert_eq!(indexed.claims(), before);
         assert_eq!(indexed.day, WINDOW - 1);
         add(&mut indexed, "day").unwrap();
-        text += "day\n";
-        let reference = replay(&text);
+        let mut reference = replay(&text);
+        drop(reference.parts());
+        FAIL_ARCHIVE.set(n - usize::from(disputed));
+        assert!(reference.add(0, "day").unwrap_err().contains("injected archive error"));
+        assert_eq!(reference.day, WINDOW - 1);
+        assert_eq!(reference.claims(), before);
+        reference.add(0, "day").unwrap();
+        assert!(indexed.list("due", "").eq(reference.list("due", "")));
+        reference.settle();
         assert_eq!(indexed.claims(), reference.claims());
         assert_eq!(all(indexed.places()), all(reference.places()));
         assert_eq!(ask(&indexed, "audit", ""), ask(&reference, "audit", ""));
