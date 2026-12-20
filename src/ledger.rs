@@ -1771,9 +1771,70 @@ impl Ledger {
         merge(assigned, self.index("proof", from), |a, b| a.0 <= b.0)
     }
 
+    /// The same inclusive pages as proof_candidates, borrowing the claim fields.
+    pub fn proof_views<'a>(
+        &'a self,
+        who: &str,
+        from: &str,
+    ) -> impl Iterator<Item = (Name, Name, Claim<&'a str>)> + use<'a> {
+        let assigned = self.positions(&format!("verify {who}"), from);
+        let mut read = self.open.views();
+        merge(assigned, self.positions("proof", from), |a, b| a.0 <= b.0).filter_map(move |(place, id)| {
+            let c = read(&id)?;
+            Some((place, id, c))
+        })
+    }
+
+    /// Full demand scan without cursors. The flag says whether all orders
+    /// of a payer are contiguous. No other ordering is promised.
+    pub fn demand_views<'a>(&'a self, who: &'a str) -> (bool, impl Iterator<Item = Claim<&'a str>> + 'a) {
+        let payer_keys = self.payer_keys(who);
+        let grouped = payer_keys.is_some();
+        let eligible =
+            move |c: &Claim<&str>| c.phase == Phase::Offered && !c.proof.is_empty() && (c.by.is_empty() || c.by == who);
+        let jobs: Box<dyn Iterator<Item = Claim<&'a str>> + 'a>;
+        let keys: Box<dyn Iterator<Item = &'a str> + 'a> = if let Some(all) = payer_keys {
+            Box::new(all)
+        } else {
+            let assigned = format!("verify {who}");
+            // A sequential scan avoids decoding IDs and probing the open map
+            // once per order. Only use it when at least a quarter are relevant.
+            let bound = self.open.rows.scan_bound().div_ceil(4);
+            let public = self.lists.prefix_len("p ", bound);
+            if public == bound || self.lists.prefix_len(&format!("v {who} "), bound - public) == bound - public {
+                jobs = Box::new(self.open.values().filter(eligible));
+                return (false, jobs);
+            }
+            Box::new(self.list_keys(&assigned, "").chain(self.list_keys("proof", "")))
+        };
+        let mut read = self.open.views();
+        let mut id = String::new();
+        jobs = Box::new(
+            keys.filter_map(move |key| {
+                let (prefix, rest) = self.ids.pieces(key.rsplit(' ').next()?);
+                if prefix.is_empty() {
+                    return read(rest);
+                }
+                id.clear();
+                id.push_str(prefix);
+                id.push_str(rest);
+                read(&id)
+            })
+            .filter(eligible),
+        );
+        (grouped, jobs)
+    }
+
     /// For a full scan, group candidates by payer when most outstanding jobs are relevant.
     /// Inspect index keys only, stopping early on sparse markets. Otherwise use proof_candidates.
     pub fn payer_proofs<'a>(&'a self, who: &'a str) -> Option<impl Iterator<Item = Claim> + 'a> {
+        Some(self.payer_keys(who)?.filter_map(move |key| {
+            let c = self.open.get(&self.ids.decode(key.rsplit(' ').next()?))?;
+            (c.phase == Phase::Offered && !c.proof.is_empty() && (c.by.is_empty() || c.by == who)).then_some(c)
+        }))
+    }
+
+    fn payer_keys<'a>(&'a self, who: &str) -> Option<impl Iterator<Item = &'a str> + use<'a>> {
         let assigned = format!("v {who} ");
         let count = |limit| self.lists.prefix_len("p ", limit) + self.lists.prefix_len(&assigned, limit);
         // Avoid touching the payer index for a small candidate set, even on a large market.
@@ -1799,10 +1860,7 @@ impl Ledger {
         if self.lists.prefix_len("m ", max + 1) > max {
             return None;
         }
-        Some(mine().filter_map(move |(key, ())| {
-            let c = self.open.get(&self.ids.decode(key.rsplit(' ').next()?))?;
-            (c.phase == Phase::Offered && !c.proof.is_empty() && (c.by.is_empty() || c.by == who)).then_some(c)
-        }))
+        Some(mine().map(|(key, ())| key))
     }
 
     /// Available jobs, highest reward first. Prefer proof jobs on ties, then assignments within each kind.
@@ -4166,4 +4224,55 @@ fn alternating_demand_resumes_at_every_offset_without_reordering_withdrawals() {
     let last = l.demand_marker("m");
     let changes = l.demand_totals_since(&end, &last).unwrap().1.map(|(c, n)| (c.added, n)).collect::<Vec<_>>();
     assert_eq!(changes, [(false, 1), (true, 1), (false, 1)]);
+}
+
+#[test]
+fn demand_views_agree_with_ranked_pages_in_dense_sparse_and_payer_scans() {
+    use lines::Document;
+    let x = format!("sha256-{}", check::hash(b"x"));
+    let y = format!("sha256-{}", check::hash(b"y"));
+    for (many, sparse) in [(false, false), (false, true), (true, false)] {
+        let mut l = Ledger::default();
+        let payer = |i: usize| if many { format!("payer{i:04}") } else { "single".to_owned() };
+        let id = |i: usize| format!("공유-주문-긴식별자-{i:04}");
+        for i in 0..1024 {
+            let p = payer(i);
+            let by = if sparse && i % 64 != 0 {
+                " other"
+            } else if i % 2 == 0 {
+                " m"
+            } else {
+                ""
+            };
+            let proof = if i % 3 == 0 { &x } else { &y };
+            l.add(0, &format!("deposit {p} 100")).unwrap();
+            l.add(0, &format!("offer {} {p} {}{by} {proof}", id(i), 10 + i % 17)).unwrap();
+        }
+        for stage in 0..3 {
+            if stage == 1 {
+                drop(l.parts());
+            }
+            if stage == 2 {
+                l.add(0, &format!("cancel {} {}", id(0), payer(0))).unwrap();
+                l.add(0, &format!("offer extra {} 25 {x}", payer(0))).unwrap();
+            }
+            l.settle();
+            let expected: Vec<_> = l.proof_candidates("m", "").collect();
+            let (grouped, all) = l.demand_views("m");
+            assert_eq!(grouped, many);
+            let mut actual = all.collect::<Vec<_>>();
+            if grouped {
+                assert!(actual.windows(2).all(|w| w[0].payer <= w[1].payer));
+            }
+            let mut borrowed = expected.iter().map(|(_, _, c)| c.borrowed()).collect::<Vec<_>>();
+            for rows in [&mut borrowed, &mut actual] {
+                rows.sort_by_key(|c| (c.payer, c.by, c.amount, c.proof));
+            }
+            assert_eq!(actual, borrowed);
+            for i in [0, expected.len() / 2, expected.len() - 1] {
+                let want = expected[i..].iter().map(|(pos, id, c)| (pos.clone(), id.clone(), c.borrowed()));
+                assert!(l.proof_views("m", &expected[i].0).eq(want));
+            }
+        }
+    }
 }
