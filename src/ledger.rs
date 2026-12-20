@@ -767,7 +767,7 @@ pub struct Ledger {
     audited: std::sync::OnceLock<(u64, u64)>,
     // Immutable paid results only. Keep this local to the ledger and out of snapshots.
     recent_sources: std::sync::Mutex<Vec<Origin>>,
-    demand_changes: VecDeque<(DemandChange, u32)>,
+    demand_changes: VecDeque<DemandRun>,
     demand_marker: std::sync::Mutex<Option<DemandMarker>>,
     exact_marker: std::sync::Mutex<Option<ExactMarker>>,
     exact_changes: VecDeque<ExactChange>,
@@ -813,6 +813,24 @@ pub struct DemandChange {
     pub reward: Purse,
     pub assigned: bool,
     pub added: bool,
+}
+
+struct DemandRun {
+    first: DemandChange,
+    second: Option<Box<DemandChange>>,
+    count: u32,
+}
+
+impl DemandRun {
+    fn at(&self, index: u32) -> &DemandChange {
+        if index % 2 == 1
+            && let Some(other) = &self.second
+        {
+            other
+        } else {
+            &self.first
+        }
+    }
 }
 
 impl DemandMarker {
@@ -907,6 +925,36 @@ impl Ledger {
         previous: &DemandMarker,
         current: &DemandMarker,
     ) -> Option<(isize, impl Iterator<Item = (&DemandChange, u32)>)> {
+        let (delta, blocks) = self.demand_blocks(previous, current)?;
+        let runs = blocks.flat_map(|(block, start)| {
+            let paired = block.second.is_some();
+            let end = if paired { block.count } else { start + 1 };
+            (start..end).map(move |i| (block.at(i), if paired { 1 } else { block.count - start }))
+        });
+        Some((delta, runs))
+    }
+
+    /// For additive demand totals only. Within a same-direction alternating
+    /// block, apply each distinct per-order fee and payout once per occurrence.
+    pub fn demand_totals_since(
+        &self,
+        previous: &DemandMarker,
+        current: &DemandMarker,
+    ) -> Option<(isize, impl Iterator<Item = (&DemandChange, u32)>)> {
+        let (delta, blocks) = self.demand_blocks(previous, current)?;
+        let totals = blocks.flat_map(|(block, start)| {
+            let n = block.count - start;
+            let other = if block.second.is_some() { n / 2 } else { 0 };
+            std::iter::once((block.at(start), n - other)).chain((other != 0).then(|| (block.at(start + 1), other)))
+        });
+        Some((delta, totals))
+    }
+
+    fn demand_blocks(
+        &self,
+        previous: &DemandMarker,
+        current: &DemandMarker,
+    ) -> Option<(isize, impl Iterator<Item = (&DemandRun, u32)>)> {
         let slot = self.demand_marker.lock().unwrap();
         let live = slot.as_ref()?;
         if !std::sync::Arc::ptr_eq(&previous.0, &current.0) || live.skipped_since(current)? != 0 {
@@ -917,12 +965,12 @@ impl Ledger {
         let mut skip = 0;
         while remaining > 0 {
             start = start.checked_sub(1)?;
-            let count = self.demand_changes[start].1;
+            let count = self.demand_changes[start].count;
             let take = remaining.min(u64::from(count));
             skip = count - take as u32;
             remaining -= take;
         }
-        let runs = self.demand_changes.range(start..).map(move |(c, n)| (c, *n - std::mem::take(&mut skip)));
+        let runs = self.demand_changes.range(start..).map(move |block| (block, std::mem::take(&mut skip)));
         Some((current.1.checked_sub(previous.1)?, runs))
     }
 
@@ -949,24 +997,53 @@ impl Ledger {
         }
         current.2 += 1;
         let assigned = !claim.by.is_empty();
-        if let Some((last, n)) = self.demand_changes.back_mut()
-            && *n < u32::MAX
-            && last.added == added
-            && last.assigned == assigned
-            && last.reward == claim.reward
-            && last.payer == claim.payer
-            && last.proof == *proof
+        let matches = |last: &DemandChange| {
+            last.added == added
+                && last.assigned == assigned
+                && last.reward == claim.reward
+                && last.payer == claim.payer
+                && last.proof == *proof
+        };
+        let history = &mut self.demand_changes;
+        if let Some(last) = history.back_mut()
+            && last.count < u32::MAX
+            && matches(last.at(last.count))
         {
-            *n += 1;
+            last.count += 1;
             return;
         }
-        if self.demand_changes.len() == DEMAND_HISTORY {
-            self.demand_changes.pop_front();
+        // Only fold A,B,A after seeing the third order. Opposite directions
+        // must stay in order for the removal of a payer's final offer.
+        let len = history.len();
+        if len >= 2
+            && history[len - 1].count == 1
+            && history[len - 2].count == 1
+            && history[len - 1].first.added == added
+            && matches(&history[len - 2].first)
+        {
+            let second = history.pop_back().unwrap().first;
+            let first = history.back_mut().unwrap();
+            first.second = Some(Box::new(second));
+            first.count = 3;
+            return;
         }
-        self.demand_changes.push_back((
-            DemandChange { proof: proof.clone(), payer: claim.payer.clone(), reward: claim.reward, assigned, added },
-            1,
-        ));
+        if len == DEMAND_HISTORY {
+            history.pop_front();
+        }
+        if history.capacity() == 0 {
+            history.reserve_exact(2);
+        }
+        history.push_back(DemandRun {
+            first: DemandChange {
+                proof: proof.clone(),
+                payer: claim.payer.clone(),
+                reward: claim.reward,
+                assigned,
+                added,
+            },
+            second: None,
+            count: 1,
+        });
     }
 
     /// Equal markers imply identical eligible exact offers and earnings for this maker.
@@ -3993,7 +4070,7 @@ fn demand_history_is_bounded_and_never_crosses_makers_or_expiry() {
     }
     let start = l.demand_marker("m");
     for i in 0..DEMAND_HISTORY {
-        l.add(0, &format!("offer j{i} p {} m {proof}", 10 + i % 2)).unwrap();
+        l.add(0, &format!("offer j{i} p {} m {proof}", 10 + i % 3)).unwrap();
     }
     let middle = l.demand_marker("m");
     let (n, mut changes) = l.demand_changes_since(&start, &middle).unwrap();
@@ -4002,7 +4079,7 @@ fn demand_history_is_bounded_and_never_crosses_makers_or_expiry() {
         changes
             .by_ref()
             .enumerate()
-            .all(|(i, c)| c.proof == proof && c.assigned && c.reward.free == 10 + (i % 2) as u64 && c.added)
+            .all(|(i, c)| c.proof == proof && c.assigned && c.reward.free == 10 + (i % 3) as u64 && c.added)
     );
     drop(changes);
     l.add(0, "cancel j0 p").unwrap();
@@ -4049,4 +4126,44 @@ fn demand_runs_resume_inside_repeated_changes_and_preserve_fee_inputs() {
     assert_eq!(runs, [(76, true, true), (1, false, true), (1, false, true), (1, false, false)]);
     assert_eq!(l.demand_changes_since(&mid, &end).unwrap().1.count(), 79);
     assert_eq!(l.demand_runs_since(&end, &end).unwrap().1.count(), 0);
+}
+
+#[test]
+fn alternating_demand_resumes_at_every_offset_without_reordering_withdrawals() {
+    use lines::Document;
+    let mut l = Ledger::default();
+    let proof = format!("check-{}", check::hash(b"has x"));
+    for line in ["check 6861732078", "deposit p 100000", "deposit q 100000"] {
+        l.add(0, line).unwrap();
+    }
+    let mut markers = Vec::new();
+    for i in 0..1025 {
+        markers.push(l.demand_marker("m"));
+        let offer = if i % 2 == 0 { "p 21 m" } else { "q 22" };
+        l.add(0, &format!("offer x{i} {offer} {proof}")).unwrap();
+    }
+    let end = l.demand_marker("m");
+    assert_eq!(l.demand_changes.len(), 1);
+    for (i, marker) in markers.iter().enumerate() {
+        let mut ordered = l.demand_changes_since(marker, &end).unwrap().1;
+        for j in i..1025 {
+            let c = ordered.next().unwrap();
+            assert_eq!(
+                (c.payer.as_str(), c.assigned, c.reward.earned),
+                if j % 2 == 0 { ("p", true, 21) } else { ("q", false, 22) }
+            );
+        }
+        assert!(ordered.next().is_none());
+        let mut counts = [0, 0];
+        for (c, n) in l.demand_totals_since(marker, &end).unwrap().1 {
+            counts[usize::from(c.payer == "q")] += n as usize;
+        }
+        assert_eq!(counts, [(1025 - i).div_ceil(2), (1025 - i) / 2]);
+    }
+    for line in ["cancel x0 p".to_owned(), format!("offer again p 21 m {proof}"), "cancel again p".to_owned()] {
+        l.add(0, &line).unwrap();
+    }
+    let last = l.demand_marker("m");
+    let changes = l.demand_totals_since(&end, &last).unwrap().1.map(|(c, n)| (c.added, n)).collect::<Vec<_>>();
+    assert_eq!(changes, [(false, 1), (true, 1), (false, 1)]);
 }
