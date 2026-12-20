@@ -260,6 +260,11 @@ impl Ledger {
         if let Some(watch) = self.activity_watch.get_mut().unwrap() {
             watch.mark(who);
         }
+        for other in self.sessions.get_mut().unwrap().others.values_mut() {
+            if let Some(watch) = &mut other.activity {
+                watch.mark(who);
+            }
+        }
     }
 
     /// Consume only net changes. A failed poll must not drain pending updates.
@@ -1950,6 +1955,7 @@ pub struct Ledger {
     exact_changes: VecDeque<ExactChange>,
     skipped: std::sync::Mutex<Option<Box<Skipped>>>,
     watch: std::sync::Mutex<Option<Box<PhaseWatch>>>,
+    sessions: std::sync::Mutex<WatchSessions>,
     tracked: std::sync::Mutex<Option<Box<TrackedClaims>>>,
     activity_watch: std::sync::Mutex<Option<Box<ActivityWatch>>>,
     offers_since: std::sync::Mutex<Option<Box<OfferWatch>>>,
@@ -2066,6 +2072,55 @@ impl Skipped {
         c.phase == Phase::Offered && !c.proof.is_empty() && (c.by.is_empty() || c.by == self.who) && {
             let key = name!("{} {id}", price_key(c.amount));
             self.first <= key && key <= self.through
+        }
+    }
+}
+
+#[derive(Default)]
+struct Watches {
+    phases: Option<Box<PhaseWatch>>,
+    activity: Option<Box<ActivityWatch>>,
+    offers: Option<Box<OfferWatch>>,
+}
+
+#[derive(Default)]
+struct WatchSessions {
+    current: u8,
+    others: BTreeMap<u8, Watches>,
+}
+
+impl Ledger {
+    /// Select a watch set for a serialized local dispatcher. The caller must
+    /// serialize selection and polling. All sets observe every ledger edit.
+    pub fn select_watches(&self, slot: u8, reset: bool) {
+        let mut sessions = self.sessions.lock().unwrap();
+        let current = sessions.current;
+        if current == slot && !reset {
+            return;
+        }
+        let mut phases = self.watch.lock().unwrap();
+        let mut activity = self.activity_watch.lock().unwrap();
+        let mut offers = self.offers_since.lock().unwrap();
+        if current != slot && (phases.is_some() || activity.is_some() || offers.is_some()) {
+            sessions
+                .others
+                .insert(current, Watches { phases: phases.take(), activity: activity.take(), offers: offers.take() });
+        }
+        let next = sessions.others.remove(&slot).filter(|_| !reset).unwrap_or_default();
+        *phases = next.phases;
+        *activity = next.activity;
+        *offers = next.offers;
+        sessions.current = slot;
+    }
+
+    fn record_phase(&mut self, id: &str, phase: Phase, doubted: bool) {
+        if let Some(watch) = self.watch.get_mut().unwrap() {
+            watch.record(id, phase, doubted);
+        }
+        for other in self.sessions.get_mut().unwrap().others.values_mut() {
+            if let Some(watch) = &mut other.phases {
+                watch.record(id, phase, doubted);
+            }
         }
     }
 }
@@ -2329,7 +2384,13 @@ impl Ledger {
     }
 
     fn offer_changed(&mut self, id: &Name, added: bool) {
-        let slot = self.offers_since.get_mut().unwrap();
+        Self::edit_offers(self.offers_since.get_mut().unwrap(), id, added);
+        for other in self.sessions.get_mut().unwrap().others.values_mut() {
+            Self::edit_offers(&mut other.offers, id, added);
+        }
+    }
+
+    fn edit_offers(slot: &mut Option<Box<OfferWatch>>, id: &Name, added: bool) {
         let Some(watch) = slot else { return };
         // An offer ID is never reused. An arrival followed by an exit cancels out.
         if !added && watch.added.remove(id) {
@@ -3585,9 +3646,12 @@ impl lines::Document for Ledger {
     fn resume_from(&mut self, previous: &mut Self) -> bool {
         // An offer stream tracks additions and removals outside any fixed set.
         // Replay it normally. Ranking markers deliberately expire on reload.
-        if previous.offers_since.get_mut().unwrap().is_some() {
+        // An inactive set can also have unconsumed changes. Replay once for all.
+        let sessions = previous.sessions.get_mut().unwrap();
+        if !sessions.others.is_empty() || previous.offers_since.get_mut().unwrap().is_some() {
             return false;
         }
+        self.sessions.get_mut().unwrap().current = sessions.current;
         if let Some(mut watch) = previous.watch.get_mut().unwrap().take() {
             // Claims never disappear. Preserve unpolled edits and the original
             // baseline, replacing only the latest state for each watched ID.
@@ -3881,9 +3945,7 @@ impl Ledger {
         let (fee, mut credit) = reward.split_fee();
         add(&mut credit, bond);
         add(&mut self.state.fees, fee);
-        if let Some(watch) = self.watch.get_mut().unwrap() {
-            watch.record(id, Phase::Paid, false);
-        }
+        self.record_phase(id, Phase::Paid, false);
         credit
     }
 
@@ -3963,9 +4025,7 @@ impl Ledger {
                 self.pay(id, Payment::new(claim, archive.unwrap()), None);
                 return;
             }
-            if let Some(watch) = self.watch.get_mut().unwrap() {
-                watch.record(&id, phase, claim.is_doubted);
-            }
+            self.record_phase(&id, phase, claim.is_doubted);
             if phase == Phase::Offered {
                 self.demand_changed(&id, &claim, true);
                 self.exact_offer_changed(&claim, true);
@@ -6765,4 +6825,61 @@ fn tracked_edits_keep_the_first_state_and_expire_on_overflow_or_replacement() {
         l.add(0, &format!("offer x{i:03} p 10")).unwrap();
     }
     assert!(l.claim_changes(&mut next).is_none());
+}
+
+#[test]
+fn watches_in_other_sessions_accumulate_edits_and_drain_independently() {
+    use lines::Document;
+    let mut l = Ledger::default();
+    l.add(0, "deposit p 50000").unwrap();
+    l.add(0, "deposit m 100").unwrap();
+    let mut tokens = Vec::new();
+    for i in [0, 1, 255] {
+        l.select_watches(i, true);
+        let (phase, _) = l.watch_phases(&["x", "y"], "start");
+        let (activity, _) = l.watch_activity(&["p", "m"], "start");
+        l.offer_changes(None, "start").unwrap();
+        tokens.push((i, phase, activity));
+    }
+    assert!(!Ledger::default().resume_from(&mut l));
+    for event in ["offer x p 20", "claim x m", "accept x p", "offer y p 20"] {
+        l.add(0, event).unwrap();
+    }
+    l.select_watches(1, true);
+    for (i, phase, activity) in tokens {
+        l.select_watches(i, false);
+        let phases = l.phase_changes(&phase, "after");
+        let rows = l.activity_changes(&activity, "after");
+        let offers = l.offer_changes(Some("start"), "after");
+        if i == 1 {
+            assert!(phases.is_none() && rows.is_none() && offers.is_none());
+        } else {
+            let (token, changes) = phases.unwrap();
+            assert_eq!(changes["paid"], [0]);
+            assert_eq!(changes["offered"], [1]);
+            assert!(l.phase_changes(&token, "later").unwrap().1.is_empty());
+            assert_eq!(rows.unwrap().1.len(), 2);
+            let (added, removed) = offers.unwrap();
+            assert!(added.contains("y") && added.len() == 1 && removed.is_empty());
+        }
+    }
+}
+
+#[test]
+fn an_idle_offer_watch_expires_without_discarding_a_recent_poll() {
+    use lines::Document;
+    let mut l = Ledger::default();
+    l.add(0, "deposit p 50000").unwrap();
+    l.offer_changes(None, "start").unwrap();
+    l.select_watches(9, true);
+    l.offer_changes(None, "start").unwrap();
+    for i in 0..1024 {
+        l.add(0, &format!("offer x{i} p 10")).unwrap();
+    }
+    assert_eq!(l.offer_changes(Some("start"), "middle").unwrap().0.len(), 1024);
+    l.add(0, "offer y p 10").unwrap();
+    l.select_watches(0, false);
+    assert!(l.offer_changes(Some("start"), "end").is_none());
+    l.select_watches(9, false);
+    assert!(l.offer_changes(Some("middle"), "end").unwrap().0.contains("y"));
 }
