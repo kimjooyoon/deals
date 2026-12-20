@@ -46,10 +46,30 @@ pub fn bytes(hex: &str) -> Result<Vec<u8>, String> {
     if hex.len() > 2 * PROOF_BYTES as usize {
         return Err(format!("this has more than {PROOF_BYTES} bytes"));
     }
-    let digit = |c: &u8| (*c as char).to_digit(16).map(|digit| digit as u8);
-    let byte = |pair: &[u8]| Some(digit(pair.first()?)? << 4 | digit(pair.get(1)?)?);
-    let bytes: Option<Vec<u8>> = hex.as_bytes().chunks(2).map(byte).collect();
-    bytes.ok_or("content is written in hexadecimal digits, two for each byte".into())
+    const DIGIT: [u8; 256] = {
+        let mut table = [u8::MAX; 256];
+        let mut i = 0;
+        while i < 16 {
+            table[b"0123456789abcdef"[i] as usize] = i as u8;
+            table[b"0123456789ABCDEF"[i] as usize] = i as u8;
+            i += 1;
+        }
+        table
+    };
+    const INVALID: &str = "content is written in hexadecimal digits, two for each byte";
+    let (pairs, tail) = hex.as_bytes().as_chunks::<2>();
+    if !tail.is_empty() {
+        return Err(INVALID.into());
+    }
+    let mut bytes = Vec::with_capacity(pairs.len());
+    for &[a, b] in pairs {
+        let (hi, lo) = (DIGIT[a as usize], DIGIT[b as usize]);
+        if hi | lo == u8::MAX {
+            return Err(INVALID.into());
+        }
+        bytes.push(hi << 4 | lo);
+    }
+    Ok(bytes)
 }
 
 pub fn hash(content: &[u8]) -> String {

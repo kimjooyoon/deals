@@ -1796,3 +1796,26 @@ fn source_rows_survive_growth_replacement_and_replay() {
     }
     std::fs::remove_dir_all(folder).unwrap();
 }
+
+#[test]
+fn delivery_digits_accept_exactly_hex_pairs_up_to_the_limit() {
+    use crate::check::bytes;
+    for a in 0..=127u8 {
+        for b in 0..=127u8 {
+            let pair = [a, b];
+            let text = std::str::from_utf8(&pair).unwrap();
+            if a.is_ascii_hexdigit() && b.is_ascii_hexdigit() {
+                assert_eq!(bytes(text).unwrap(), [u8::from_str_radix(text, 16).unwrap()]);
+            } else {
+                assert!(bytes(text).is_err());
+            }
+        }
+    }
+    for bad in ["0", "aaa", "é", "🙂", "Ａ0", "00fg", "F\n"] {
+        assert!(bytes(bad).is_err());
+    }
+    assert!(bytes("").unwrap().is_empty());
+    let max = "aF".repeat(PROOF_BYTES as usize);
+    assert_eq!(bytes(&max).unwrap(), vec![0xaf; PROOF_BYTES as usize]);
+    assert!(bytes(&(max + "00")).is_err());
+}
