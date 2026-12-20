@@ -2746,9 +2746,10 @@ impl lines::Document for Ledger {
             });
         }
         self.apply(change, archive);
-        for (id, ending) in ended {
+        let mut ended = ended.into_iter();
+        while let Some((id, ending)) = ended.next() {
             match ending {
-                Ending::Pay(payment) => self.pay(id, payment, already_removed),
+                Ending::Pay(payment) => self.pay(id, payment, already_removed.then_some(&mut ended)),
                 Ending::Other(claim, archive) => self.apply(Self::end(&id, *claim), archive),
             }
         }
@@ -2757,43 +2758,68 @@ impl lines::Document for Ledger {
 }
 
 impl Ledger {
-    fn pay(&mut self, id: Name, payment: Payment, removed: bool) {
+    fn pay(&mut self, id: Name, payment: Payment, rest: Option<&mut std::vec::IntoIter<(Name, Ending)>>) {
         let Payment { by, payer, reward, bond, archive } = payment;
-        let (fee, mut credit) = reward.split_fee();
-        add(&mut credit, bond);
-        add(&mut self.state.fees, fee);
         let product = Self::product(&id, &by);
-        self.put(&Place::Person(by), &mut None, |purse| add(purse, credit));
-        if let Some(watch) = self.watch.get_mut().unwrap() {
-            watch.record(&id, Phase::Paid, false);
+        let mut credit = self.credit(&id, reward, bond);
+        let mut totals = Purchases::default();
+        totals.payment(reward.sum(), self.day);
+        let prior = self.over.commit_with_history(&id, [&payer, first(&id), &product], archive, 0);
+        let removed = rest.is_some();
+        if let Some(rest) = rest {
+            // Bulk removal finished before the first payment. Post once per
+            // adjacent run, but round fees and publish receipts in ID order.
+            let suffix = Self::suffix(&id);
+            while let Some((next, Ending::Pay(p))) = rest.as_slice().first() {
+                if p.by != by || p.payer != payer || Self::suffix(next) != suffix {
+                    break;
+                }
+                let Some((key, Ending::Pay(p))) = rest.next() else { unreachable!() };
+                add(&mut credit, self.credit(&key, p.reward, p.bond));
+                totals.payment(p.reward.sum(), self.day);
+                self.over.commit(&key, [&payer, first(&key), &product], p.archive);
+            }
         }
-        self.commit(&id, payer, &product, archive, reward.sum());
+        self.put(&Place::Person(by), &mut None, |purse| add(purse, credit));
+        self.record_purchases(payer, prior, totals);
         if !removed {
             self.update_open(id, Phase::Paid, None);
         }
     }
 
+    fn credit(&mut self, id: &str, reward: Purse, bond: Purse) -> Purse {
+        let (fee, mut credit) = reward.split_fee();
+        add(&mut credit, bond);
+        add(&mut self.state.fees, fee);
+        if let Some(watch) = self.watch.get_mut().unwrap() {
+            watch.record(id, Phase::Paid, false);
+        }
+        credit
+    }
+
+    fn suffix(id: &str) -> &str {
+        id.rsplit_once('.').map_or("", |(_, product)| product)
+    }
+
     fn product(id: &str, maker: &str) -> Name {
-        let product = id.rsplit_once('.').map_or("", |(_, product)| product);
+        let product = Self::suffix(id);
         name!("{maker} {product}")
     }
 
-    fn commit(&mut self, id: &str, payer: Name, product: &str, archive: lines::Prepared<Claim>, gross: u64) {
-        let groups = [&*payer, first(id), product];
-        let day = self.day;
-        match self.over.commit_with_history(id, groups, archive, 0) {
-            Prior::One(first) => {
-                let mut totals = Purchases::default();
-                totals.record(&first);
-                totals.payment(gross, day);
-                if totals.jobs > 0 {
-                    self.purchases.insert(payer, totals);
-                }
-            }
-            Prior::Many if gross > 0 => {
-                self.purchases.update(payer, |entry| entry.get_or_insert_default().payment(gross, day))
-            }
+    fn record_purchases(&mut self, payer: Name, prior: Prior<Claim>, mut totals: Purchases) {
+        // A single receipt supplies its own totals until a second arrives.
+        match prior {
+            Prior::Empty if totals.jobs < 2 => return,
+            Prior::One(first) => totals.record(&first),
             _ => {}
+        }
+        if totals.jobs > 0 {
+            self.purchases.update(payer, |entry| {
+                let old = entry.get_or_insert_default();
+                old.jobs += totals.jobs;
+                old.gross += totals.gross;
+                old.last = old.last.max(totals.last);
+            });
         }
     }
 
@@ -2843,7 +2869,7 @@ impl Ledger {
                 if !claim.proof.is_empty() {
                     self.open.proof_buffer = std::mem::take(&mut claim.proof);
                 }
-                self.pay(id, Payment::new(claim, archive.unwrap()), false);
+                self.pay(id, Payment::new(claim, archive.unwrap()), None);
                 return;
             }
             if let Some(watch) = self.watch.get_mut().unwrap() {
@@ -2864,7 +2890,9 @@ impl Ledger {
                 let failed = matches!(phase, Phase::Refuted | Phase::Ignored);
                 let product = failed.then(|| Self::product(&id, &claim.by));
                 debug_assert_eq!((claim.reward, claim.bond, claim.stake), Default::default());
-                self.commit(&id, claim.payer.clone(), product.as_deref().unwrap_or_default(), archive.unwrap(), 0);
+                let groups = [&*claim.payer, first(&id), product.as_deref().unwrap_or_default()];
+                let prior = self.over.commit_with_history(&id, groups, archive.unwrap(), 0);
+                self.record_purchases(claim.payer.clone(), prior, Purchases::default());
                 if phase == Phase::Given {
                     return;
                 }

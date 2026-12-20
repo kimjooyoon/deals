@@ -2373,3 +2373,52 @@ fn watch_counts_survive_switching_between_positions_and_totals() {
     assert_eq!(json!(counts), json!({"paid":5,"given":1}));
     assert!(l.phase_changes(&last, "last").unwrap().1.is_empty());
 }
+
+#[test]
+fn payment_runs_match_individual_credits_across_history_and_product_boundaries() {
+    let mut batch = ledger();
+    let mut each = ledger();
+    for l in [&mut batch, &mut each] {
+        for who in ["p", "q", "r", "m", "n"] {
+            l.add(0, &format!("grant {who} 111")).unwrap();
+            l.add(0, &format!("deposit {who} 1000000")).unwrap();
+        }
+        for event in ["pay q m 13 prev", "pay r n 19 before", "pay r m 25 old"] {
+            l.add(0, event).unwrap();
+        }
+        for i in 0..1100 {
+            let payer = ["p", "q", "r"][i / 37 % 3];
+            let maker = if i / 19 % 2 == 0 { "m" } else { "n" };
+            let suffix = ["", ".a", ".nested.a", ".b"][i / 13 % 4];
+            let id = format!("k{i:04}{suffix}");
+            l.add(0, &format!("offer {id} {payer} {} {maker}", 11 + i % 41)).unwrap();
+            l.add(0, &format!("claim {id} {maker}")).unwrap();
+        }
+        l.settle();
+        drop(l.parts());
+        for _ in 1..WINDOW {
+            l.add(0, "day").unwrap();
+        }
+        l.add(0, "offer keep p 23").unwrap();
+    }
+    // Pending list edits force the second ledger through individual removals.
+    batch.settle();
+    let ids = ["k0000", "k0013.a", "k0026.nested.a", "k0000", "keep"];
+    let a = batch.watch_phases(&ids, "before").0;
+    let b = each.watch_phases(&ids, "before").0;
+    add(&mut batch, "day").unwrap();
+    add(&mut each, "day").unwrap();
+    assert_eq!(batch.phase_changes(&a, "after").unwrap().1, each.phase_changes(&b, "after").unwrap().1);
+    assert_eq!(batch.claims(), each.claims());
+    assert_eq!(all(batch.places()), all(each.places()));
+    assert_eq!(ask(&batch, "audit", ""), ask(&each, "audit", ""));
+    for payer in ["p", "q", "r"] {
+        assert_eq!(batch.usage(payer), each.usage(payer));
+        assert!(batch.bought(payer).eq(each.bought(payer)));
+    }
+    for maker in ["m", "n"] {
+        for product in ["", "a", "b"] {
+            assert!(batch.ordered(maker, product).eq(each.ordered(maker, product)));
+        }
+    }
+}
