@@ -635,6 +635,8 @@ impl ListIds {
 #[derive(Default)]
 struct OpenClaims {
     rows: Map<Claim>,
+    // Local scratch for expanding one coded offer. Never part of a snapshot.
+    proof_buffer: Name,
     // Count coded rows only. Literal rows with identical proofs need no slot.
     proofs: Whole<Vec<(Name, usize)>>,
     vacant: u64,
@@ -717,9 +719,15 @@ impl OpenClaims {
         }
     }
 
-    fn expand(&self, mut c: Claim) -> Claim {
+    fn expand(&self, c: Claim) -> Claim {
+        self.expand_into(c, &mut Name::default())
+    }
+
+    fn expand_into(&self, mut c: Claim, buffer: &mut Name) -> Claim {
         if let Some(full) = self.lookup(&c.proof) {
-            c.proof = full.clone();
+            buffer.clear();
+            buffer.push_str(full);
+            c.proof = std::mem::take(buffer);
         }
         c
     }
@@ -1337,7 +1345,11 @@ impl Ledger {
     }
 
     pub fn find(&self, id: &str) -> Option<Claim> {
-        self.open.get(id).or_else(|| self.over.get(id))
+        self.find_into(id, &mut Name::default())
+    }
+
+    fn find_into(&self, id: &str, buffer: &mut Name) -> Option<Claim> {
+        self.open.rows.get(id).map(|c| self.open.expand_into(c, buffer)).or_else(|| self.over.get(id))
     }
 
     /// Read active and archived claims without copying names or proofs.
@@ -1698,11 +1710,11 @@ impl Ledger {
     }
 
     /// What the event on this line does, if it can happen now.
-    fn change(&self, line: &str) -> Result<Change, String> {
-        let mut buffer = [""; 6];
-        let words = events::words_in(&EVENTS, line, &mut buffer)?;
-        let existing = |id: &str, wanted: Phase| {
-            let claim = self.find(id).ok_or_else(|| format!("there is no claim {id}"))?;
+    fn change(&self, line: &str, buffer: &mut Name) -> Result<Change, String> {
+        let mut fields = [""; 6];
+        let words = events::words_in(&EVENTS, line, &mut fields)?;
+        let mut existing = |id: &str, wanted: Phase| {
+            let claim = self.find_into(id, buffer).ok_or_else(|| format!("there is no claim {id}"))?;
             if matches!(words.first(), Some(&"prove" | &"reuse")) && claim.proof.is_empty() {
                 return Err(format!("{id} has no hash, so people have to judge it: claim it"));
             }
@@ -2035,7 +2047,7 @@ impl lines::Document for Ledger {
     }
 
     fn check(&self, line: &str) -> Result<(), String> {
-        self.change(line).map(|_| ())
+        self.change(line, &mut Name::default()).map(|_| ())
     }
 
     fn prepare_batch<'a>(&mut self, verbs: impl Iterator<Item = &'a str>) {
@@ -2121,7 +2133,10 @@ impl lines::Document for Ledger {
     }
 
     fn add(&mut self, at: u64, line: &str) -> Result<(), String> {
-        let mut change = self.change(line)?;
+        let mut buffer = std::mem::take(&mut self.open.proof_buffer);
+        let change = self.change(line, &mut buffer);
+        self.open.proof_buffer = buffer;
+        let mut change = change?;
         if let Some((_, claim)) = change.claim.as_mut().filter(|_| change.brings) {
             claim.content = Some(at);
         }
@@ -2314,6 +2329,12 @@ impl Ledger {
                         self.sources.push(&key);
                         self.source_rows.push(row);
                     }
+                }
+                // The complete proof is already serialized and indexed. Only
+                // payment fields survive, so the next offer can reuse its storage.
+                let mut claim = claim;
+                if !claim.proof.is_empty() {
+                    self.open.proof_buffer = std::mem::take(&mut claim.proof);
                 }
                 self.pay(id, Payment::new(claim, archive.unwrap()), false);
                 return;
@@ -3761,4 +3782,41 @@ fn borrowed_claims_match_owned_across_coded_offers_and_paid_receipts() {
         assert_eq!(view, full.as_ref().map(Claim::borrowed));
         assert_eq!(view.as_ref().and_then(|c| c.payout()), full.as_ref().and_then(|c| c.payout()));
     }
+}
+
+#[test]
+fn paid_proof_storage_can_be_reused_after_mismatch_and_archive_failure() {
+    use lines::Document;
+    let mut ledger = Ledger::default();
+    ledger.add(0, "deposit p 1000").unwrap();
+    let proof = |byte: u8| format!("sha256-{}", check::hash(&[byte]));
+    for byte in [1, 2] {
+        for id in ["src", "a", "b"] {
+            ledger.add(0, &format!("offer {id}{byte} p 20 {}", proof(byte))).unwrap();
+        }
+        ledger.add(byte as u64, &format!("prove src{byte} m {byte:02x}")).unwrap();
+    }
+    for id in ["a1", "a2", "b1", "b2"] {
+        assert_eq!(ledger.open.rows.get(id).unwrap().proof.len(), 1);
+    }
+    let prior = ledger.find("a1").unwrap();
+    assert!(ledger.add(0, "reuse a1 m src2").is_err());
+    assert!(ledger.check("reuse a1 m src1").is_ok());
+    FAIL_ARCHIVE.set(1);
+    assert!(ledger.add(0, "reuse a1 m src1").is_err());
+    assert_eq!(ledger.find("a1"), Some(prior));
+    ledger.add(0, "reuse a1 m src1").unwrap();
+    let storage = ledger.open.proof_buffer.as_ptr();
+    for event in ["reuse a2 m src2", "prove b1 m 01", "reuse b2 m src2"] {
+        ledger.add(3, event).unwrap();
+        assert_eq!(ledger.open.proof_buffer.as_ptr(), storage);
+    }
+    for (id, byte, offset) in [("a1", 1, 1), ("a2", 2, 2), ("b1", 1, 3), ("b2", 2, 2)] {
+        let claim = ledger.find(id).unwrap();
+        assert_eq!(claim.proof, proof(byte));
+        assert_eq!(claim.content, Some(offset));
+        assert_eq!(claim.payout().unwrap().earned, 19);
+    }
+    assert_eq!(ledger.paid_source("m", &proof(1)).unwrap(), "b1");
+    assert_eq!(ledger.paid_source("m", &proof(2)).unwrap(), "src2");
 }
