@@ -1859,7 +1859,8 @@ impl Ledger {
             "for" => "f",
             "verify" => "v",
             "mine" => "m",
-            "of" | "in" | "due" | "disputes" => kind,
+            "of" => "a",
+            "in" | "due" | "disputes" => kind,
             _ => "unknown",
         };
         let list = format!("{tag}{} ", &list[kind.len()..]);
@@ -2504,7 +2505,7 @@ impl Ledger {
         // Literal gap keys stop saving space when a ranked market doubles.
         let doubled = self.ids.ranges.len() * 2;
         let expand = n >= 1024 && doubled != 0 && self.open.rows.prefix_len("", doubled) == doubled;
-        if expand || recycle || (n >= 1024 && self.lists.prefix_len("of ", n + 1) <= n) {
+        if expand || recycle || (n >= 1024 && self.lists.prefix_len("a ", n + 1) <= n) {
             self.changed = HashMap::new();
             self.rebuild = true;
         }
@@ -2932,7 +2933,7 @@ impl Ledger {
                 self.changed.entry(id.clone()).or_insert_with(|| before.map_or(Vec::new(), |claim| claim.lists(key)));
                 // Every previously indexed open claim has a payer row. Deadlines alone
                 // are kept current during replay and need no per-claim change history.
-                if self.changed.len() == 1024 && self.lists.prefix_len("of ", 1) == 0 {
+                if self.changed.len() == 1024 && self.lists.prefix_len("a ", 1) == 0 {
                     self.changed = HashMap::new();
                     self.rebuild = true;
                 }
@@ -2986,7 +2987,7 @@ impl Claim {
         // (who pays may be the one who disputes it; that is the same list)
         let people = self.people().into_iter().filter(|who| !who.is_empty());
         for who in people {
-            add(format_args!("of {who} {id}"));
+            add(format_args!("a {who} {id}"));
         }
         match self.phase {
             Phase::Offered => {
@@ -3040,6 +3041,11 @@ const NINES: &str = "9999999999";
 
 // Write the complemented digits directly, omitting the leading nines.
 fn price_key(mut amount: u64) -> Name {
+    // The last 80 decimal ranks fit in one printable byte, '/' through '~'.
+    // Higher rewards keep a smaller length tag followed by their digits.
+    if amount < 80 {
+        return std::str::from_utf8(&[b'~' - amount as u8]).unwrap().into();
+    }
     let mut bytes = [0; 11];
     let mut i = NINES.len();
     while amount != 0 {
@@ -3047,12 +3053,16 @@ fn price_key(mut amount: u64) -> Name {
         amount /= 10;
         i -= 1;
     }
-    bytes[i] = b'A' + i as u8;
+    bytes[i] = b'!' + i as u8;
     std::str::from_utf8(&bytes[i..]).unwrap().into()
 }
 
 fn price_cursor(key: &str, raw: &str, id: &str) -> Name {
-    let digits = (key.as_bytes()[0] - b'A') as usize;
+    let tag = key.as_bytes()[0];
+    if tag >= b'/' {
+        return name!("{}{:02} {id}", &NINES[..8], tag - b'/' + 20);
+    }
+    let digits = (tag - b'!') as usize;
     name!("{}{}{id}", &NINES[..digits], &key[1..key.len() - raw.len()])
 }
 
@@ -3060,11 +3070,23 @@ fn price_cursor(key: &str, raw: &str, id: &str) -> Name {
 /// later. A partial cursor can stop anywhere in the ten decimal digits.
 /// A larger non-digit after only nines is beyond every possible price.
 fn packed_price(cursor: &str) -> Name {
-    let n = cursor.bytes().take(NINES.len()).take_while(|&b| b == b'9').count();
-    if n < NINES.len() && cursor.as_bytes().get(n).is_some_and(|&b| b > b'9') {
-        return "Z".into();
+    // A partial last pair seeks the first matching rank. A non-digit
+    // beyond '9' advances to the next decade, possibly past all prices.
+    if let Some(tail) = cursor.strip_prefix(&NINES[..8])
+        && let [tens @ b'2'..=b'9', rest @ ..] = tail.as_bytes()
+    {
+        let start = b'/' + (tens - b'2') * 10;
+        return match rest {
+            [ones @ b'0'..=b'9', ..] => name!("{}{}", char::from(start + (ones - b'0')), &tail[2..]),
+            [c, ..] if *c > b'9' => name!("{}", char::from(start + 10)),
+            _ => name!("{}", char::from(start)),
+        };
     }
-    name!("{}{}", char::from(b'A' + n as u8), &cursor[n..])
+    let n = cursor.bytes().take(8).take_while(|&b| b == b'9').count();
+    if cursor.as_bytes().get(n).is_some_and(|&b| b > b'9') {
+        return "\u{7f}".into();
+    }
+    name!("{}{}", char::from(b'!' + n as u8), &cursor[n..])
 }
 
 /// Sorts large amounts before small ones. (No amount is larger than 1000000000.)
@@ -4721,5 +4743,33 @@ fn short_order_groups_keep_public_pages_and_late_ids_in_order() {
         }
         assert_eq!(found, names);
         drop(ledger.parts());
+    }
+}
+
+#[test]
+fn short_price_ranks_seek_like_decimal_cursors_even_between_digits() {
+    let mut public = Vec::new();
+    let mut packed = Vec::new();
+    for amount in (0..=110).chain([999, 1000, 9999, 10000, 999999999, 1000000000]).rev() {
+        let rank = price_key(amount);
+        assert_eq!(rank.len() == 1, amount < 80);
+        for id in ["a", "ab", "한글"] {
+            let cursor = name!("{} {id}", dear(amount));
+            let key = name!("{rank} {id}");
+            assert_eq!(price_cursor(&key, id, id), cursor);
+            assert_eq!(packed_price(&cursor), key);
+            public.push(cursor);
+            packed.push(key);
+        }
+    }
+    assert!(public.is_sorted() && packed.is_sorted());
+    for cursor in &public {
+        for end in 0..=10 {
+            for suffix in ["", " ", "/", "0", "9", ":", "한글"] {
+                let seek = name!("{}{suffix}", &cursor[..end]);
+                let rank = packed_price(&seek);
+                assert_eq!(public.partition_point(|x| x < &seek), packed.partition_point(|x| x < &rank), "{seek}");
+            }
+        }
     }
 }
