@@ -1498,3 +1498,44 @@ fn largest_offer_fits_a_receipt() {
     assert_eq!(paid, Purse { free: 1_000_000_000 - fee(1_000_000_000), earned: 0 });
     assert_eq!(paid, l.purse(&Place::Person("maker".into())));
 }
+
+#[test]
+fn rebuilding_lists_keeps_deadlines_live_before_and_after_a_snapshot() {
+    let (mut batch, mut each) = (ledger(), ledger());
+    let put = |a: &mut Ledger, b: &mut Ledger, line: &str| {
+        a.add(0, line).unwrap();
+        add(b, line).unwrap();
+    };
+    for line in ["deposit payer 50000", "deposit bob 5000", "deposit dan 5000"] {
+        put(&mut batch, &mut each, line);
+    }
+    for n in 0..1100 {
+        put(&mut batch, &mut each, &format!("offer j{n} payer 10"));
+    }
+    for line in ["claim j0 bob", "claim j1 bob", "dispute j1 dan", "cancel j2 payer"] {
+        put(&mut batch, &mut each, line);
+    }
+    // Store may compact maps before the first query. The day still needs the due index.
+    drop(batch.parts());
+    for _ in 0..WINDOW {
+        put(&mut batch, &mut each, "day");
+    }
+    assert_eq!(batch.find("j0").unwrap().phase, Phase::Paid);
+    put(&mut batch, &mut each, "claim j3 bob");
+    put(&mut batch, &mut each, "dispute j3 payer");
+    put(&mut batch, &mut each, "claim j4 bob");
+    for day in 0..=JUDGE_WINDOW {
+        if day > 0 {
+            put(&mut batch, &mut each, "day");
+        }
+        batch.settle();
+        if day == 0 {
+            drop(batch.parts());
+        }
+        for name in ["due", "of bob", "of payer", "mine payer", "in payer", "in dan", "disputes", "offers", "work"] {
+            assert!(batch.list(name, "").eq(each.list(name, "")), "{day} {name}");
+        }
+        assert_eq!(batch.claims(), each.claims());
+        assert_eq!(all(batch.places()), all(each.places()));
+    }
+}

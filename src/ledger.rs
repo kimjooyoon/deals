@@ -140,6 +140,8 @@ pub struct Ledger {
     /// The claims that changed since the lists were right, with the places in them that they had then. Most claims are
     /// over before anybody asks for a list.
     changed: HashMap<Name, Vec<Name>>,
+    /// During a large initial load only deadlines must stay current until settlement.
+    rebuild: bool,
     /// The claims that are over, by their payers, and by what their names start with.
     over: Log<Claim>,
     /// Only for payers asked about in this process. Snapshots keep the original log alone.
@@ -310,7 +312,10 @@ impl Ledger {
     }
 
     pub(crate) fn index<'a>(&'a self, list: &str, from: &str) -> impl Iterator<Item = (Name, Name, Claim)> + use<'a> {
-        debug_assert!(list == "due" || self.changed.is_empty(), "the lists are behind: settle first");
+        debug_assert!(
+            list == "due" || (!self.rebuild && self.changed.is_empty()),
+            "the lists are behind: settle first"
+        );
         let list = format!("{list} ");
         let start = list.len();
         let there = self.lists.from(&format!("{list}{from}")).take_while(move |(key, ())| key.starts_with(&list));
@@ -749,14 +754,13 @@ impl lines::Document for Ledger {
     }
 
     fn settle(&mut self) {
-        let changed = std::mem::take(&mut self.changed);
-        // On first load, walk open claims in order and avoid a second tree of all their list keys.
-        if changed.len() >= 1024 && self.lists.is_empty() {
-            drop(changed);
-            self.lists = Map::from_keys(self.open.from("").flat_map(|(id, claim)| claim.lists(id)));
+        if std::mem::take(&mut self.rebuild) {
+            self.lists = Map::from_keys(
+                self.open.from("").flat_map(|(id, claim)| claim.due(id).into_iter().chain(claim.lists(id))),
+            );
             return;
         }
-        for (id, before) in changed {
+        for (id, before) in std::mem::take(&mut self.changed) {
             let after = self.open.get(&id).map_or(Vec::new(), |claim| claim.lists(&id));
             before.iter().filter(|place| !after.contains(place)).for_each(|place| self.lists.remove(place));
             after.into_iter().filter(|place| !before.contains(place)).for_each(|place| self.lists.insert(place, ()));
@@ -876,13 +880,19 @@ impl Ledger {
                 was_due.into_iter().for_each(|place| self.lists.remove(&place));
                 is_due.into_iter().for_each(|place| self.lists.insert(place, ()));
             }
-            let lists = || before.map_or(Vec::new(), |claim| claim.lists(&id));
-            if is_over {
-                for place in self.changed.remove(&id).unwrap_or_else(lists) {
-                    self.lists.remove(&place);
+            if !self.rebuild {
+                let lists = || before.map_or(Vec::new(), |claim| claim.lists(&id));
+                if is_over {
+                    for place in self.changed.remove(&id).unwrap_or_else(lists) {
+                        self.lists.remove(&place);
+                    }
+                } else {
+                    self.changed.entry(id.clone()).or_insert_with(lists);
+                    if self.changed.len() == 1024 && self.lists.is_empty() {
+                        self.changed = HashMap::new();
+                        self.rebuild = true;
+                    }
                 }
-            } else {
-                self.changed.entry(id.clone()).or_insert_with(lists);
             }
         }
         let state = &mut *self.state;
@@ -927,30 +937,31 @@ impl Claim {
     fn lists(&self, id: &str) -> Vec<Name> {
         // (who pays may be the one who disputes it; that is the same list)
         let people = self.people().into_iter().filter(|who| !who.is_empty());
-        let mut lists: Vec<Name> = people.map(|who| name!("of {who} {id}")).collect();
-        let mut push = |words: &[&str]| lists.push([words, &[id]].concat().join(" ").into());
-        let day = |day: u64| format!("{day:010}");
+        let mut lists = Vec::with_capacity(5);
+        lists.extend(people.map(|who| name!("of {who} {id}")));
         match self.phase {
             Phase::Offered => {
-                // (from when on the payer can do something about it)
-                push(&["mine", &self.payer, &day(self.since + if self.by.is_empty() { WINDOW } else { 1 })]);
-                let dear = &*dear(self.amount);
-                push(&["offers", dear]);
-                match (&*self.by, &*self.proof) {
-                    ("", "") => push(&["work", dear]),
-                    ("", _) => push(&["proof", dear]),
-                    (by, "") => push(&["for", by, dear]),
-                    (by, _) => push(&["verify", by, dear]),
-                }
+                let day = self.since + if self.by.is_empty() { WINDOW } else { 1 };
+                lists.push(name!("mine {} {day:010} {id}", self.payer));
+                let dear = dear(self.amount);
+                lists.push(name!("offers {dear} {id}"));
+                lists.push(match (&*self.by, &*self.proof) {
+                    ("", "") => name!("work {dear} {id}"),
+                    ("", _) => name!("proof {dear} {id}"),
+                    (by, "") => name!("for {by} {dear} {id}"),
+                    (by, _) => name!("verify {by} {dear} {id}"),
+                });
             }
-            Phase::Open => push(&["mine", &self.payer, &day(0)]),
+            Phase::Open => lists.push(name!("mine {} 0000000000 {id}", self.payer)),
             Phase::Disputed => {
-                let due = &*day(Ledger::due(self));
-                push(&["disputes", due]);
+                let due = Ledger::due(self);
+                lists.push(name!("disputes {due:010} {id}"));
                 if self.disputed_by != self.payer {
-                    push(&["mine", &self.payer, &day(0)]);
+                    lists.push(name!("mine {} 0000000000 {id}", self.payer));
                 }
-                BTreeSet::from(self.people()).into_iter().for_each(|who| push(&["in", who, due]));
+                for who in BTreeSet::from(self.people()) {
+                    lists.push(name!("in {who} {due:010} {id}"));
+                }
             }
             _ => {}
         }
