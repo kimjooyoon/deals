@@ -1425,6 +1425,7 @@ impl lines::Document for Ledger {
         let ended: Vec<_> = if change.day {
             let day = self.day + 1;
             let due = self.lists.prefix_len(&format!("due {day:010} "), usize::MAX);
+            self.over.prefetch_appends(due);
             if due >= 1024 && self.open.prefix_len("", due * 2 + 1) <= due * 2 {
                 // One day advances at a time. Equal deadlines have the same ID order as open.
                 let mut ended = Vec::with_capacity(due);
