@@ -690,9 +690,11 @@ impl Ledger {
         limit: usize,
         exact: bool,
     ) -> (usize, impl ExactSizeIterator<Item = (Name, Name, u64, bool)> + use<>) {
-        let (scanned, best) = self.select_values(who, cost, limit, exact, |index, source, id, assigned| {
-            (index, source.clone(), Name::from(id), assigned)
-        });
+        let (scanned, best) = self
+            .select_values(who, cost, limit, exact, usize::MAX, |index, source, id, assigned| {
+                (index, source.clone(), Name::from(id), assigned)
+            })
+            .expect("unbounded scan");
         (
             scanned,
             best.into_iter()
@@ -702,8 +704,45 @@ impl Ledger {
 
     /// The same descending rewards as ranked_exact, without keeping names in the ranking.
     pub fn exact_rewards(&self, who: &str, cost: u64, limit: usize) -> impl ExactSizeIterator<Item = u64> + use<> {
-        let (_, best) = self.select_values(who, cost, limit, true, |_, _, _, _| ());
+        // Only amounts can be computed out of index order. Probe enough rows to
+        // bound the cost of switching even when matches cluster at the end.
+        let probe = (self.open.scan_bound() / 8).max(256);
+        let best = match self.select_values(who, cost, limit, true, probe, |_, _, _, _| ()) {
+            Some((_, best)) => best,
+            None => self.scan_rewards(who, cost, limit),
+        };
         best.into_iter().map(|(std::cmp::Reverse(earned), ())| earned)
+    }
+
+    fn scan_rewards(&self, who: &str, cost: u64, limit: usize) -> Vec<(std::cmp::Reverse<u64>, ())> {
+        use std::cmp::Reverse;
+        let mut best = std::collections::BinaryHeap::new();
+        let mut floor = cost;
+        let mut sources = RecentSources::default();
+        for value in self.open.value_views(Claim::borrowed) {
+            let c = value.expect("same claim layout");
+            if c.phase != Phase::Offered
+                || c.payer == who
+                || (!c.by.is_empty() && c.by != who)
+                || !c.proof.starts_with("sha256-")
+            {
+                continue;
+            }
+            let earned = c.reward.split_fee().1.earned;
+            if earned <= floor || sources.lookup(self, who, c.proof).is_none() {
+                continue;
+            }
+            if best.len() < limit {
+                best.push((Reverse(earned), ()));
+            } else {
+                *best.peek_mut().unwrap() = (Reverse(earned), ());
+            }
+            if best.len() == limit {
+                let (Reverse(minimum), ()) = best.peek().unwrap();
+                floor = *minimum;
+            }
+        }
+        best.into_sorted_vec()
     }
 
     fn select_values<T: Ord>(
@@ -712,8 +751,9 @@ impl Ledger {
         cost: u64,
         limit: usize,
         exact: bool,
+        probe: usize,
         keep: impl Fn(usize, &Name, &str, bool) -> T,
-    ) -> (usize, Vec<(std::cmp::Reverse<u64>, T)>) {
+    ) -> Option<Selection<T>> {
         use std::cmp::Reverse;
         use std::collections::BinaryHeap;
         let mut range = self
@@ -739,8 +779,7 @@ impl Ledger {
         let mut lowest = u64::MAX;
         let mut floor = cost;
         // Two alternating proofs are common in multi-source batches. Scope misses to this query.
-        let mut last = None;
-        let mut previous = None;
+        let mut sources = RecentSources::default();
         let mut scanned = 0;
         let mut seek = range.count > 0;
         let mut record = !seek;
@@ -785,19 +824,16 @@ impl Ledger {
             if upper <= floor {
                 break;
             }
+            // Keep a continuous miss run for later seeks. Otherwise switch only
+            // while the price index is far from filling the requested prefix.
+            if scanned == probe && best.len() <= limit / 4 && heap.is_empty() && range.count < probe {
+                return None;
+            }
             let earned = c.reward.split_fee().1.earned;
             let source = if c.payer == who || earned <= floor || (exact && !c.proof.starts_with("sha256-")) {
                 None
             } else {
-                if last.as_ref().is_none_or(|(proof, _)| *proof != c.proof) {
-                    if previous.as_ref().is_some_and(|(proof, _)| *proof == c.proof) {
-                        std::mem::swap(&mut previous, &mut last);
-                    } else {
-                        let paid = self.paid_source(who, c.proof);
-                        previous = last.replace((c.proof, paid));
-                    }
-                }
-                last.as_ref().and_then(|(_, src)| src.as_ref())
+                sources.lookup(self, who, c.proof)
             };
             let Some(source) = source else {
                 if record {
@@ -842,7 +878,29 @@ impl Ledger {
         }
         // Detailed results break ties by scan index. Equal amounts alone are interchangeable.
         best.sort_unstable();
-        (scanned, best)
+        Some((scanned, best))
+    }
+}
+
+type Selection<T> = (usize, Vec<(std::cmp::Reverse<u64>, T)>);
+
+#[derive(Default)]
+struct RecentSources<'a> {
+    last: Option<(&'a str, Option<Name>)>,
+    previous: Option<(&'a str, Option<Name>)>,
+}
+
+impl<'a> RecentSources<'a> {
+    fn lookup(&mut self, ledger: &Ledger, who: &str, hash: &'a str) -> Option<&Name> {
+        if self.last.as_ref().is_none_or(|(proof, _)| *proof != hash) {
+            if self.previous.as_ref().is_some_and(|(proof, _)| *proof == hash) {
+                std::mem::swap(&mut self.previous, &mut self.last);
+            } else {
+                let paid = ledger.paid_source(who, hash);
+                self.previous = self.last.replace((hash, paid));
+            }
+        }
+        self.last.as_ref().and_then(|(_, src)| src.as_ref())
     }
 }
 
@@ -2751,6 +2809,44 @@ fn ranked_proofs_match_a_full_sort_before_and_after_displacements() {
             assert_eq!(orders.collect::<Vec<_>>(), expected);
         }
     }
+}
+
+#[test]
+fn sparse_amount_scan_matches_ordered_jobs_with_pending_edits() {
+    use lines::Document;
+    let hit = format!("sha256-{}", check::hash(b"x"));
+    let miss = format!("sha256-{}", check::hash(b"y"));
+    let mut ledger = Ledger::default();
+    for line in ["deposit p 1000000", "deposit m 100000", &format!("offer src p 10 {hit}"), "prove src m 78"] {
+        ledger.add(0, line).unwrap();
+    }
+    for i in 0..1024 {
+        let proof = if i % 32 == 0 { &hit } else { &miss };
+        ledger.add(0, &format!("offer j{i:04} p 100 {proof}")).unwrap();
+    }
+    ledger.settle();
+    assert!(ledger.select_values("m", 0, 64, true, 256, |_, _, _, _| ()).is_none());
+    drop(ledger.parts());
+    for line in [
+        "cancel j0000 p",
+        &format!("offer self m 300 {hit}"),
+        &format!("offer private p 300 other {hit}"),
+        &format!("offer own p 200 m {hit}"),
+        "offer manual p 300",
+        "reuse j0032 m src",
+    ] {
+        ledger.add(0, line).unwrap();
+    }
+    ledger.settle();
+    for cost in [0, 94, 95, 190] {
+        for limit in [1, 8, 30, 31, 64, 512] {
+            let expected: Vec<_> = ledger.ranked_exact("m", cost, limit).1.map(|row| row.2).collect();
+            let scan = ledger.scan_rewards("m", cost, limit);
+            assert!(scan.into_iter().map(|(std::cmp::Reverse(v), ())| v).eq(expected.iter().copied()));
+            assert!(ledger.exact_rewards("m", cost, limit).eq(expected));
+        }
+    }
+    assert_eq!(ledger.exact_rewards("m", 0, 512).count(), 31);
 }
 
 #[test]
