@@ -149,6 +149,8 @@ pub struct Ledger {
     over: Log<Claim>,
     /// Positive totals for payers with at least two archived claims. A single record is its own summary.
     purchases: Map<Purchases>,
+    /// Latest original paid delivery per maker and proof. References never replace originals.
+    sources: Map<Name>,
 }
 
 /// What follows from the events.
@@ -253,6 +255,11 @@ impl Ledger {
 
     pub fn find(&self, id: &str) -> Option<Claim> {
         self.open.get(id).or_else(|| self.over.get(id))
+    }
+
+    /// Look up one public result without reading the content or walking the archive.
+    pub fn paid_source(&self, maker: &str, proof: &str) -> Option<Name> {
+        self.sources.get(&name!("{maker} {proof}"))
     }
 
     pub fn has(&self, id: &str) -> bool {
@@ -809,6 +816,7 @@ impl lines::Document for Ledger {
         let mut parts = self.over.parts();
         parts.extend(self.people.parts());
         parts.extend(self.purchases.parts());
+        parts.extend(self.sources.parts());
         parts.extend(self.undecided.parts());
         parts.extend(self.lost.parts());
         parts.extend(self.open.parts());
@@ -889,6 +897,9 @@ impl Ledger {
             // (the product is what follows the last dot)
             let product = id.rsplit_once('.').map_or("", |(_, product)| product);
             let of_product = (failed || phase == Phase::Paid).then(|| name!("{} {product}", claim.by));
+            if change.brings && phase == Phase::Paid && !claim.proof.is_empty() {
+                self.sources.insert(name!("{} {}", claim.by, claim.proof), id.clone());
+            }
             if is_over {
                 debug_assert_eq!((claim.reward, claim.bond, claim.stake), Default::default());
                 let groups = [&*claim.payer, first(&id), of_product.as_deref().unwrap_or_default()];

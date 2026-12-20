@@ -1562,6 +1562,8 @@ fn usage_survives_snapshot_boundaries_and_counts_only_final_rewards() {
             ledger.usage("ann"),
             json!({"payer":"ann","day":day,"paid_jobs":jobs,"gross_rewards":gross,"last_paid_day":last})
         );
+        assert_eq!(ledger.paid_source("bob", &format!("sha256-{proof}")).as_deref(), Some("j4199"));
+        assert!(ledger.paid_source("bob", "").is_none());
         assert_eq!(ledger.usage("eve")["last_paid_day"], json!(null));
         assert_eq!(ledger.usage("eve")["paid_jobs"], 0);
         let paid = ledger.bought("ann").filter(|(_, c)| c.phase == Phase::Paid && c.amount > 0);
@@ -1739,4 +1741,22 @@ fn reuse_requires_a_paid_proof_by_the_same_maker_and_preserves_the_first_offset(
     refused(&l, "reuse c maker a");
     assert_eq!(has(&l, "maker"), (0, 50 - 5 + 9 + 19 + 10));
     assert_eq!(l.usage("buyer")["paid_jobs"], 3);
+}
+
+#[test]
+fn original_sources_follow_the_maker_and_proof_not_later_references() {
+    let proof = format!("check-{}", sha(b"has x"));
+    let mut l = run(&format!(
+        "check 6861732078\ndeposit p 200\noffer a p 10 {proof}\noffer b p 10 {proof}\noffer c p 10 {proof}\noffer d p 10 {proof}"
+    ));
+    refused(&l, "prove a maker 79");
+    assert!(l.paid_source("maker", &proof).is_none());
+    add(&mut l, "prove a maker 78").unwrap();
+    add(&mut l, "prove b other 7879").unwrap();
+    add(&mut l, "prove c maker 7978").unwrap();
+    add(&mut l, "reuse d maker a").unwrap();
+    assert_eq!(l.paid_source("maker", &proof).as_deref(), Some("c"));
+    assert_eq!(l.paid_source("other", &proof).as_deref(), Some("b"));
+    assert!(l.paid_source("p", &proof).is_none());
+    assert!(l.paid_source("maker", "check-unknown").is_none());
 }
