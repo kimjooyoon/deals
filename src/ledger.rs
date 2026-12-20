@@ -1785,6 +1785,23 @@ impl Ledger {
         })
     }
 
+    /// One side of proof_views, in the same order, excluding own requests and
+    /// rewards above most. No public cursor is constructed for skipped rows.
+    pub fn proof_ids<'a>(
+        &'a self,
+        who: &'a str,
+        assigned: bool,
+        most: u64,
+    ) -> impl Iterator<Item = (std::borrow::Cow<'a, str>, &'a str)> + 'a {
+        let list = if assigned { format!("verify {who}") } else { "proof".to_owned() };
+        let mut read = self.open.views();
+        self.list_keys(&list, &price_key(most.min(1_000_000_000))).filter_map(move |key| {
+            let id = self.ids.decode(key.rsplit(' ').next()?);
+            let c = read(&id)?;
+            (c.payer != who).then_some((id, c.proof))
+        })
+    }
+
     /// Full demand scan without cursors. The flag says whether all orders
     /// of a payer are contiguous. No other ordering is promised.
     pub fn demand_views<'a>(&'a self, who: &'a str) -> (bool, impl Iterator<Item = Claim<&'a str>> + 'a) {
@@ -4258,6 +4275,15 @@ fn demand_views_agree_with_ranked_pages_in_dense_sparse_and_payer_scans() {
             }
             l.settle();
             let expected: Vec<_> = l.proof_candidates("m", "").collect();
+            for most in [0, 9, 10, 19, 26, u64::MAX] {
+                for assigned in [true, false] {
+                    let want = expected
+                        .iter()
+                        .filter(|(_, _, c)| c.by.is_empty() != assigned && c.amount <= most && c.payer != "m")
+                        .map(|(_, id, c)| (std::borrow::Cow::Borrowed(id.as_str()), c.proof.as_str()));
+                    assert!(l.proof_ids("m", assigned, most).eq(want));
+                }
+            }
             let (grouped, all) = l.demand_views("m");
             assert_eq!(grouped, many);
             let mut actual = all.collect::<Vec<_>>();
