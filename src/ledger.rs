@@ -738,7 +738,10 @@ impl Claim {
     }
 
     /// Finished claims have released every holding. Encode their final state before moving any tokens.
-    fn archive(&mut self) -> Result<Option<lines::Prepared<Self>>, String> {
+    fn archive(
+        &mut self,
+        prepare: impl FnOnce(&Self) -> Result<lines::Prepared<Self>, String>,
+    ) -> Result<Option<lines::Prepared<Self>>, String> {
         if !self.phase.is_over() {
             return Ok(None);
         }
@@ -751,7 +754,7 @@ impl Claim {
         }
         let held = (self.reward, self.bond, self.stake);
         (self.reward, self.bond, self.stake) = Default::default();
-        let record = Log::prepare(self);
+        let record = prepare(self);
         (self.reward, self.bond, self.stake) = held;
         record.map(Some)
     }
@@ -1482,7 +1485,7 @@ impl lines::Document for Ledger {
         }
         // Discover and encode the whole event before publishing any change to balances or the day.
         let prepare = |id: Name, mut claim: Claim| {
-            let archive = claim.archive()?;
+            let archive = claim.archive(Log::prepare)?;
             let ending = if claim.phase == Phase::Paid {
                 Ending::Pay(Payment::new(claim, archive.unwrap()))
             } else {
@@ -1523,7 +1526,7 @@ impl lines::Document for Ledger {
             Vec::new()
         };
         let archive = match &mut change.claim {
-            Some((_, claim)) => claim.archive()?,
+            Some((_, claim)) => claim.archive(|claim| self.over.prepare_next(claim))?,
             None => None,
         };
         // Only ordinary payments can drop all their rows together. Bound the scan
