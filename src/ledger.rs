@@ -1466,14 +1466,42 @@ impl Ledger {
     /// Inspect all serialized sessions at one ledger head. None means no
     /// phase watch. Reading an alert never advances a watch or its token.
     pub fn phase_alerts(&self) -> [Option<bool>; 256] {
+        self.inspect_watches(&self.watch, |w| w.phases.as_deref(), PhaseWatch::has_changes)
+    }
+
+    /// Compare only marked payers, using the same totals as activity_changes.
+    pub fn activity_alerts(&self) -> [Option<bool>; 256] {
+        self.inspect_watches(
+            &self.activity_watch,
+            |w| w.activity.as_deref(),
+            |watch| watch.pending.iter().any(|&i| self.activity(watch.payer(i)) != watch.slots[i].last),
+        )
+    }
+
+    /// Per slot, signal net additions and removals independently. A missing
+    /// or overflowed offer stream has no cursor and needs a new baseline.
+    pub fn offer_alerts(&self) -> [Option<(bool, bool)>; 256] {
+        self.inspect_watches(
+            &self.offers_since,
+            |w| w.offers.as_deref(),
+            |watch| (!watch.added.is_empty(), !watch.removed.is_empty()),
+        )
+    }
+
+    fn inspect_watches<W, T: Copy>(
+        &self,
+        active: &std::sync::Mutex<Option<Box<W>>>,
+        parked: fn(&Watches) -> Option<&W>,
+        inspect: impl Fn(&W) -> T,
+    ) -> [Option<T>; 256] {
         let mut sessions = self.sessions.lock().unwrap();
         if !sessions.edits.is_empty() {
             sessions.flush();
         }
         let mut alerts = [None; 256];
-        alerts[sessions.current as usize] = self.watch.lock().unwrap().as_deref().map(PhaseWatch::has_changes);
+        alerts[sessions.current as usize] = active.lock().unwrap().as_deref().map(&inspect);
         for (&slot, set) in &sessions.others {
-            alerts[slot as usize] = set.phases.as_deref().map(PhaseWatch::has_changes);
+            alerts[slot as usize] = parked(set).map(&inspect);
         }
         alerts
     }
@@ -7128,6 +7156,8 @@ fn an_idle_offer_watch_expires_without_discarding_a_recent_poll() {
     assert_eq!(l.offer_changes(Some("start"), "middle").unwrap().0.len(), 1024);
     l.add(0, "offer y p 10").unwrap();
     l.select_watches(0, false);
+    assert_eq!(l.offer_alerts()[0], None);
+    assert_eq!(l.offer_alerts()[9], Some((true, false)));
     assert!(l.offer_changes(Some("start"), "end").is_none());
     l.select_watches(9, false);
     assert!(l.offer_changes(Some("middle"), "end").unwrap().0.contains("y"));
@@ -7337,4 +7367,50 @@ fn phase_alerts_are_repeatable_and_inspect_only_net_changes() {
     assert_eq!(l.phase_changes(&c, "c").unwrap().0, c);
     l.select_watches(255, true);
     assert_eq!(l.phase_alerts()[255], None);
+}
+
+#[test]
+fn market_alerts_compare_net_activity_and_membership_without_moving_cursors() {
+    use lines::Document;
+    let mut l = Ledger::default();
+    for line in ["deposit p 50000", "deposit m 100", "offer old p 10"] {
+        l.add(0, line).unwrap();
+    }
+    let mut tokens = Vec::new();
+    for i in [0, 255] {
+        l.select_watches(i, true);
+        tokens.push(l.watch_activity(&["p", "p", "m"], "start").0);
+        l.offer_changes(None, "start").unwrap();
+    }
+    l.mark_activity("p");
+    assert_eq!(l.activity_alerts()[0], Some(false));
+    assert_eq!(l.activity_alerts()[255], Some(false));
+    for line in ["offer short p 10", "claim short m", "accept short p"] {
+        l.add(0, line).unwrap();
+    }
+    assert_eq!(l.offer_alerts()[0], Some((false, false)));
+    assert_eq!(l.activity_alerts()[0], Some(true));
+    l.add(0, "claim old m").unwrap();
+    assert_eq!(l.offer_alerts()[255], Some((false, true)));
+    l.add(0, "offer fresh p 10").unwrap();
+    for _ in 0..2 {
+        for i in [0, 255] {
+            assert_eq!(l.offer_alerts()[i], Some((true, true)));
+            assert_eq!(l.activity_alerts()[i], Some(true));
+        }
+    }
+    assert!(l.offer_changes(Some("stale"), "now").is_none());
+    assert!(l.activity_changes("stale", "now").is_none());
+    for (slot, token) in [0, 255].into_iter().zip(tokens) {
+        l.select_watches(slot, false);
+        let (added, removed) = l.offer_changes(Some("start"), "now").unwrap();
+        assert!(added.len() == 1 && added.contains("fresh"));
+        assert!(removed.len() == 1 && removed.contains("old"));
+        assert_eq!(l.activity_changes(&token, "now").unwrap().1.len(), 3);
+        assert_eq!(l.activity_alerts()[slot as usize], Some(false));
+        assert_eq!(l.offer_alerts()[slot as usize], Some((false, false)));
+    }
+    l.select_watches(0, true);
+    assert_eq!(l.offer_alerts()[0], None);
+    assert_eq!(l.activity_alerts()[0], None);
 }
