@@ -457,6 +457,77 @@ impl ListIds {
     }
 }
 
+/// Only open rows use short proof codes. Archive entries, events and public
+/// views always carry the complete proof. Slots never change within a snapshot.
+#[derive(Default)]
+struct OpenClaims {
+    rows: Map<Claim>,
+    proofs: Whole<Vec<Name>>,
+}
+
+impl OpenClaims {
+    // Validated proofs are either empty or a scheme and 64 hex digits.
+    // Reserve one-byte strings for the first few distinct proofs. Later
+    // proofs stay literal, bounding memory even for all-unique orders.
+    const SLOTS: usize = 16;
+
+    fn pack(&mut self, mut c: Claim) -> Claim {
+        if !c.proof.is_empty() {
+            debug_assert!(c.proof.len() > 1);
+            let slot = self.proofs.iter().position(|proof| proof == c.proof).unwrap_or(self.proofs.len());
+            if slot < Self::SLOTS {
+                if slot == self.proofs.len() {
+                    self.proofs.push(c.proof);
+                }
+                c.proof = name!("{}", char::from(b'a' + slot as u8));
+            }
+        }
+        c
+    }
+
+    fn lookup(&self, proof: &str) -> Option<&Name> {
+        match proof.as_bytes() {
+            [code] => Some(&self.proofs[usize::from(*code - b'a')]),
+            _ => None,
+        }
+    }
+
+    fn expand(&self, mut c: Claim) -> Claim {
+        if let Some(full) = self.lookup(&c.proof) {
+            c.proof = full.clone();
+        }
+        c
+    }
+
+    fn borrow<'a>(&'a self, mut c: Claim<&'a str>) -> Claim<&'a str> {
+        if let Some(full) = self.lookup(c.proof) {
+            c.proof = full;
+        }
+        c
+    }
+
+    fn get(&self, id: &str) -> Option<Claim> {
+        self.rows.get(id).map(|c| self.expand(c))
+    }
+
+    fn from<'a>(&'a self, start: &str) -> impl Iterator<Item = (&'a str, Claim)> + use<'a> {
+        self.rows.from(start).map(|(id, c)| (id, self.expand(c)))
+    }
+
+    fn view(&self, id: &str) -> Option<Claim<&str>> {
+        self.rows.view(id, Claim::borrowed).expect("same claim layout").map(|c| self.borrow(c))
+    }
+
+    fn views<'a>(&'a self) -> impl FnMut(&str) -> Option<Claim<&'a str>> {
+        let mut read = self.rows.views(Claim::borrowed);
+        move |id| read(id).expect("same claim layout").map(|c| self.borrow(c))
+    }
+
+    fn values(&self) -> impl Iterator<Item = Claim<&str>> {
+        self.rows.value_views(Claim::borrowed).map(|c| self.borrow(c.expect("same claim layout")))
+    }
+}
+
 #[derive(Default)]
 pub struct Ledger {
     // Immutable paid results only. Keep this local to the ledger and out of snapshots.
@@ -473,7 +544,7 @@ pub struct Ledger {
     undecided: Map<u64>,
     lost: Map<u64>,
     /// The claims that aren't over.
-    open: Map<Claim>,
+    open: OpenClaims,
     /// In which lists those are, see [`Claim::lists`], and when they are due.
     lists: Map<()>,
     ids: ListIds,
@@ -706,7 +777,7 @@ impl Ledger {
     pub fn exact_rewards(&self, who: &str, cost: u64, limit: usize) -> impl ExactSizeIterator<Item = u64> + use<> {
         // Only amounts can be computed out of index order. Probe enough rows to
         // bound the cost of switching even when matches cluster at the end.
-        let probe = (self.open.scan_bound() / 8).max(256);
+        let probe = (self.open.rows.scan_bound() / 8).max(256);
         let best = match self.select_values(who, cost, limit, true, probe, |_, _, _, _| ()) {
             Some((_, best)) => best,
             None => self.scan_rewards(who, cost, limit),
@@ -719,8 +790,7 @@ impl Ledger {
         let mut best = std::collections::BinaryHeap::new();
         let mut floor = cost;
         let mut sources = RecentSources::default();
-        for value in self.open.value_views(Claim::borrowed) {
-            let c = value.expect("same claim layout");
+        for c in self.open.values() {
             if c.phase != Phase::Offered
                 || c.payer == who
                 || (!c.by.is_empty() && c.by != who)
@@ -788,7 +858,7 @@ impl Ledger {
         let assigned = format!("verify {who}");
         let keys = |from: &str| merge(self.list_keys(&assigned, from), self.list_keys("proof", from), |a, b| a <= b);
         let mut candidates = keys("");
-        let mut claim = self.open.views(Claim::borrowed);
+        let mut claim = self.open.views();
         let mut expanded = String::new();
         let mut through = None;
         while let Some(key) = candidates.next() {
@@ -818,7 +888,7 @@ impl Ledger {
                     continue;
                 }
             }
-            let Some(c) = claim(id).expect("same claim layout") else { continue };
+            let Some(c) = claim(id) else { continue };
             scanned += 1;
             let upper = c.amount - fee(c.amount);
             if upper <= floor {
@@ -1032,7 +1102,7 @@ impl Ledger {
 
     /// Borrow an unsettled claim without copying names or reading the archive.
     pub fn active_claim(&self, id: &str) -> Option<Claim<&str>> {
-        self.open.view(id, Claim::borrowed).expect("same claim layout")
+        self.open.view(id)
     }
 
     pub fn find(&self, id: &str) -> Option<Claim> {
@@ -1061,7 +1131,7 @@ impl Ledger {
     }
 
     pub fn has(&self, id: &str) -> bool {
-        self.open.has(id) || self.over.has(id)
+        self.open.rows.has(id) || self.over.has(id)
     }
 
     /// Has this one tokens here, or are they a judge?
@@ -1107,7 +1177,7 @@ impl Ledger {
 
     /// Where tokens are.
     pub fn places(&self) -> impl Iterator<Item = (Place, Purse)> {
-        let held = self.open.from("").flat_map(|(id, claim)| claim.places(id));
+        let held = self.open.rows.from("").flat_map(|(id, claim)| claim.places(id));
         let people = self.people.from("").map(|(who, purse)| (Place::Person(who.into()), purse));
         let others = [(Place::Fees, self.fees), (Place::Expired, self.expired), (Place::Withdrawn, self.withdrawn)];
         people.chain(others).chain(held).filter(|(_, purse)| purse.sum() > 0)
@@ -1291,7 +1361,7 @@ impl Ledger {
             }),
             Place::Reward(id) | Place::Bond(id) | Place::Stake(id) => match about {
                 Some((name, claim)) if name == id => claim.held(place).into_iter().for_each(change),
-                _ => self.open.update(id.clone(), |claim| {
+                _ => self.open.rows.update(id.clone(), |claim| {
                     claim.iter_mut().filter_map(|claim| claim.held(place)).for_each(change);
                 }),
             },
@@ -1617,7 +1687,7 @@ impl Ledger {
         let recycle = !self.ids.ranges.is_empty() && self.ids.dictionary.retired >= self.ids.ranges.len().div_ceil(2);
         // Literal gap keys stop saving space when a ranked market doubles.
         let doubled = self.ids.ranges.len() * 2;
-        let expand = n >= 1024 && doubled != 0 && self.open.prefix_len("", doubled) == doubled;
+        let expand = n >= 1024 && doubled != 0 && self.open.rows.prefix_len("", doubled) == doubled;
         if expand || recycle || (n >= 1024 && self.lists.prefix_len("of ", n + 1) <= n) {
             self.changed = HashMap::new();
             self.rebuild = true;
@@ -1657,7 +1727,7 @@ impl lines::Document for Ledger {
         // Every successful proof closes one distinct offer. Only rebuild if at most
         // one survivor per eight payments remains. A failed append discards this state.
         let limit = payments + payments / 8;
-        if self.open.prefix_len("", limit + 1) > limit {
+        if self.open.rows.prefix_len("", limit + 1) > limit {
             return;
         }
         self.changed = HashMap::new();
@@ -1673,12 +1743,13 @@ impl lines::Document for Ledger {
     fn settle(&mut self) {
         self.prepare_lists();
         if std::mem::take(&mut self.rebuild) {
-            let count = self.open.prefix_len("", usize::MAX);
-            let (ids, ranks) = ListIds::choose(&self.open, count);
+            let count = self.open.rows.prefix_len("", usize::MAX);
+            let (ids, ranks) = ListIds::choose(&self.open.rows, count);
             self.ids = ids;
             // An unassigned offer appears under its payer, deadline, price and kind.
             self.lists = Map::build_set(count * 4, |add| {
-                for (id, claim) in self.open.from("") {
+                // Index membership only distinguishes empty and nonempty proofs.
+                for (id, claim) in self.open.rows.from("") {
                     let short = if ranks { Some(self.ids.append(id)) } else { self.ids.encode(id) };
                     let id = short.as_deref().unwrap_or(id);
                     if let Some(due) = claim.due(id) {
@@ -1708,7 +1779,8 @@ impl lines::Document for Ledger {
         parts.push(&mut self.source_rows);
         parts.extend(self.undecided.parts());
         parts.extend(self.lost.parts());
-        parts.extend(self.open.parts());
+        parts.extend(self.open.rows.parts());
+        parts.push(&mut self.open.proofs);
         parts.extend(self.lists.parts());
         parts.push(&mut self.ids.dictionary);
         parts.push(&mut self.ids.ranges);
@@ -1740,7 +1812,7 @@ impl lines::Document for Ledger {
             let day = self.day + 1;
             let due = self.lists.prefix_len(&format!("due {day:010} "), usize::MAX);
             self.over.prefetch_appends(due);
-            if due >= 1024 && self.open.prefix_len("", due * 2 + 1) <= due * 2 {
+            if due >= 1024 && self.open.rows.prefix_len("", due * 2 + 1) <= due * 2 {
                 // One day advances at a time. Equal deadlines have the same ID order as open.
                 let mut ended = Vec::with_capacity(due);
                 for (id, claim) in self.open.from("") {
@@ -1779,11 +1851,11 @@ impl lines::Document for Ledger {
             && ended.len() >= 1024
             && self.changed.is_empty()
             && ended.iter().all(|(_, end)| matches!(end, Ending::Pay(_)))
-            && (!self.rebuild || self.open.prefix_len("", ended.len() * 16 + 1) <= ended.len() * 16)
+            && (!self.rebuild || self.open.rows.prefix_len("", ended.len() * 16 + 1) <= ended.len() * 16)
             && self.lists.prefix_len("", ended.len() * 32 + 1) <= ended.len() * 32;
-        if already_removed && self.open.prefix_len("", ended.len() + 1) == ended.len() {
+        if already_removed && self.open.rows.prefix_len("", ended.len() + 1) == ended.len() {
             // Each due claim occurs once. With no survivors all open indexes are empty.
-            self.open = Map::default();
+            self.open = OpenClaims::default();
             self.lists = Map::default();
             self.ids = ListIds::default();
         } else if already_removed {
@@ -1792,7 +1864,7 @@ impl lines::Document for Ledger {
             let last = *paid.iter().max().unwrap();
             // The last field encodes the exact claim ID. IDs cannot contain spaces.
             let keep = |id: &[u8]| id < first || id > last || !paid.contains(id);
-            self.open.retain_keys(keep);
+            self.open.rows.retain_keys(keep);
             if !self.ids.ranges.is_empty() {
                 self.ids.dictionary.retired += paid.len();
             }
@@ -1906,7 +1978,8 @@ impl Ledger {
                 self.inserted_offer(&id, &claim);
             }
             if self.rebuild && phase == Phase::Offered {
-                self.open.insert(id, claim);
+                let stored = self.open.pack(claim);
+                self.open.rows.insert(id, stored);
                 return;
             }
             if phase.is_over() {
@@ -1942,8 +2015,10 @@ impl Ledger {
         let short = if phase == Phase::Offered { None } else { self.ids.encode(&id) };
         let key = short.as_deref().unwrap_or(&id);
         let is_due = claim.as_ref().and_then(|claim| claim.due(key));
-        let mut before = None;
-        self.open.update(id.clone(), |there| before = std::mem::replace(there, claim.filter(|_| !is_over)));
+        let next = claim.filter(|_| !is_over).map(|c| self.open.pack(c));
+        let mut old = None;
+        self.open.rows.update(id.clone(), |there| old = std::mem::replace(there, next));
+        let before = old.map(|c| self.open.expand(c));
         if let Some(old) = before.as_ref().filter(|c| c.phase == Phase::Offered) {
             self.exact_offer_changed(old, false);
             self.offer_changed(&id, false);
@@ -2932,7 +3007,7 @@ fn active_claim_tracks_packed_offers_and_excludes_paid_jobs() {
     ledger.add(0, &format!("offer id p 20 m {proof}")).unwrap();
     let expected = ledger.find("id").unwrap();
     assert_eq!(ledger.active_claim("id"), Some(expected.borrowed()));
-    ledger.open.parts();
+    ledger.open.rows.parts();
     assert_eq!(ledger.active_claim("id"), Some(expected.borrowed()));
     ledger.add(0, "prove id m 78").unwrap();
     assert!(ledger.active_claim("id").is_none());
