@@ -2504,3 +2504,12 @@ fn activity_watch_expands_reordered_and_repeated_payers_once_per_position() {
         }
     }
 }
+
+#[test]
+fn batch_rule_warning_checks_the_entire_program_before_testing_a_dot() {
+    assert_eq!(crate::rules_accept_dot("words <= 3"), Ok(true));
+    assert_eq!(crate::rules_accept_dot("starts 보고서"), Ok(false));
+    for rules in ["starts hello; bad", "has x\nday", "", &"has 가".repeat(1024)] {
+        assert!(crate::rules_accept_dot(rules).is_err());
+    }
+}
