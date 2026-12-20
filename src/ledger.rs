@@ -1061,7 +1061,8 @@ impl Ledger {
 
     /// What the event on this line does, if it can happen now.
     fn change(&self, line: &str) -> Result<Change, String> {
-        let words = events::words(&EVENTS, line)?;
+        let mut buffer = [""; 6];
+        let words = events::words_in(&EVENTS, line, &mut buffer)?;
         let existing = |id: &str, wanted: Phase| {
             let claim = self.find(id).ok_or_else(|| format!("there is no claim {id}"))?;
             if matches!(words.first(), Some(&"prove" | &"reuse")) && claim.proof.is_empty() {
@@ -1301,7 +1302,7 @@ impl Ledger {
             .and_then(|claim| claim.content)
             .ok_or_else(|| format!("{id} brought no text: `claim {id}` says what became of it"))?;
         let line = self.text.as_ref().ok_or("no document")?.line(at).map_err(|e| e.to_string())?;
-        let digits = events::words(&EVENTS, &line)?.get(3).copied().unwrap_or_default();
+        let digits = events::words_in(&EVENTS, &line, &mut [""; 6])?.get(3).copied().unwrap_or_default();
         Ok(String::from_utf8(check::bytes(digits)?).unwrap_or_else(|_| digits.to_owned()))
     }
 
