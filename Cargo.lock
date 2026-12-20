@@ -275,7 +275,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 [[package]]
 name = "lines"
 version = "0.1.0"
-source = "git+https://github.com/kimjooyoon/lines#b0441fc1f47e3de27f042a2e62acf450dfa399ac"
+source = "git+https://github.com/kimjooyoon/lines#fb8b1ae92d4f5c1a71844ba33fae982e583f2c04"
 dependencies = [
  "bytemuck",
  "compact_str",
