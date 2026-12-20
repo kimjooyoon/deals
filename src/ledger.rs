@@ -288,6 +288,38 @@ impl Ledger {
     }
 }
 
+/// Net changes in the first repeating block, in increasing position order.
+/// Add k * width for each k in 0..copies. Optional counts cover the full list
+/// at the same cursor, even when no positions changed.
+pub struct PhaseDelta {
+    pub watch: String,
+    pub changes: BTreeMap<&'static str, Vec<usize>>,
+    pub counts: Option<BTreeMap<&'static str, usize>>,
+    pub width: usize,
+    pub copies: usize,
+}
+
+impl PhaseDelta {
+    /// Materialize all positions in input order for flat consumers.
+    pub fn expand(&mut self) {
+        if self.copies <= 1 {
+            return;
+        }
+        for positions in self.changes.values_mut() {
+            let n = positions.len();
+            positions.reserve_exact(n * (self.copies - 1));
+            for k in 1..self.copies {
+                let start = k * self.width;
+                for i in 0..n {
+                    positions.push(start + positions[i]);
+                }
+            }
+        }
+        self.width *= self.copies;
+        self.copies = 1;
+    }
+}
+
 /// One transient subscription. Neither the IDs nor the cursor enter snapshots.
 struct PhaseWatch {
     // Only an initial token can match a fresh registration. The revision
@@ -1081,30 +1113,34 @@ impl Ledger {
 
     /// Consume net changes only when the caller still has the matching baseline.
     pub fn phase_changes(&self, token: &str, revision: &str) -> Option<(String, BTreeMap<&'static str, Vec<usize>>)> {
+        let mut delta = self.phase_delta(token, revision, false)?;
+        delta.expand();
+        Some((delta.watch, delta.changes))
+    }
+
+    /// Advance once under the watch lock. Sort only the first block.
+    pub fn phase_delta(&self, token: &str, revision: &str, with_counts: bool) -> Option<PhaseDelta> {
         let mut guard = self.watch.lock().unwrap();
         let watch = guard.as_mut().filter(|watch| watch.token == token)?;
         let mut changes = BTreeMap::<_, Vec<_>>::new();
-        let (width, copies) = (watch.width, watch.copies);
         watch.advance(revision, |label, order, range| {
             let positions = changes.entry(label).or_default();
-            positions.reserve(range.len() * copies);
-            for i in range {
-                let offset = match order {
-                    WatchOrder::Wide([]) | WatchOrder::Packed([]) => i,
-                    WatchOrder::Wide(order) => order[i],
-                    WatchOrder::Packed(order) => order[i] as usize,
-                };
-                if copies == 1 {
-                    positions.push(offset);
-                } else {
-                    positions.extend((0..copies).map(|j| j * width + offset));
-                }
+            match order {
+                WatchOrder::Wide([]) | WatchOrder::Packed([]) => positions.extend(range),
+                WatchOrder::Wide(order) => positions.extend_from_slice(&order[range]),
+                WatchOrder::Packed(order) => positions.extend(order[range].iter().copied().map(usize::from)),
             }
         });
         for positions in changes.values_mut() {
             positions.sort_unstable();
         }
-        Some((watch.token.clone(), changes))
+        Some(PhaseDelta {
+            watch: watch.token.clone(),
+            changes,
+            counts: with_counts.then(|| watch.counts.clone()),
+            width: watch.width,
+            copies: watch.copies,
+        })
     }
 
     /// Consume the same net changes without allocating or sorting position lists.
@@ -6124,4 +6160,34 @@ fn watch_sparse_edits_overwrite_then_promote_without_dropping_positions() {
         offered.sort_unstable();
         assert_eq!(delta.get("offered").cloned().unwrap_or_default(), offered);
     }
+}
+
+#[test]
+fn watch_delta_keeps_one_block_and_one_consistent_set_of_counts() {
+    use lines::Document;
+    let mut ledger = Ledger::default();
+    ledger.add(0, "deposit p 10000").unwrap();
+    ledger.add(0, "offer b p 10").unwrap();
+    let ids = ["b", "a", "a", "none"].repeat(8192);
+    let (token, _) = ledger.watch_phase_counts("", &ids, "r");
+    ledger.add(0, "offer a p 10").unwrap();
+    ledger.add(0, "cancel b p").unwrap();
+    assert!(ledger.phase_delta("stale", "x", true).is_none());
+    let mut delta = ledger.phase_delta(&token, "next", true).unwrap();
+    assert_eq!((delta.width, delta.copies), (4, 8192));
+    assert_eq!(delta.changes["offered"], [1, 2]);
+    assert_eq!(delta.changes["cancelled"], [0]);
+    assert_eq!(
+        delta.counts.as_ref().unwrap(),
+        &BTreeMap::from([("missing", 8192), ("offered", 16384), ("cancelled", 8192)])
+    );
+    assert!(ledger.phase_counts(&token, "stale").is_none());
+    assert_eq!(ledger.phase_counts(&delta.watch, "same").unwrap().1, *delta.counts.as_ref().unwrap());
+    delta.expand();
+    delta.expand();
+    assert_eq!((delta.width, delta.copies), (32768, 1));
+    assert!(delta.changes["offered"].iter().copied().eq((0..32768).filter(|i| matches!(i % 4, 1 | 2))));
+    assert!(delta.changes["cancelled"].iter().copied().eq((0..32768).step_by(4)));
+    let empty = ledger.phase_delta(&delta.watch, "same", false).unwrap();
+    assert!(empty.changes.is_empty() && empty.counts.is_none());
 }
