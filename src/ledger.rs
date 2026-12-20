@@ -1120,11 +1120,30 @@ impl Ledger {
 
     /// Advance once under the watch lock. Sort only the first block.
     pub fn phase_delta(&self, token: &str, revision: &str, with_counts: bool) -> Option<PhaseDelta> {
+        self.read_phase_delta(token, revision, with_counts, false)
+    }
+
+    /// Return only the first position of each changed ID. Consumers must apply
+    /// the phase to all occurrences of that ID. Counts still cover every copy.
+    pub fn distinct_phase_delta(&self, token: &str, revision: &str, with_counts: bool) -> Option<PhaseDelta> {
+        self.read_phase_delta(token, revision, with_counts, true)
+    }
+
+    fn read_phase_delta(&self, token: &str, revision: &str, with_counts: bool, distinct: bool) -> Option<PhaseDelta> {
         let mut guard = self.watch.lock().unwrap();
         let watch = guard.as_mut().filter(|watch| watch.token == token)?;
         let mut changes = BTreeMap::<_, Vec<_>>::new();
         watch.advance(revision, |label, order, range| {
             let positions = changes.entry(label).or_default();
+            if distinct {
+                // Equal names are not necessarily in input order after sorting.
+                positions.push(match order {
+                    WatchOrder::Wide([]) | WatchOrder::Packed([]) => range.start,
+                    WatchOrder::Wide(order) => *order[range].iter().min().unwrap(),
+                    WatchOrder::Packed(order) => usize::from(*order[range].iter().min().unwrap()),
+                });
+                return;
+            }
             match order {
                 WatchOrder::Wide([]) | WatchOrder::Packed([]) => positions.extend(range),
                 WatchOrder::Wide(order) => positions.extend_from_slice(&order[range]),
@@ -1138,8 +1157,8 @@ impl Ledger {
             watch: watch.token.clone(),
             changes,
             counts: with_counts.then(|| watch.counts.clone()),
-            width: watch.width,
-            copies: watch.copies,
+            width: if distinct { watch.width * watch.copies } else { watch.width },
+            copies: if distinct { 1 } else { watch.copies },
         })
     }
 
@@ -6190,4 +6209,34 @@ fn watch_delta_keeps_one_block_and_one_consistent_set_of_counts() {
     assert!(delta.changes["cancelled"].iter().copied().eq((0..32768).step_by(4)));
     let empty = ledger.phase_delta(&delta.watch, "same", false).unwrap();
     assert!(empty.changes.is_empty() && empty.counts.is_none());
+}
+
+#[test]
+fn watch_distinct_changes_keep_first_positions_and_full_counts_across_modes() {
+    use lines::Document;
+    for width in [4, 127, 128, 129, 1024, 32768] {
+        let mut l = Ledger::default();
+        l.add(0, "deposit p 50000").unwrap();
+        l.add(0, "pay p m 10 old").unwrap();
+        let mut ids = vec!["b"; width];
+        ids[0] = "old";
+        ids[2] = "a";
+        ids[width - 1] = "a";
+        let copies = 32768 / width;
+        let (token, _) = l.watch_repeated_phases("", &ids, "start", copies, None).unwrap();
+        l.add(0, "offer a p 10").unwrap();
+        l.add(0, "offer b p 10").unwrap();
+        assert!(l.distinct_phase_delta("bad", "bad", true).is_none());
+        let mut delta = l.distinct_phase_delta(&token, "added", true).unwrap();
+        delta.expand();
+        assert_eq!((delta.width, delta.copies), (width * copies, 1));
+        assert_eq!(delta.changes["offered"], [1, 2]);
+        assert_eq!(delta.counts.unwrap()["offered"], (width - 1) * copies);
+        assert!(l.phase_delta(&token, "old", false).is_none());
+        let same = l.distinct_phase_delta(&delta.watch, "same", false).unwrap();
+        assert!(same.changes.is_empty() && same.counts.is_none());
+        l.add(0, "cancel a p").unwrap();
+        let (_, all) = l.phase_changes(&same.watch, "cancelled").unwrap();
+        assert!(all["cancelled"].iter().copied().eq((0..width * copies).filter(|i| ids[i % width] == "a")));
+    }
 }
