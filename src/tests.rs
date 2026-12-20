@@ -1647,3 +1647,37 @@ fn transfers_and_proofs_share_a_prefix_without_sharing_payment_status() {
     assert_eq!(l.usage("bob")["paid_jobs"], 0);
     refused(&l, "offer ann ann 5");
 }
+
+#[test]
+fn payer_order_covers_the_same_candidates_and_avoids_sparse_scans() {
+    let proof = format!("sha256-{}", sha(b"x"));
+    let mut l = ledger();
+    assert!(l.payer_proofs("maker").is_none());
+    for i in 0..40 {
+        let name = format!("p{i}");
+        add(&mut l, &format!("deposit {name} 100")).unwrap();
+        add(&mut l, &format!("offer a{i} {name} 10 {proof}")).unwrap();
+        add(&mut l, &format!("offer b{i} {name} 20 maker {proof}")).unwrap();
+        if i % 5 == 0 {
+            add(&mut l, &format!("cancel a{i} {name}")).unwrap();
+        }
+    }
+    for line in [
+        "deposit maker 500".to_string(),
+        format!("offer self maker 5 {proof}"),
+        format!("offer other maker 5 rival {proof}"),
+        "offer judged maker 10".to_string(),
+        "claim judged p1".to_string(),
+    ] {
+        add(&mut l, &line).unwrap();
+    }
+    let mut actual = l.payer_proofs("maker").unwrap().collect::<Vec<_>>();
+    assert!(actual.windows(2).all(|w| w[0].payer <= w[1].payer));
+    let mut expected = l.proof_candidates("maker", "").map(|(_, _, claim)| claim).collect::<Vec<_>>();
+    for claims in [&mut actual, &mut expected] {
+        claims.sort_by_key(|c| (c.payer.clone(), c.amount));
+    }
+    assert_eq!(actual, expected);
+    assert!(l.payer_proofs("rival").is_none());
+    assert!(l.payer_proofs("stranger").is_none());
+}

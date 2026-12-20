@@ -345,6 +345,34 @@ impl Ledger {
         merge(assigned, self.index("proof", from), |a, b| a.0 <= b.0)
     }
 
+    /// For a full scan, group candidates by payer when most outstanding jobs are relevant.
+    /// Inspect index keys only, stopping early on sparse markets. Otherwise use proof_candidates.
+    pub fn payer_proofs<'a>(&'a self, who: &'a str) -> Option<impl Iterator<Item = Claim> + 'a> {
+        let mine = || self.lists.from("mine ").take_while(|(k, ())| k.starts_with("mine "));
+        // A small payer map costs less than visiting claims in payer order. Sample only keys.
+        let mut previous = "";
+        let mut distinct = 0;
+        for (key, ()) in mine().take(128) {
+            let payer = key.split(' ').nth(1)?;
+            if payer != previous {
+                distinct += 1;
+                previous = payer;
+            }
+        }
+        if distinct < 16 {
+            return None;
+        }
+        let count = |prefix: &str| self.lists.from(prefix).take_while(|(k, ())| k.starts_with(prefix)).count();
+        let n = count("proof ") + count(&format!("verify {who} "));
+        if n == 0 || mine().nth(n + n / 4).is_some() {
+            return None;
+        }
+        Some(mine().filter_map(move |(key, ())| {
+            let c = self.open.get(key.rsplit(' ').next()?)?;
+            (c.phase == Phase::Offered && !c.proof.is_empty() && (c.by.is_empty() || c.by == who)).then_some(c)
+        }))
+    }
+
     /// Available jobs, highest reward first. Prefer proof jobs on ties, then assignments within each kind.
     /// Each judged job must fit the current balance individually.
     pub fn work(&self, who: &str) -> impl Iterator<Item = (Name, Claim)> {
