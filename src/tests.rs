@@ -1828,3 +1828,41 @@ fn delivery_digits_accept_exactly_hex_pairs_up_to_the_limit() {
     assert_eq!(bytes(&max).unwrap(), vec![0xaf; PROOF_BYTES as usize]);
     assert!(bytes(&(max + "00")).is_err());
 }
+
+#[test]
+fn dense_payments_match_replay_across_the_cutoff_and_preserve_other_claims() {
+    use crate::ledger::FAIL_ARCHIVE;
+    for (n, disputed) in [(1023, false), (1024, false), (1025, false), (1025, true)] {
+        let mut text = settlement_input(n, "day", 0);
+        text += "deposit ann 100000\ndeposit bob 100000\ndeposit dan 100000\noffer c10x ann 10 bob\nclaim c10x bob\noffer c0.p ann 10\noffer z ann 10\n";
+        if disputed {
+            text += "dispute c0 dan\n";
+        }
+        let replay = |text: &str| {
+            let mut l = ledger();
+            for line in text.lines() {
+                l.add(0, line).unwrap();
+            }
+            l.settle();
+            l
+        };
+        let mut indexed = replay(&text);
+        drop(indexed.parts());
+        let before = indexed.claims();
+        FAIL_ARCHIVE.set(n - usize::from(disputed));
+        assert!(indexed.add(0, "day").unwrap_err().contains("injected archive error"));
+        assert_eq!(indexed.claims(), before);
+        assert_eq!(indexed.day, WINDOW - 1);
+        add(&mut indexed, "day").unwrap();
+        text += "day\n";
+        let reference = replay(&text);
+        assert_eq!(indexed.claims(), reference.claims());
+        assert_eq!(all(indexed.places()), all(reference.places()));
+        assert_eq!(ask(&indexed, "audit", ""), ask(&reference, "audit", ""));
+        for list in ["due", "offers", "work", "of bob", "of ann", "mine ann", "disputes", "in dan"] {
+            assert!(indexed.list(list, "").eq(reference.list(list, "")), "{list} {n}");
+        }
+        assert_eq!(indexed.find("c10x").unwrap().phase, Phase::Open);
+        assert_eq!(indexed.find("c0.p").unwrap().phase, Phase::Offered);
+    }
+}

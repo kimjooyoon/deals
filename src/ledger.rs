@@ -5,7 +5,7 @@
 //!
 //! Every event only moves tokens from one place to another, so that none appear or vanish.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use lines::events::{self, By, Event};
 use lines::{Log, Map, Name, Part, Prior, Signer, Text, Whole, name};
@@ -885,16 +885,33 @@ impl lines::Document for Ledger {
             Some((_, claim)) => claim.archive()?,
             None => None,
         };
-        self.apply(change, archive);
+        // Only ordinary payments can drop all their rows together. Bound the scan
+        // to 32 list rows per payment and use individual updates for sparse batches.
+        let already_removed = change.day
+            && ended.len() >= 1024
+            && !self.rebuild
+            && self.changed.is_empty()
+            && ended.iter().all(|(_, claim, _)| claim.phase == Phase::Paid)
+            && self.lists.prefix_len("", ended.len() * 32 + 1) <= ended.len() * 32;
+        if already_removed {
+            let paid: HashSet<&[u8]> = ended.iter().map(|(id, _, _)| id.as_bytes()).collect();
+            let first = *paid.iter().min().unwrap();
+            let last = *paid.iter().max().unwrap();
+            // Every list key ends in the exact claim ID. IDs cannot contain spaces.
+            let keep = |id: &[u8]| id < first || id > last || !paid.contains(id);
+            self.open.retain_keys(keep);
+            self.lists.retain_keys(|key| keep(key.rsplit(|b| *b == b' ').next().unwrap()));
+        }
+        self.apply(change, archive, false);
         for (id, claim, archive) in ended {
-            self.apply(Self::end(&id, claim), archive);
+            self.apply(Self::end(&id, claim), archive, already_removed);
         }
         Ok(())
     }
 }
 
 impl Ledger {
-    fn apply(&mut self, mut change: Change, archive: Option<lines::Prepared<Claim>>) {
+    fn apply(&mut self, mut change: Change, archive: Option<lines::Prepared<Claim>>, already_removed: bool) {
         if let Some((place, part)) = change.issued {
             add(&mut self.state.issued, part);
             self.put(&place, &mut None, |purse| add(purse, part));
@@ -957,7 +974,7 @@ impl Ledger {
                     _ => {}
                 }
                 // Named deposits, withdrawals and transfers never occupied an open claim or a deadline.
-                if phase == Phase::Given {
+                if phase == Phase::Given || already_removed {
                     return;
                 }
             }
