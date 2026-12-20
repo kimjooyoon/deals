@@ -509,7 +509,7 @@ struct ListIds {
 }
 
 impl ListIds {
-    fn choose(open: &Map<Claim>, count: usize) -> (Self, bool) {
+    fn choose(open: &Map<OpenRow>, count: usize) -> (Self, bool) {
         let mut ids = Self::default();
         const MIN: usize = 16;
         let prefix = open.common_prefix();
@@ -633,11 +633,71 @@ impl ListIds {
     }
 }
 
+// Private snapshot layout only. Archive rows and public Claim values keep
+// their original encoding. Pending rows and borrowed reads use the same fields.
+#[derive(Clone)]
+struct OpenRow<N = Name>(Claim<N>);
+
+#[derive(Serialize, Deserialize)]
+enum Stored<N, C> {
+    Offer { by: N, payer: N, proof: N, reward: Purse, day: u64 },
+    Full(C),
+}
+
+impl Serialize for OpenRow {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let c = &self.0;
+        let row = if c.phase == Phase::Offered
+            && c.offered == c.since
+            && c.reward.free.checked_add(c.reward.earned) == Some(c.amount)
+            && c.paid_free == 0
+            && c.content.is_none()
+            && !c.is_doubted
+            && c.disputed_by.is_empty()
+            && c.judged_by.is_empty()
+            && c.bond == Purse::default()
+            && c.stake == Purse::default()
+        {
+            Stored::Offer { by: &c.by, payer: &c.payer, proof: &c.proof, reward: c.reward, day: c.since }
+        } else {
+            Stored::Full(c)
+        };
+        row.serialize(serializer)
+    }
+}
+
+impl<'de, N: Deserialize<'de> + Default> Deserialize<'de> for OpenRow<N> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self(match Stored::deserialize(deserializer)? {
+            Stored::Offer { by, payer, proof, reward, day } => Claim {
+                by,
+                payer,
+                proof,
+                reward,
+                offered: day,
+                since: day,
+                amount: reward
+                    .free
+                    .checked_add(reward.earned)
+                    .ok_or_else(|| serde::de::Error::custom("invalid offer reward"))?,
+                ..Claim::default()
+            },
+            Stored::Full(c) => c,
+        }))
+    }
+}
+
+impl OpenRow {
+    fn borrowed(&self) -> OpenRow<&str> {
+        OpenRow(self.0.borrowed())
+    }
+}
+
 /// Only open rows use short proof codes. Archive entries, events and public
 /// views always carry the complete proof. A code stays fixed while any live row uses it.
 #[derive(Default)]
 struct OpenClaims {
-    rows: Map<Claim>,
+    rows: Map<OpenRow>,
     // Local scratch for reading or expanding one coded offer. Never part of a snapshot.
     proof_buffer: Name,
     // Count coded rows only. Literal rows with identical proofs need no slot.
@@ -774,20 +834,20 @@ impl OpenClaims {
     }
 
     fn get(&self, id: &str) -> Option<Claim> {
-        self.rows.get(id).map(|c| self.expand(c))
+        self.rows.get(id).map(|c| self.expand(c.0))
     }
 
     fn from<'a>(&'a self, start: &str) -> impl Iterator<Item = (&'a str, Claim)> + use<'a> {
-        self.rows.from(start).map(|(id, c)| (id, self.expand(c)))
+        self.rows.from(start).map(|(id, c)| (id, self.expand(c.0)))
     }
 
     fn view(&self, id: &str) -> Option<Claim<&str>> {
-        self.rows.view(id, Claim::borrowed).expect("same claim layout").map(|c| self.borrow(c))
+        self.rows.view(id, OpenRow::borrowed).expect("same claim layout").map(|c| self.borrow(c.0))
     }
 
     fn views<'a>(&'a self) -> impl FnMut(&str) -> Option<Claim<&'a str>> {
-        let mut read = self.rows.views(Claim::borrowed);
-        move |id| read(id).expect("same claim layout").map(|c| self.borrow(c))
+        let mut read = self.rows.views(OpenRow::borrowed);
+        move |id| read(id).expect("same claim layout").map(|c| self.borrow(c.0))
     }
 
     fn scan_borrower<'a>(&'a self) -> impl Fn(Claim<&'a str>) -> Claim<&'a str> {
@@ -807,7 +867,7 @@ impl OpenClaims {
 
     fn values(&self) -> impl Iterator<Item = Claim<&str>> {
         let borrow = self.scan_borrower();
-        self.rows.value_views(Claim::borrowed).map(move |c| borrow(c.expect("same claim layout")))
+        self.rows.value_views(OpenRow::borrowed).map(move |c| borrow(c.expect("same claim layout").0))
     }
 }
 
@@ -1613,7 +1673,7 @@ impl Ledger {
     }
 
     fn find_into(&self, id: &str, buffer: &mut Name) -> Option<Claim> {
-        self.open.rows.get(id).map(|c| self.open.expand_into(c, buffer)).or_else(|| self.over.get(id))
+        self.open.rows.get(id).map(|c| self.open.expand_into(c.0, buffer)).or_else(|| self.over.get(id))
     }
 
     /// Read active and archived claims without copying names or proofs.
@@ -1703,9 +1763,9 @@ impl Ledger {
             let held = self
                 .open
                 .rows
-                .value_views(Claim::borrowed)
+                .value_views(OpenRow::borrowed)
                 .map(|row| {
-                    let claim = row.expect("same claim layout");
+                    let claim = row.expect("same claim layout").0;
                     claim.reward.sum() + claim.bond.sum() + claim.stake.sum()
                 })
                 .sum();
@@ -1715,7 +1775,7 @@ impl Ledger {
 
     /// Where tokens are.
     pub fn places(&self) -> impl Iterator<Item = (Place, Purse)> {
-        let held = self.open.rows.from("").flat_map(|(id, claim)| claim.places(id));
+        let held = self.open.rows.from("").flat_map(|(id, claim)| claim.0.places(id));
         let people = self.people.from("").map(|(who, purse)| (Place::Person(who.into()), purse));
         let others = [(Place::Fees, self.fees), (Place::Expired, self.expired), (Place::Withdrawn, self.withdrawn)];
         people.chain(others).chain(held).filter(|(_, purse)| purse.sum() > 0)
@@ -1910,8 +1970,8 @@ impl Ledger {
             .map_or_else(|| self.dense_market(who, public, assigned), |n| n >= self.open.rows.scan_bound().div_ceil(4));
         dense.then(|| {
             let borrow = self.open.scan_borrower();
-            self.open.rows.entry_views(Claim::borrowed).filter_map(move |(id, row)| {
-                let c = row.expect("same claim layout");
+            self.open.rows.entry_views(OpenRow::borrowed).filter_map(move |(id, row)| {
+                let c = row.expect("same claim layout").0;
                 let visible = if c.by.is_empty() { public } else { assigned && c.by == who };
                 (visible && c.phase == Phase::Offered && !c.proof.is_empty() && c.payer != who).then(|| (id, borrow(c)))
             })
@@ -2084,7 +2144,7 @@ impl Ledger {
             Place::Reward(id) | Place::Bond(id) | Place::Stake(id) => match about {
                 Some((name, claim)) if name == id => claim.held(place).into_iter().for_each(change),
                 _ => self.open.rows.update(id.clone(), |claim| {
-                    claim.iter_mut().filter_map(|claim| claim.held(place)).for_each(change);
+                    claim.iter_mut().filter_map(|claim| claim.0.held(place)).for_each(change);
                 }),
             },
             Place::Fees => change(&mut self.state.fees),
@@ -2477,7 +2537,7 @@ impl lines::Document for Ledger {
             // An unassigned offer appears under its payer, deadline, price and kind.
             self.lists = Map::build_set(count * 4, |add| {
                 // Index membership only distinguishes empty and nonempty proofs.
-                for (id, claim) in self.open.rows.from("") {
+                for (id, OpenRow(claim)) in self.open.rows.from("") {
                     let short = if ranks { Some(self.ids.append(id)) } else { self.ids.encode(id) };
                     let id = short.as_deref().unwrap_or(id);
                     if let Some(due) = claim.due(id) {
@@ -2561,12 +2621,12 @@ impl lines::Document for Ledger {
             } else {
                 // Equal deadlines are ordered by ID. Reuse adjacent snapshot positions
                 // and avoid building public list cursors for internal settlement.
-                let mut read = self.open.rows.views(Claim::clone);
+                let mut read = self.open.rows.views(OpenRow::clone);
                 let mut ended = Vec::with_capacity(due);
                 for (key, ()) in self.lists.from(&prefix).take(due) {
                     let raw = key.strip_prefix(&prefix).ok_or("inconsistent deadline index")?;
                     let id = self.ids.decode(raw);
-                    let claim = read(&id).map_err(|e| e.to_string())?.ok_or("missing scheduled claim")?;
+                    let OpenRow(claim) = read(&id).map_err(|e| e.to_string())?.ok_or("missing scheduled claim")?;
                     if claim.deadline() != Some(day) {
                         return Err("inconsistent claim deadline".into());
                     }
@@ -2745,7 +2805,7 @@ impl Ledger {
             }
             if self.rebuild && phase == Phase::Offered {
                 let stored = self.open.pack(claim);
-                self.open.rows.insert(id, stored);
+                self.open.rows.insert(id, OpenRow(stored));
                 return;
             }
             if phase.is_over() {
@@ -2783,7 +2843,9 @@ impl Ledger {
         let is_due = claim.as_ref().and_then(|claim| claim.due(key));
         let next = claim.filter(|_| !is_over).map(|c| self.open.pack(c));
         let mut before = None;
-        self.open.rows.update(id.clone(), |there| before = std::mem::replace(there, next));
+        self.open
+            .rows
+            .update(id.clone(), |there| before = std::mem::replace(there, next.map(OpenRow)).map(|row| row.0));
         if let Some(old) = before.as_ref().filter(|c| c.phase == Phase::Offered) {
             self.demand_changed(&id, old, false);
             self.exact_offer_changed(old, false);
@@ -3411,7 +3473,7 @@ fn ordered_tags_round_trip_all_groups_and_gaps_including_multibyte_tags() {
         let p = format!("market-{i:03}-거래대상-");
         for suffix in ["a", "b", "가", "각"] {
             let id = format!("{p}{suffix}");
-            open.insert(id.clone().into(), Claim::default());
+            open.insert(id.clone().into(), OpenRow(Claim::default()));
             names.push(id);
         }
         names.extend([format!("market-{i:03}"), format!("market-{i:03}-힣"), p]);
@@ -3434,9 +3496,9 @@ fn ordered_tags_round_trip_all_groups_and_gaps_including_multibyte_tags() {
 fn a_single_outlier_cannot_break_order_or_hide_a_shared_group() {
     let mut open = Map::default();
     for i in 0..4096 {
-        open.insert(name!("project-공동주문-{i:04}"), Claim::default());
+        open.insert(name!("project-공동주문-{i:04}"), OpenRow(Claim::default()));
     }
-    open.insert("a".into(), Claim::default());
+    open.insert("a".into(), OpenRow(Claim::default()));
     let ids = ListIds::choose(&open, open.prefix_len("", usize::MAX)).0;
     assert_eq!(ids.dictionary.prefixes.as_slice(), ["project-공동주문-"]);
     assert!(ids.encode("project-공동주문-1234").unwrap().len() < 8);
@@ -3447,7 +3509,7 @@ fn a_single_outlier_cannot_break_order_or_hide_a_shared_group() {
 fn short_shared_prefix_preserves_order_for_late_arrivals() {
     let mut open = Map::default();
     for i in 0..16384 {
-        open.insert(name!("job-{i:05}"), Claim::default());
+        open.insert(name!("job-{i:05}"), OpenRow(Claim::default()));
     }
     open.parts();
     let (ids, ranks) = ListIds::choose(&open, 16384);
@@ -3880,7 +3942,7 @@ fn proof_codes_stay_live_until_the_last_coded_order_leaves() {
             l.add(0, &format!("offer new{i}.{j} p 20 {new}")).unwrap();
         }
         assert!(l.open.vacant.is_empty());
-        assert_eq!(l.open.rows.get(&format!("new{i}.1")).unwrap().proof.len(), 1);
+        assert_eq!(l.open.rows.get(&format!("new{i}.1")).unwrap().0.proof.len(), 1);
         assert_eq!(l.active_claim(&format!("new{i}.1")).unwrap().proof, new);
         for j in 0..3 {
             assert_eq!(l.find(&format!("old{i}.{j}")).unwrap().proof, old);
@@ -4183,7 +4245,7 @@ fn borrowed_claims_match_owned_across_coded_offers_and_paid_receipts() {
     ] {
         ledger.add(0, line).unwrap();
     }
-    assert_eq!(ledger.open.rows.get("second").unwrap().proof.len(), 1);
+    assert_eq!(ledger.open.rows.get("second").unwrap().0.proof.len(), 1);
     let marker = ledger.exact_marker("m");
     ledger.add(0, "reuse second m src").unwrap();
     ledger.add(0, "cancel third p").unwrap();
@@ -4212,7 +4274,7 @@ fn paid_proof_storage_can_be_reused_after_mismatch_and_archive_failure() {
         ledger.add(byte as u64, &format!("prove src{byte} m {byte:02x}")).unwrap();
     }
     for id in ["a1", "a2", "b1", "b2"] {
-        assert_eq!(ledger.open.rows.get(id).unwrap().proof.len(), 1);
+        assert_eq!(ledger.open.rows.get(id).unwrap().0.proof.len(), 1);
     }
     let prior = ledger.find("a1").unwrap();
     assert!(ledger.add(0, "reuse a1 m src2").is_err());
@@ -4505,7 +4567,7 @@ fn two_byte_proof_slots_survive_reopen_and_reuse_only_after_last_release() {
     assert_eq!(scratch, l.open.proof_buffer.as_ptr());
     l.settle();
     drop(l.parts());
-    let old = l.open.rows.get("job127.1").unwrap().proof;
+    let old = l.open.rows.get("job127.1").unwrap().0.proof;
     assert_eq!(old.len(), 2);
     l.open.tags.clear();
     l.open.vacant.clear();
@@ -4514,7 +4576,7 @@ fn two_byte_proof_slots_survive_reopen_and_reuse_only_after_last_release() {
     for j in 0..2 {
         l.add(0, &format!("offer next{j} p 10 {}", proof(9000))).unwrap();
     }
-    assert_eq!(l.open.rows.get("next1").unwrap().proof, old);
+    assert_eq!(l.open.rows.get("next1").unwrap().0.proof, old);
     assert_eq!(l.active_claim("next1").unwrap().proof, proof(9000));
     for j in 0..3 {
         assert_eq!(l.find(&format!("job127.{j}")).unwrap().proof, proof(127));
@@ -4538,5 +4600,48 @@ fn a_recycled_slot_keeps_the_exact_length_of_each_proof_scheme() {
         open.release(&other);
         assert_eq!(open.counts[0], 0);
         assert_eq!(open.proofs.len(), 1);
+    }
+}
+
+#[test]
+fn live_offer_packing_preserves_borrowed_and_owned_claims_and_every_exception() {
+    let offer = Claim {
+        by: "제작자".into(),
+        payer: "p".into(),
+        proof: "!".into(),
+        offered: 128,
+        since: 128,
+        reward: Purse { free: 17, earned: 999 },
+        amount: 1016,
+        ..Claim::default()
+    };
+    let mut rows = Map::default();
+    let mut full = Map::default();
+    full.insert("j".into(), offer.clone());
+    rows.insert("j".into(), OpenRow(offer.clone()));
+    assert!(rows.parts()[0].minimum_bytes() < full.parts()[0].minimum_bytes());
+    let exceptions: [fn(&mut Claim); 12] = [
+        |_| {},
+        |c| c.amount = 0,
+        |c| c.paid_free = 1,
+        |c| c.since = 0,
+        |c| c.is_doubted = true,
+        |c| c.content = Some(0),
+        |c| c.disputed_by = "d".into(),
+        |c| c.judged_by = "j".into(),
+        |c| c.bond.earned = 1,
+        |c| c.stake.free = 1,
+        |c| c.phase = Phase::Open,
+        |c| c.phase = Phase::Disputed,
+    ];
+    for change in exceptions {
+        let mut claim = offer.clone();
+        change(&mut claim);
+        rows.insert("j".into(), OpenRow(claim.clone()));
+        for _ in 0..2 {
+            assert_eq!(rows.get("j").unwrap().0, claim);
+            assert_eq!(rows.view("j", OpenRow::borrowed).unwrap().unwrap().0, claim.borrowed());
+            rows.parts();
+        }
     }
 }
