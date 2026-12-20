@@ -348,6 +348,12 @@ impl Ledger {
     /// For a full scan, group candidates by payer when most outstanding jobs are relevant.
     /// Inspect index keys only, stopping early on sparse markets. Otherwise use proof_candidates.
     pub fn payer_proofs<'a>(&'a self, who: &'a str) -> Option<impl Iterator<Item = Claim> + 'a> {
+        let assigned = format!("verify {who} ");
+        let count = |limit| self.lists.prefix_len("proof ", limit) + self.lists.prefix_len(&assigned, limit);
+        // Avoid touching the payer index for a small candidate set, even on a large market.
+        if count(128) < 128 {
+            return None;
+        }
         let mine = || self.lists.from("mine ").take_while(|(k, ())| k.starts_with("mine "));
         // A small payer map costs less than visiting claims in payer order. Sample only keys.
         let mut previous = "";
@@ -362,9 +368,9 @@ impl Ledger {
         if distinct < 16 {
             return None;
         }
-        let count = |prefix: &str| self.lists.from(prefix).take_while(|(k, ())| k.starts_with(prefix)).count();
-        let n = count("proof ") + count(&format!("verify {who} "));
-        if n == 0 || mine().nth(n + n / 4).is_some() {
+        let n = count(usize::MAX);
+        let max = n + n / 4;
+        if self.lists.prefix_len("mine ", max + 1) > max {
             return None;
         }
         Some(mine().filter_map(move |(key, ())| {

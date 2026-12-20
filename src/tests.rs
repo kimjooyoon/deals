@@ -1653,7 +1653,7 @@ fn payer_order_covers_the_same_candidates_and_avoids_sparse_scans() {
     let proof = format!("sha256-{}", sha(b"x"));
     let mut l = ledger();
     assert!(l.payer_proofs("maker").is_none());
-    for i in 0..40 {
+    for i in 0..80 {
         let name = format!("p{i}");
         add(&mut l, &format!("deposit {name} 100")).unwrap();
         add(&mut l, &format!("offer a{i} {name} 10 {proof}")).unwrap();
@@ -1680,4 +1680,23 @@ fn payer_order_covers_the_same_candidates_and_avoids_sparse_scans() {
     assert_eq!(actual, expected);
     assert!(l.payer_proofs("rival").is_none());
     assert!(l.payer_proofs("stranger").is_none());
+}
+
+#[test]
+fn small_proof_sets_do_not_need_the_payer_index() {
+    let mut l = ledger();
+    let proof = format!("sha256-{}", sha(b"content"));
+    for i in 0..128 {
+        let audience = if i % 2 == 0 { " maker" } else { "" };
+        add(&mut l, &format!("deposit p{i} 10")).unwrap();
+        add(&mut l, &format!("offer j{i} p{i} 10{audience} {proof}")).unwrap();
+        if i == 126 {
+            assert!(l.payer_proofs("maker").is_none());
+        }
+    }
+    assert_eq!(l.payer_proofs("maker").unwrap().count(), 128);
+    assert!(l.payer_proofs("other").is_none());
+    add(&mut l, "cancel j0 p0").unwrap();
+    assert!(l.payer_proofs("maker").is_none());
+    assert_eq!(l.proof_candidates("maker", "").count(), 127);
 }
