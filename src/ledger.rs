@@ -993,7 +993,9 @@ impl Ledger {
                     }
                 } else {
                     self.changed.entry(id.clone()).or_insert_with(lists);
-                    if self.changed.len() == 1024 && self.lists.is_empty() {
+                    // Every previously indexed open claim has a payer row. Deadlines alone
+                    // are kept current during replay and need no per-claim change history.
+                    if self.changed.len() == 1024 && self.lists.prefix_len("of ", 1) == 0 {
                         self.changed = HashMap::new();
                         self.rebuild = true;
                     }
@@ -1264,4 +1266,45 @@ fn a_matching_table_hash_alone_cannot_select_another_source() {
     assert!(ledger.source_slot("same bucket", "maker", "proof").is_some());
     assert!(ledger.source_slot("same bucket", "other", "proof").is_none());
     assert!(ledger.source_slot("same bucket", "maker", "different").is_none());
+}
+
+#[test]
+fn deadlines_alone_allow_bulk_indexing_but_a_settled_payer_keeps_incremental_updates() {
+    use lines::Document;
+    for settled in [false, true] {
+        let mut ledger = Ledger::default();
+        for line in ["deposit alice 1000000", "deposit bob 1000000"] {
+            ledger.add(0, line).unwrap();
+        }
+        if settled {
+            ledger.add(0, "offer old alice 10").unwrap();
+            ledger.settle();
+        }
+        for i in 0..1025 {
+            ledger.add(0, &format!("offer x{i} alice 10 bob")).unwrap();
+            ledger.add(0, &format!("claim x{i} bob")).unwrap();
+            if i == 1022 {
+                assert!(!ledger.rebuild);
+                drop(ledger.parts());
+            }
+            if i >= 1023 {
+                assert_eq!(ledger.rebuild, !settled);
+            }
+        }
+        assert_eq!(ledger.list("due", "").count(), 1025);
+        if !settled {
+            assert!(ledger.changed.is_empty());
+        }
+        drop(ledger.parts());
+        ledger.settle();
+        assert_eq!(ledger.list("of alice", "").count(), 1025 + usize::from(settled));
+        assert_eq!(ledger.list("of bob", "").count(), 1025);
+        for _ in 0..WINDOW {
+            ledger.add(0, "day").unwrap();
+        }
+        ledger.settle();
+        assert_eq!(ledger.list("of alice", "").count(), usize::from(settled));
+        assert_eq!(ledger.list("due", "").count(), 0);
+        assert_eq!(ledger.find("x1023").unwrap().phase, Phase::Paid);
+    }
 }
