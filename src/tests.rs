@@ -59,7 +59,9 @@ fn no_order_of_events_makes_tokens_or_pays_early() {
         _ = ["judge u3", "judge u4"].map(|line| add(&mut ledger, line).unwrap());
         // The day on which each claim was last made or cleared, kept apart from the ledger's own.
         let (mut started, mut today) = ([0; 200], 0);
-        for _ in 0..120 {
+        let payers = ["u0", "u1", "u2", "u3", "u4", "u0"];
+        let mut baseline = (round % 64 == 0).then(|| ledger.watch_activity(&payers, "start"));
+        for step in 0..120 {
             let (a, b, n) = (dice.roll(5), dice.roll(5), 1 + dice.roll(60));
             // (names are used once, so later claims need new ones)
             let c = ledger.claims().len() as u64 + 1 - dice.roll(4).min(ledger.claims().len() as u64);
@@ -102,7 +104,19 @@ fn no_order_of_events_makes_tokens_or_pays_early() {
                 _ => (people, held),
             });
             assert_eq!(ledger.audited_balances(), expected, "{line}");
-            if ledger.add(0, &line).is_err() {
+            let refused = ledger.add(0, &line).is_err();
+            if let Some((token, rows)) = &mut baseline {
+                let (next, changes) = ledger.activity_changes(token, &step.to_string()).unwrap();
+                assert_eq!(changes.is_empty(), next == *token);
+                assert!(changes.windows(2).all(|pair| pair[0].0 < pair[1].0));
+                for (i, row) in changes {
+                    assert_ne!(rows[i], row);
+                    rows[i] = row;
+                }
+                *token = next;
+                assert_eq!(*rows, payers.map(|p| ledger.activity(p)), "{line}");
+            }
+            if refused {
                 // What is refused changes nothing.
                 assert_eq!(ledger.audited_balances(), expected);
                 assert!(all(ledger.places()) == places && ledger.claims() == claims, "{line}");
@@ -2421,4 +2435,30 @@ fn payment_runs_match_individual_credits_across_history_and_product_boundaries()
             assert!(batch.ordered(maker, product).eq(each.ordered(maker, product)));
         }
     }
+}
+
+#[test]
+fn activity_watch_tracks_paid_receipts_and_net_balances_independently() {
+    let mut l = run("deposit m 500\noffer a dan 20 m\nclaim a m");
+    let (token, mut rows) = l.watch_activity(&["dan", "unknown", "m", "dan"], "start");
+    for line in ["offer b dan 10", "cancel b dan", "deposit other 40"] {
+        add(&mut l, line).unwrap();
+    }
+    assert_eq!(l.activity_changes(&token, "cancel"), Some((token.clone(), vec![])));
+    for _ in 0..WINDOW {
+        add(&mut l, "day").unwrap();
+    }
+    assert!(l.activity_changes("wrong", "end").is_none());
+    let (next, changes) = l.activity_changes(&token, "end").unwrap();
+    assert_eq!(changes.iter().map(|v| v.0).collect::<Vec<_>>(), [0, 2, 3]);
+    for (i, row) in changes {
+        rows[i] = row;
+    }
+    assert_eq!(rows[0], (1, 20, Some(WINDOW), 0, 980));
+    assert_eq!(rows[2], l.activity("m"));
+    assert_eq!(rows[0], rows[3]);
+    assert!(l.activity_changes(&token, "end").is_none());
+    assert!(l.activity_changes(&next, "end").unwrap().1.is_empty());
+    l.watch_activity(&["m"], "end");
+    assert!(l.activity_changes(&next, "end").is_none());
 }

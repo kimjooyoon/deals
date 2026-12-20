@@ -153,6 +153,76 @@ impl Purchases {
     }
 }
 
+/// Paid jobs, gross rewards, last payment day, free and earned funds.
+pub type Activity = (u64, u64, Option<u64>, u64, u64);
+
+#[derive(Default)]
+struct ActivityWatch {
+    token: String,
+    accounts: HashMap<Name, (Activity, Vec<usize>)>,
+    pending: HashSet<Name>,
+}
+
+impl Ledger {
+    /// Load the same paid totals as usage without constructing an intermediate JSON object.
+    pub fn activity(&self, payer: &str) -> Activity {
+        let totals = self.purchase_totals(payer);
+        let purse = self.people.get(payer).unwrap_or_default();
+        (totals.jobs, totals.gross, totals.last, purse.free, purse.earned)
+    }
+
+    /// One transient baseline. Preserve duplicate positions while reading each payer only once.
+    pub fn watch_activity(&self, payers: &[&str], revision: &str) -> (String, Vec<Activity>) {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(b"activity:");
+        hash.update((revision.len() as u64).to_le_bytes());
+        hash.update(revision);
+        let mut watch = Box::<ActivityWatch>::default();
+        let mut rows = Vec::with_capacity(payers.len());
+        for (i, &payer) in payers.iter().enumerate() {
+            hash.update((payer.len() as u64).to_le_bytes());
+            hash.update(payer);
+            let (row, positions) =
+                watch.accounts.entry(payer.into()).or_insert_with(|| (self.activity(payer), Vec::new()));
+            rows.push(*row);
+            positions.push(i);
+        }
+        let token = lines::to_hex(&hash.finalize());
+        watch.token = token.clone();
+        *self.activity_watch.lock().unwrap() = Some(watch);
+        (token, rows)
+    }
+
+    fn mark_activity(&mut self, who: &Name) {
+        if let Some(watch) = self.activity_watch.get_mut().unwrap()
+            && watch.accounts.contains_key(who)
+        {
+            watch.pending.insert(who.clone());
+        }
+    }
+
+    /// Consume only net changes. A failed poll must not drain pending updates.
+    pub fn activity_changes(&self, token: &str, revision: &str) -> Option<(String, Vec<(usize, Activity)>)> {
+        let mut guard = self.activity_watch.lock().unwrap();
+        let watch = guard.as_mut().filter(|w| w.token == token)?;
+        let mut changes = Vec::new();
+        for payer in watch.pending.drain() {
+            let row = self.activity(&payer);
+            let (old, positions) = watch.accounts.get_mut(&payer).unwrap();
+            if row != *old {
+                *old = row;
+                changes.extend(positions.iter().map(|&i| (i, row)));
+            }
+        }
+        if !changes.is_empty() {
+            changes.sort_unstable_by_key(|x| x.0);
+            watch.token = check::hash(format!("{}:{revision}", watch.token).as_bytes());
+        }
+        Some((watch.token.clone(), changes))
+    }
+}
+
 /// One transient subscription. Neither the IDs nor the cursor enter snapshots.
 struct PhaseWatch {
     counts: BTreeMap<&'static str, usize>,
@@ -912,6 +982,7 @@ pub struct Ledger {
     exact_changes: VecDeque<ExactChange>,
     skipped: std::sync::Mutex<Option<Box<Skipped>>>,
     watch: std::sync::Mutex<Option<Box<PhaseWatch>>>,
+    activity_watch: std::sync::Mutex<Option<Box<ActivityWatch>>>,
     offers_since: std::sync::Mutex<Option<Box<OfferWatch>>>,
     text: Option<Text>,
     state: Whole<State>,
@@ -2116,14 +2187,18 @@ impl Ledger {
     }
 
     /// Read at most one archived claim, even after restarting.
-    pub fn usage(&self, payer: &str) -> lines::Value {
-        let totals = self.purchases.get(payer).unwrap_or_else(|| {
+    fn purchase_totals(&self, payer: &str) -> Purchases {
+        self.purchases.get(payer).unwrap_or_else(|| {
             let mut totals = Purchases::default();
             if let Some((_, claim)) = self.bought(payer).next() {
                 totals.record(&claim);
             }
             totals
-        });
+        })
+    }
+
+    pub fn usage(&self, payer: &str) -> lines::Value {
+        let totals = self.purchase_totals(payer);
         lines::json!({"payer":payer,"day":self.day,"paid_jobs":totals.jobs,"gross_rewards":totals.gross,"last_paid_day":totals.last})
     }
 
@@ -2165,11 +2240,14 @@ impl Ledger {
     /// Changes what is in a place, which may be held by the claim that an event is about.
     fn put(&mut self, place: &Place, about: &mut Option<(Name, Claim)>, change: impl Fn(&mut Purse)) {
         match place {
-            Place::Person(who) => self.people.update(who.clone(), |there| {
-                let mut purse = there.unwrap_or_default();
-                change(&mut purse);
-                *there = Some(purse).filter(|purse| purse.sum() > 0);
-            }),
+            Place::Person(who) => {
+                self.mark_activity(who);
+                self.people.update(who.clone(), |there| {
+                    let mut purse = there.unwrap_or_default();
+                    change(&mut purse);
+                    *there = Some(purse).filter(|purse| purse.sum() > 0);
+                })
+            }
             Place::Reward(id) | Place::Bond(id) | Place::Stake(id) => match about {
                 Some((name, claim)) if name == id => claim.held(place).into_iter().for_each(change),
                 _ => self.open.rows.update(id.clone(), |claim| {
@@ -2807,6 +2885,7 @@ impl Ledger {
     }
 
     fn record_purchases(&mut self, payer: Name, prior: Prior<Claim>, mut totals: Purchases) {
+        self.mark_activity(&payer);
         // A single receipt supplies its own totals until a second arrives.
         match prior {
             Prior::Empty if totals.jobs < 2 => return,
