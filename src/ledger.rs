@@ -635,70 +635,83 @@ impl ListIds {
 #[derive(Default)]
 struct OpenClaims {
     rows: Map<Claim>,
-    // Local scratch for expanding one coded offer. Never part of a snapshot.
+    // Local scratch for reading or expanding one coded offer. Never part of a snapshot.
     proof_buffer: Name,
     // Count coded rows only. Literal rows with identical proofs need no slot.
     proofs: Whole<Vec<(Name, usize)>>,
-    vacant: u64,
+    vacant: Vec<usize>,
     // Hints are local to one reader. A collision can only admit a literal early.
-    recent: Vec<u64>,
-    tags: Vec<u64>,
+    recent: HashSet<u64>,
+    tags: HashMap<u64, usize>,
     hash: RandomState,
 }
 
 impl OpenClaims {
     // Validated proofs are either empty or a scheme and 64 hex digits.
-    // Spend one-byte codes on recurring proofs, even after a long stream
-    // of unrelated orders. Never evict a code still used by a saved row.
-    const SLOTS: usize = 64;
+    // The first 64 recurring proofs use one byte. The rest use two base-64 digits.
+    const SLOTS: usize = 4096;
 
     fn pack(&mut self, mut c: Claim) -> Claim {
         if c.proof.is_empty() {
             return c;
         }
-        debug_assert!(c.proof.len() > 1);
-        // Rebuild the small lookup index lazily when reopening a snapshot.
-        if self.tags.len() != self.proofs.len() {
-            self.tags = self.proofs.iter().map(|(p, _)| self.hash.hash_one(p)).collect();
-            self.vacant =
-                self.proofs.iter().enumerate().fold(0, |mask, (i, (_, count))| mask | (u64::from(*count == 0) << i));
+        debug_assert!(c.proof.len() > 2);
+        // The lookup index and free stack are local. A reopened reader may
+        // already have removed rows before its first insertion.
+        if self.tags.is_empty() && self.vacant.is_empty() {
+            for (i, (proof, count)) in self.proofs.iter().enumerate() {
+                if *count == 0 {
+                    self.vacant.push(i);
+                } else {
+                    self.tags.insert(self.hash.hash_one(proof), i);
+                }
+            }
         }
         let tag = self.hash.hash_one(&c.proof);
-        let mut slot = self.tags.iter().position(|&t| t == tag).unwrap_or(self.proofs.len());
-        if slot == Self::SLOTS && self.vacant == 0 {
-            return c;
-        }
-        if slot == self.proofs.len() {
-            if !self.recent.contains(&tag) {
-                if self.recent.len() == Self::SLOTS {
-                    // FIFO would miss every order in a 65-proof cycle.
-                    self.recent.swap_remove(tag as usize % Self::SLOTS);
-                }
-                self.recent.push(tag);
+        let slot = if let Some(&slot) = self.tags.get(&tag) {
+            // A tag never establishes proof identity.
+            if self.proofs[slot].0 != c.proof {
                 return c;
             }
-            if self.vacant == 0 {
-                self.proofs.push((c.proof, 0));
-                self.tags.push(tag);
-            } else {
-                slot = self.vacant.trailing_zeros() as usize;
-                assert_eq!(self.proofs[slot].1, 0);
-                self.proofs[slot].0 = c.proof;
-                self.tags[slot] = tag;
+            self.proof_buffer = std::mem::take(&mut c.proof);
+            slot
+        } else {
+            if self.proofs.len() == Self::SLOTS && self.vacant.is_empty() {
+                return c;
             }
-        } else if self.proofs[slot].0 != c.proof {
-            // A tag never establishes proof identity.
-            return c;
-        }
-        self.vacant &= !(1 << slot);
+            if !self.recent.remove(&tag) {
+                if self.recent.len() == Self::SLOTS {
+                    // Keep half the hints so a cycle just above capacity can still enter.
+                    let mut keep = false;
+                    self.recent.retain(|_| {
+                        keep = !keep;
+                        keep
+                    });
+                }
+                self.recent.insert(tag);
+                return c;
+            }
+            let slot = if let Some(i) = self.vacant.pop() {
+                assert_eq!(self.proofs[i].1, 0);
+                self.proofs[i].0 = c.proof;
+                i
+            } else {
+                self.proofs.push((c.proof, 0));
+                self.proofs.len() - 1
+            };
+            self.tags.insert(tag, slot);
+            slot
+        };
         self.proofs[slot].1 += 1;
-        c.proof = name!("{}", char::from(b'!' + slot as u8));
+        let digits = [b'!' + (slot / 64) as u8, b'!' + (slot % 64) as u8];
+        c.proof = std::str::from_utf8(&digits[usize::from(slot < 64)..]).unwrap().into();
         c
     }
 
     fn code(proof: &str) -> Option<usize> {
         match proof.as_bytes() {
             [code] => Some(usize::from(*code - b'!')),
+            [a, b] => Some(usize::from(*a - b'!') * 64 + usize::from(*b - b'!')),
             _ => None,
         }
     }
@@ -711,10 +724,14 @@ impl OpenClaims {
     // manually claimed jobs, never coded offers.
     fn release(&mut self, c: &Claim) {
         if let Some(slot) = Self::code(&c.proof) {
-            let (_, count) = &mut self.proofs[slot];
+            let (proof, count) = &mut self.proofs[slot];
             *count -= 1;
-            if *count == 0 {
-                self.vacant |= 1 << slot;
+            if *count == 0 && !self.tags.is_empty() {
+                let tag = self.hash.hash_one(&*proof);
+                if self.tags.get(&tag) == Some(&slot) {
+                    self.tags.remove(&tag);
+                }
+                self.vacant.push(slot);
             }
         }
     }
@@ -2055,7 +2072,13 @@ impl Ledger {
                 }
                 let reward = spend(payer, more_than_fee(n)?)?;
                 change.moves = vec![(person(payer), Place::Reward(id.into()), reward)];
-                change.claim = Some((id.into(), Claim { proof: proof.into(), ..new(payer, by, reward.sum()) }));
+                let mut claim = new(payer, by, reward.sum());
+                if !proof.is_empty() {
+                    buffer.clear();
+                    buffer.push_str(proof);
+                    claim.proof = std::mem::take(buffer);
+                }
+                change.claim = Some((id.into(), claim));
             }
             ["cancel", id, who] => {
                 let mut claim = existing(id, Phase::Offered)?;
@@ -3680,23 +3703,21 @@ fn borrowed_claim_matches_every_field_before_and_after_packing() {
 fn recurring_proofs_enter_after_unique_orders_and_never_alias() {
     let mut open = OpenClaims::default();
     let claim = |i| Claim { proof: name!("sha256-{i:064x}"), ..Claim::default() };
-    for i in 0..1024 {
+    for i in 0..OpenClaims::SLOTS {
         assert_eq!(open.pack(claim(i)), claim(i));
     }
     assert!(open.proofs.is_empty());
     assert_eq!(open.recent.len(), OpenClaims::SLOTS);
     // An evicted hint starts over. Even a false hit stores only the incoming proof.
     open.recent.clear();
-    for i in 0..OpenClaims::SLOTS {
-        assert_eq!(open.pack(claim(2000 + i)), claim(2000 + i));
-    }
-    open.recent[0] = open.hash.hash_one(&claim(4096).proof);
+    open.recent.insert(open.hash.hash_one(&claim(4096).proof));
     let first = open.pack(claim(4096));
     assert_eq!(first.proof.len(), 1);
     for i in 1..OpenClaims::SLOTS {
         assert_eq!(open.pack(claim(i)), claim(i));
         let stored = open.pack(claim(i));
-        assert_eq!(stored.proof.len(), 1);
+        assert_eq!(stored.proof.len(), if i < 64 { 1 } else { 2 });
+        assert_eq!(OpenClaims::code(&stored.proof), Some(i));
         assert_ne!(stored.proof, first.proof);
         assert_eq!(open.expand(stored), claim(i));
     }
@@ -3705,7 +3726,7 @@ fn recurring_proofs_enter_after_unique_orders_and_never_alias() {
         assert_eq!(open.pack(claim(8192)), claim(8192));
         assert_eq!(open.pack(claim(4096)), first);
     }
-    open.tags[0] = open.hash.hash_one(&claim(8192).proof);
+    open.tags.insert(open.hash.hash_one(&claim(8192).proof), 0);
     assert_eq!(open.pack(claim(8192)), claim(8192));
     open.tags.clear();
     assert_eq!(open.pack(claim(4096)), first);
@@ -3730,24 +3751,24 @@ fn proof_codes_stay_live_until_the_last_coded_order_leaves() {
         let old = proof(i);
         let new = proof(i + 64);
         l.add(0, &format!("cancel old{i}.1 p")).unwrap();
-        assert_eq!(l.open.vacant, 0);
+        assert!(l.open.vacant.is_empty());
         l.add(0, &format!("offer early{i} p 20 {new}")).unwrap();
         assert_eq!(l.active_claim(&format!("old{i}.2")).unwrap().proof, old);
         l.add(0, &format!("prove old{i}.2 m {i:02x}")).unwrap();
-        assert_eq!(l.open.vacant, 1u64 << i);
+        assert_eq!(l.open.vacant, [i as usize]);
         l.open.tags.clear();
-        l.open.vacant = 0;
+        l.open.vacant.clear();
         for j in 0..2 {
             l.add(0, &format!("offer new{i}.{j} p 20 {new}")).unwrap();
         }
-        assert_eq!(l.open.vacant, 0);
+        assert!(l.open.vacant.is_empty());
         assert_eq!(l.open.rows.get(&format!("new{i}.1")).unwrap().proof.len(), 1);
         assert_eq!(l.active_claim(&format!("new{i}.1")).unwrap().proof, new);
         for j in 0..3 {
             assert_eq!(l.find(&format!("old{i}.{j}")).unwrap().proof, old);
         }
         l.add(0, &format!("reuse old{i}.0 m old{i}.2")).unwrap();
-        assert_eq!(l.open.vacant, 0);
+        assert!(l.open.vacant.is_empty());
     }
 }
 
@@ -4301,4 +4322,38 @@ fn demand_views_agree_with_ranked_pages_in_dense_sparse_and_payer_scans() {
             }
         }
     }
+}
+
+#[test]
+fn two_byte_proof_slots_survive_reopen_and_reuse_only_after_last_release() {
+    use lines::Document;
+    let mut l = Ledger::default();
+    let proof = |i: usize| format!("sha256-{}", check::hash(i.to_string().as_bytes()));
+    l.add(0, "deposit p 1000000").unwrap();
+    for i in 0..130 {
+        for j in 0..3 {
+            l.add(0, &format!("offer job{i}.{j} p 10 {}", proof(i))).unwrap();
+        }
+    }
+    let scratch = l.open.proof_buffer.as_ptr();
+    l.add(0, &format!("offer extra p 10 {}", proof(129))).unwrap();
+    assert_eq!(scratch, l.open.proof_buffer.as_ptr());
+    l.settle();
+    drop(l.parts());
+    let old = l.open.rows.get("job127.1").unwrap().proof;
+    assert_eq!(old.len(), 2);
+    l.open.tags.clear();
+    l.open.vacant.clear();
+    l.add(0, "cancel job127.1 p").unwrap();
+    l.add(0, "prove job127.2 m 313237").unwrap();
+    for j in 0..2 {
+        l.add(0, &format!("offer next{j} p 10 {}", proof(9000))).unwrap();
+    }
+    assert_eq!(l.open.rows.get("next1").unwrap().proof, old);
+    assert_eq!(l.active_claim("next1").unwrap().proof, proof(9000));
+    for j in 0..3 {
+        assert_eq!(l.find(&format!("job127.{j}")).unwrap().proof, proof(127));
+    }
+    assert!(l.add(0, "reuse next1 m job127.2").is_err());
+    assert_eq!(l.active_claim("job128.2").unwrap().proof, proof(128));
 }
