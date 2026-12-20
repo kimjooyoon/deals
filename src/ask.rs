@@ -23,7 +23,7 @@ pub const TOOL: Tool<Ledger> = Tool {
             "claim",
             "name",
             "a claim, when it is paid, and its phase: offered, open (claimed, and can be disputed), disputed, doubted (one judge found it wrong), paid, refuted (the payer won), ..",
-            claim,
+            |ledger, id| ledger.inspect(id).map(|(_, answer)| answer),
         ),
         Question::new("rules", "check-hash", "the rules in words that this stands for", |ledger, proof| {
             Ok(ledger.rules(proof).ok_or(format!("{proof} has no rules in words"))?.into())
@@ -85,11 +85,14 @@ fn balance(ledger: &Ledger, argument: &str) -> Result<Value, String> {
     Ok(json!({"who": who, "has": purse.sum(), "can_withdraw": can_withdraw, "today": ledger.day, "held": held}))
 }
 
-fn claim(ledger: &Ledger, id: &str) -> Result<Value, String> {
-    let claim = ledger.find(id).ok_or(format!("there is no claim {id}"))?;
-    let mut shown = show_claim(id, &claim);
-    shown["today"] = ledger.day.into();
-    Ok(shown)
+impl Ledger {
+    /// Return the claim and its public summary together so callers can enrich it without a second lookup.
+    pub fn inspect(&self, id: &str) -> Result<(Claim, Value), String> {
+        let claim = self.find(id).ok_or_else(|| format!("there is no claim {id}"))?;
+        let mut shown = show_claim(id, &claim);
+        shown["today"] = self.day.into();
+        Ok((claim, shown))
+    }
 }
 
 /// Who pays or judges looks for a text, and is told if there is none.
