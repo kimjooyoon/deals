@@ -62,12 +62,18 @@ fn show(purse: Purse) -> Value {
 impl Claim {
     /// The public phase, including a dispute awaiting a second judge.
     pub fn phase_name(&self) -> &'static str {
-        match self.phase {
+        self.phase.label(self.is_doubted)
+    }
+}
+
+impl Phase {
+    pub(crate) fn label(self, doubted: bool) -> &'static str {
+        match self {
             Phase::Offered => "offered",
             Phase::Cancelled => "cancelled",
             Phase::Ignored => "ignored",
             Phase::Open => "open",
-            Phase::Disputed if self.is_doubted => "doubted",
+            Phase::Disputed if doubted => "doubted",
             Phase::Disputed => "disputed",
             Phase::Paid => "paid",
             Phase::Refuted => "refuted",

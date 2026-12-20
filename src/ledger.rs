@@ -131,23 +131,36 @@ impl Purchases {
 /// One transient subscription. Neither the IDs nor the cursor enter snapshots.
 struct PhaseWatch {
     token: String,
-    ids: Vec<(Name, usize)>,
-    last: Vec<Option<&'static str>>,
-    pending: BTreeMap<usize, &'static str>,
+    names: String,
+    slots: Vec<WatchSlot>,
+    /// Input positions sorted by ID, excluding immutable archived claims.
+    order: Vec<usize>,
+    /// First sorted position of each ID touched since the last poll.
+    pending: Vec<usize>,
+}
+
+struct WatchSlot {
+    end: usize,
+    last: Option<(Phase, bool)>,
+    next: Option<(Phase, bool)>,
 }
 
 impl PhaseWatch {
-    fn record(&mut self, id: &str, phase: &'static str) {
-        let start = self.ids.partition_point(|(key, _)| key.as_str() < id);
-        // Coalesce by ID. Expand duplicate positions only when the caller polls.
-        if let Some((key, position)) = self.ids.get(start)
-            && key == id
+    fn id(&self, i: usize) -> &str {
+        let start = if i == 0 { 0 } else { self.slots[i - 1].end };
+        &self.names[start..self.slots[i].end]
+    }
+
+    fn record(&mut self, id: &str, claim: &Claim) {
+        let start = self.order.partition_point(|&i| self.id(i) < id);
+        if let Some(&i) = self.order.get(start)
+            && self.id(i) == id
         {
-            if self.last[*position] == Some(phase) {
-                self.pending.remove(&start);
-            } else {
-                self.pending.insert(start, phase);
+            let slot = &mut self.slots[i];
+            if slot.next.is_none() {
+                self.pending.push(start);
             }
+            slot.next = Some((claim.phase, claim.is_doubted));
         }
     }
 }
@@ -158,22 +171,26 @@ impl Ledger {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
         hash.update(revision);
-        let mut positions = Vec::with_capacity(ids.len());
+        let mut names = String::new();
+        let mut slots = Vec::with_capacity(ids.len());
+        let mut order = Vec::new();
         let mut phases = Vec::with_capacity(ids.len());
         for (i, &id) in ids.iter().enumerate() {
             hash.update((id.len() as u64).to_le_bytes());
             hash.update(id);
-            positions.push((Name::from(id), i));
-            phases.push(self.find(id).map(|claim| claim.phase_name()));
+            let claim = self.find(id);
+            if claim.as_ref().is_none_or(|c| !c.phase.is_over()) {
+                names.push_str(id);
+                order.push(i);
+            }
+            let last = claim.map(|c| (c.phase, c.is_doubted));
+            slots.push(WatchSlot { end: names.len(), last, next: None });
+            phases.push(last.map(|(phase, doubt)| phase.label(doubt)));
         }
-        positions.sort_unstable();
+        order.sort_unstable_by_key(|&i| ids[i]);
         let token = lines::to_hex(&hash.finalize());
-        *self.watch.lock().unwrap() = Some(Box::new(PhaseWatch {
-            token: token.clone(),
-            ids: positions,
-            last: phases.clone(),
-            pending: BTreeMap::new(),
-        }));
+        *self.watch.lock().unwrap() =
+            Some(Box::new(PhaseWatch { token: token.clone(), names, slots, order, pending: Vec::new() }));
         (token, phases)
     }
 
@@ -182,15 +199,18 @@ impl Ledger {
         let mut guard = self.watch.lock().unwrap();
         let watch = guard.as_mut().filter(|watch| watch.token == token)?;
         let mut changes = BTreeMap::<_, Vec<_>>::new();
-        for (start, phase) in std::mem::take(&mut watch.pending) {
-            let id = &watch.ids[start].0;
-            for (key, position) in &watch.ids[start..] {
-                if key != id {
-                    break;
-                }
-                watch.last[*position] = Some(phase);
-                changes.entry(phase).or_default().push(*position);
+        for start in std::mem::take(&mut watch.pending) {
+            let first = watch.order[start];
+            let slot = &mut watch.slots[first];
+            let (phase, doubt) = slot.next.take().unwrap();
+            let label = phase.label(doubt);
+            if slot.last.is_some_and(|(old, flag)| old.label(flag) == label) {
+                continue;
             }
+            slot.last = Some((phase, doubt));
+            let positions = changes.entry(label).or_default();
+            let id = watch.id(first);
+            positions.extend(watch.order[start..].iter().copied().take_while(|&i| watch.id(i) == id));
         }
         for positions in changes.values_mut() {
             positions.sort_unstable();
@@ -1004,7 +1024,7 @@ impl Ledger {
         state.day += u64::from(change.day);
         if let Some((id, claim)) = change.claim {
             if let Some(watch) = self.watch.get_mut().unwrap() {
-                watch.record(&id, claim.phase_name());
+                watch.record(&id, &claim);
             }
             // New offers have passed the duplicate check, have no deadline in the
             // due list and will be indexed together at the end of the initial load.
@@ -1403,4 +1423,29 @@ fn deadlines_alone_allow_bulk_indexing_but_a_settled_payer_keeps_incremental_upd
         assert_eq!(ledger.list("due", "").count(), 0);
         assert_eq!(ledger.find("x1023").unwrap().phase, Phase::Paid);
     }
+}
+
+#[test]
+fn watch_skips_completed_names_but_preserves_input_offsets() {
+    use lines::Document;
+    let mut l = Ledger::default();
+    for line in ["deposit p 100", "deposit m 100", "pay p m 10 archived", "offer a p 10 m"] {
+        l.add(0, line).unwrap();
+    }
+    let ids = ["archived", "a", "미등록", "archived", "ab", "a", "archived", ""];
+    let (token, _) = l.watch_phases(&ids, "initial");
+    {
+        let guard = l.watch.lock().unwrap();
+        let watch = guard.as_ref().unwrap();
+        assert_eq!(watch.names, "a미등록aba");
+        assert_eq!(watch.order.len(), 5);
+        for &i in &watch.order {
+            assert_eq!(watch.id(i), ids[i]);
+        }
+    }
+    l.add(0, "claim a m").unwrap();
+    l.add(0, "offer ab p 10").unwrap();
+    let (_, changes) = l.phase_changes(&token, "other").unwrap();
+    assert_eq!(changes["open"], [1, 5]);
+    assert_eq!(changes["offered"], [4]);
 }
