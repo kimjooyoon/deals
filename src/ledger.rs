@@ -555,6 +555,30 @@ impl Ledger {
         limit: usize,
         exact: bool,
     ) -> (usize, impl ExactSizeIterator<Item = (Name, Name, u64, bool)> + use<>) {
+        let (scanned, best) = self.select_values(who, cost, limit, exact, |index, source, id, assigned| {
+            (index, source.clone(), id, assigned)
+        });
+        (
+            scanned,
+            best.into_iter()
+                .map(|(std::cmp::Reverse(earned), (_, source, id, assigned))| (source, id, earned, assigned)),
+        )
+    }
+
+    /// The same descending rewards as ranked_exact, without keeping names in the ranking.
+    pub fn exact_rewards(&self, who: &str, cost: u64, limit: usize) -> impl ExactSizeIterator<Item = u64> + use<> {
+        let (_, best) = self.select_values(who, cost, limit, true, |_, _, _, _| ());
+        best.into_iter().map(|(std::cmp::Reverse(earned), ())| earned)
+    }
+
+    fn select_values<T: Ord>(
+        &self,
+        who: &str,
+        cost: u64,
+        limit: usize,
+        exact: bool,
+        keep: impl Fn(usize, &Name, Name, bool) -> T,
+    ) -> (usize, Vec<(std::cmp::Reverse<u64>, T)>) {
         use std::cmp::Reverse;
         use std::collections::BinaryHeap;
         let mut range = self
@@ -638,7 +662,7 @@ impl Ledger {
             if range.count > 0 {
                 record = false;
             }
-            let order = (Reverse(earned), scanned, source.clone(), id, !c.by.is_empty());
+            let order = (Reverse(earned), keep(scanned, source, id, !c.by.is_empty()));
             if heap.is_empty() && best.len() < limit {
                 best.push(order);
                 lowest = lowest.min(earned);
@@ -659,9 +683,9 @@ impl Ledger {
         if !heap.is_empty() {
             best = heap.into_vec();
         }
-        // The scan index breaks all ties. Already ordered input sorts in linear time.
+        // Detailed results break ties by scan index. Equal amounts alone are interchangeable.
         best.sort_unstable();
-        (scanned, best.into_iter().map(|(Reverse(earned), _, source, id, assigned)| (source, id, earned, assigned)))
+        (scanned, best)
     }
 }
 
@@ -2550,6 +2574,9 @@ fn ranked_proofs_match_a_full_sort_before_and_after_displacements() {
             let (scanned, orders) = ledger.ranked_exact("m", cost, limit);
             assert_eq!(orders.len(), expected.len());
             assert_eq!(orders.collect::<Vec<_>>(), expected, "cost={cost} limit={limit}");
+            let amounts = ledger.exact_rewards("m", cost, limit);
+            assert_eq!(amounts.len(), expected.len());
+            assert!(amounts.eq(expected.iter().map(|row| row.2)), "cost={cost} limit={limit}");
             let (again, orders) = ledger.ranked_reuse("m", cost, limit);
             assert_eq!(scanned, again);
             assert_eq!(orders.collect::<Vec<_>>(), expected);
