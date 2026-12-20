@@ -638,7 +638,10 @@ struct OpenClaims {
     // Local scratch for reading or expanding one coded offer. Never part of a snapshot.
     proof_buffer: Name,
     // Count coded rows only. Literal rows with identical proofs need no slot.
-    proofs: Whole<Vec<(Name, usize)>>,
+    // One length byte and up to 71 ASCII bytes. Map slots on demand and
+    // keep changing reference counts off the immutable proof pages.
+    proofs: lines::Array<[[u8; 8]; 9]>,
+    counts: lines::Array<u64>,
     vacant: Vec<usize>,
     // Hints are local to one reader. A collision can only admit a literal early.
     recent: HashSet<u64>,
@@ -651,6 +654,11 @@ impl OpenClaims {
     // The first 64 recurring proofs use one byte. The rest use two base-64 digits.
     const SLOTS: usize = 4096;
 
+    fn proof_at(&self, slot: usize) -> &str {
+        let (len, bytes) = self.proofs[slot].as_flattened().split_first().unwrap();
+        std::str::from_utf8(&bytes[..*len as usize]).expect("validated proof")
+    }
+
     fn pack(&mut self, mut c: Claim) -> Claim {
         if c.proof.is_empty() {
             return c;
@@ -659,21 +667,20 @@ impl OpenClaims {
         // The lookup index and free stack are local. A reopened reader may
         // already have removed rows before its first insertion.
         if self.tags.is_empty() && self.vacant.is_empty() {
-            for (i, (proof, count)) in self.proofs.iter().enumerate() {
-                if *count == 0 {
+            for i in 0..self.proofs.len() {
+                if self.counts[i] == 0 {
                     self.vacant.push(i);
                 } else {
-                    self.tags.insert(self.hash.hash_one(proof), i);
+                    self.tags.insert(self.hash.hash_one(self.proof_at(i)), i);
                 }
             }
         }
-        let tag = self.hash.hash_one(&c.proof);
+        let tag = self.hash.hash_one(c.proof.as_str());
         let slot = if let Some(&slot) = self.tags.get(&tag) {
             // A tag never establishes proof identity.
-            if self.proofs[slot].0 != c.proof {
+            if self.proof_at(slot) != c.proof.as_str() {
                 return c;
             }
-            self.proof_buffer = std::mem::take(&mut c.proof);
             slot
         } else {
             if self.proofs.len() == Self::SLOTS && self.vacant.is_empty() {
@@ -691,18 +698,24 @@ impl OpenClaims {
                 self.recent.insert(tag);
                 return c;
             }
+            let mut entry = [[0; 8]; 9];
+            let bytes = entry.as_flattened_mut();
+            bytes[0] = c.proof.len() as u8;
+            bytes[1..=c.proof.len()].copy_from_slice(c.proof.as_bytes());
             let slot = if let Some(i) = self.vacant.pop() {
-                assert_eq!(self.proofs[i].1, 0);
-                self.proofs[i].0 = c.proof;
+                assert_eq!(self.counts[i], 0);
+                self.proofs[i] = entry;
                 i
             } else {
-                self.proofs.push((c.proof, 0));
+                self.proofs.push(entry);
+                self.counts.push(0);
                 self.proofs.len() - 1
             };
             self.tags.insert(tag, slot);
             slot
         };
-        self.proofs[slot].1 += 1;
+        self.proof_buffer = std::mem::take(&mut c.proof);
+        self.counts[slot] += 1;
         let digits = [b'!' + (slot / 64) as u8, b'!' + (slot % 64) as u8];
         c.proof = std::str::from_utf8(&digits[usize::from(slot < 64)..]).unwrap().into();
         c
@@ -716,18 +729,18 @@ impl OpenClaims {
         }
     }
 
-    fn lookup(&self, proof: &str) -> Option<&Name> {
-        Some(&self.proofs[Self::code(proof)?].0)
+    fn lookup(&self, proof: &str) -> Option<&str> {
+        Some(self.proof_at(Self::code(proof)?))
     }
 
     // Only offered rows can carry proofs. Deadline batches remove only
     // manually claimed jobs, never coded offers.
     fn release(&mut self, c: &Claim) {
         if let Some(slot) = Self::code(&c.proof) {
-            let (proof, count) = &mut self.proofs[slot];
+            let count = &mut self.counts[slot];
             *count -= 1;
             if *count == 0 && !self.tags.is_empty() {
-                let tag = self.hash.hash_one(&*proof);
+                let tag = self.hash.hash_one(self.proof_at(slot));
                 if self.tags.get(&tag) == Some(&slot) {
                     self.tags.remove(&tag);
                 }
@@ -1019,7 +1032,7 @@ impl Ledger {
                 && last.assigned == assigned
                 && last.reward == claim.reward
                 && last.payer == claim.payer
-                && last.proof == *proof
+                && last.proof == proof
         };
         let history = &mut self.demand_changes;
         if let Some(last) = history.back_mut()
@@ -1052,7 +1065,7 @@ impl Ledger {
         }
         history.push_back(DemandRun {
             first: DemandChange {
-                proof: proof.clone(),
+                proof: proof.into(),
                 payer: claim.payer.clone(),
                 reward: claim.reward,
                 assigned,
@@ -2413,6 +2426,7 @@ impl lines::Document for Ledger {
         parts.extend(self.lost.parts());
         parts.extend(self.open.rows.parts());
         parts.push(&mut self.open.proofs);
+        parts.push(&mut self.open.counts);
         parts.extend(self.lists.parts());
         parts.push(&mut self.ids.dictionary);
         parts.push(&mut self.ids.ranges);
@@ -4356,4 +4370,22 @@ fn two_byte_proof_slots_survive_reopen_and_reuse_only_after_last_release() {
     }
     assert!(l.add(0, "reuse next1 m job127.2").is_err());
     assert_eq!(l.active_claim("job128.2").unwrap().proof, proof(128));
+}
+
+#[test]
+fn a_recycled_slot_keeps_the_exact_length_of_each_proof_scheme() {
+    let mut open = OpenClaims::default();
+    for scheme in ["sha256", "check", "sha256"] {
+        let claim = Claim { proof: name!("{scheme}-{0:064x}", 7), ..Claim::default() };
+        assert_eq!(open.pack(claim.clone()), claim);
+        let row = open.pack(claim.clone());
+        let other = open.pack(claim.clone());
+        assert_eq!(OpenClaims::code(&row.proof), Some(0));
+        open.release(&row);
+        assert_eq!(open.counts[0], 1);
+        assert_eq!(open.lookup(&other.proof), Some(claim.proof.as_str()));
+        open.release(&other);
+        assert_eq!(open.counts[0], 0);
+        assert_eq!(open.proofs.len(), 1);
+    }
 }
