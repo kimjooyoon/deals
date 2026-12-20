@@ -573,7 +573,11 @@ impl Ledger {
                     costs: 0..u64::MAX,
                 })
             });
-        let mut best = BinaryHeap::new();
+        // The index already orders fully earned rewards. Heapify the same buffer
+        // only when a later order actually displaces one of the first matches.
+        let mut best = Vec::new();
+        let mut heap = BinaryHeap::new();
+        let mut lowest = u64::MAX;
         let mut floor = cost;
         // Two alternating proofs are common in multi-source batches. Scope misses to this query.
         let mut last = None;
@@ -634,22 +638,30 @@ impl Ledger {
             if range.count > 0 {
                 record = false;
             }
-            best.push(Reverse((earned, Reverse(scanned), source.clone(), id, !c.by.is_empty())));
-            if best.len() > limit {
-                best.pop();
-            }
-            if best.len() == limit {
-                let Reverse((lowest, ..)) = best.peek().unwrap();
-                floor = *lowest;
+            let order = (Reverse(earned), scanned, source.clone(), id, !c.by.is_empty());
+            if heap.is_empty() && best.len() < limit {
+                best.push(order);
+                lowest = lowest.min(earned);
+                if best.len() == limit {
+                    floor = lowest;
+                }
+            } else {
+                if heap.is_empty() {
+                    heap = BinaryHeap::from(std::mem::take(&mut best));
+                }
+                // The strict earned floor excludes ties, preserving earlier matches.
+                *heap.peek_mut().unwrap() = order;
+                let (Reverse(minimum), ..) = heap.peek().unwrap();
+                floor = *minimum;
             }
         }
         *self.skipped.lock().unwrap() = Some(range);
-        (
-            scanned,
-            best.into_sorted_vec()
-                .into_iter()
-                .map(|Reverse((earned, _, source, id, assigned))| (source, id, earned, assigned)),
-        )
+        if !heap.is_empty() {
+            best = heap.into_vec();
+        }
+        // The scan index breaks all ties. Already ordered input sorts in linear time.
+        best.sort_unstable();
+        (scanned, best.into_iter().map(|(Reverse(earned), _, source, id, assigned)| (source, id, earned, assigned)))
     }
 }
 
@@ -2493,5 +2505,50 @@ fn dense_proof_batches_rebuild_only_near_exhaustion_and_keep_deadlines() {
             assert!(bulk.list(name, "").eq(each.list(name, "")), "{n} {left} {name}");
         }
         assert!(bulk.offer_ids("").eq(each.offer_ids("")));
+    }
+}
+
+#[test]
+fn ranked_proofs_match_a_full_sort_before_and_after_displacements() {
+    use lines::Document;
+    let mut ledger = Ledger::default();
+    let x = format!("sha256-{}", check::hash(b"x"));
+    let y = format!("sha256-{}", check::hash(b"y"));
+    for line in ["deposit p 100000", &format!("offer src p 10 {x}"), "prove src m 78"] {
+        ledger.add(0, line).unwrap();
+    }
+    // Early high prices have very little earned funding. Later ties must keep scan order.
+    for i in 0..257 {
+        let gross = 400 - i / 3;
+        let earned = if i < 100 { 1 + i % 9 } else { 30 + (i * 37) % 61 };
+        let proof = if i % 13 == 0 { &y } else { &x };
+        let by = if i % 2 == 0 { " m" } else { "" };
+        for line in [
+            format!("grant p{i} {}", gross - earned),
+            format!("deposit p{i} {earned}"),
+            format!("offer j{i:03} p{i} {gross}{by} {proof}"),
+        ] {
+            ledger.add(0, &line).unwrap();
+        }
+    }
+    ledger.settle();
+    for cost in [0, 8, 50, 90] {
+        let mut reference: Vec<_> = ledger
+            .proof_candidates("m", "")
+            .filter_map(|(_, id, c)| {
+                let earned = c.reward.split_fee().1.earned;
+                (c.proof == x && earned > cost).then_some((Name::from("src"), id, earned, !c.by.is_empty()))
+            })
+            .collect();
+        reference.sort_by_key(|row| std::cmp::Reverse(row.2));
+        for limit in [0, 1, 2, 3, 7, 8, 16, 31, 32, 64, 128, 256, 257, usize::MAX] {
+            let expected = &reference[..limit.min(reference.len())];
+            let (scanned, orders) = ledger.ranked_exact("m", cost, limit);
+            assert_eq!(orders.len(), expected.len());
+            assert_eq!(orders.collect::<Vec<_>>(), expected, "cost={cost} limit={limit}");
+            let (again, orders) = ledger.ranked_reuse("m", cost, limit);
+            assert_eq!(scanned, again);
+            assert_eq!(orders.collect::<Vec<_>>(), expected);
+        }
     }
 }
