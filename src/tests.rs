@@ -1600,3 +1600,50 @@ fn a_second_archive_entry_neither_loses_nor_repeats_the_first_payment() {
         assert_eq!(l.usage("ann"), json!({"payer":"ann","day":1,"paid_jobs":2,"gross_rewards":22,"last_paid_day":1}));
     }
 }
+
+#[test]
+fn payment_after_non_work_entries_starts_a_total_even_after_repacking() {
+    let mut l = ledger();
+    let proof = sha(b"a");
+    for line in
+        ["deposit ann 100 seed", "pay ann bob 10 gift", "withdraw ann 10 out", "offer no ann 10", "cancel no ann"]
+    {
+        add(&mut l, line).unwrap();
+        drop(l.parts());
+        assert_eq!(l.usage("ann")["paid_jobs"], 0);
+    }
+    for (i, total) in [12, 24].into_iter().enumerate() {
+        add(&mut l, "day").unwrap();
+        add(&mut l, &format!("offer j{i} ann 12 sha256-{proof}")).unwrap();
+        add(&mut l, &format!("prove j{i} bob 61")).unwrap();
+        drop(l.parts());
+        add(&mut l, &format!("pay ann bob 5 gift{i}")).unwrap();
+        assert_eq!(
+            l.usage("ann"),
+            json!({"payer":"ann","day":i+1,"paid_jobs":i+1,"gross_rewards":total,"last_paid_day":i+1})
+        );
+    }
+    assert_eq!(has(&l, "ann"), (0, 46));
+    assert_eq!(l.bought("ann").count(), 7);
+    assert_eq!(ask(&l, "audit", "")["adds_up"], true);
+}
+
+#[test]
+fn transfers_and_proofs_share_a_prefix_without_sharing_payment_status() {
+    let mut l = ledger();
+    let proof = sha(b"a");
+    for line in ["deposit ann 100", "pay ann bob 10 ann", "pay bob ann 3 anna"] {
+        add(&mut l, line).unwrap();
+    }
+    drop(l.parts());
+    assert!(l.called("ann").map(|(id, _)| id).eq(["ann"]));
+    add(&mut l, &format!("offer ann.task ann 11 sha256-{proof}")).unwrap();
+    add(&mut l, "prove ann.task bob 61").unwrap();
+    add(&mut l, "pay ann bob 5 ann.task.second").unwrap();
+    drop(l.parts());
+    assert!(l.called("ann").map(|(id, _)| id).eq(["ann.task.second", "ann.task", "ann"]));
+    assert!(l.called("ann.task").map(|(id, _)| id).eq(["ann.task.second", "ann.task"]));
+    assert_eq!(l.usage("ann")["gross_rewards"], 11);
+    assert_eq!(l.usage("bob")["paid_jobs"], 0);
+    refused(&l, "offer ann ann 5");
+}

@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use lines::events::{self, By, Event};
-use lines::{Log, Map, Name, Part, Signer, Text, Whole, name};
+use lines::{Log, Map, Name, Part, Prior, Signer, Text, Whole, name};
 use serde::{Deserialize, Serialize};
 
 use crate::check;
@@ -115,8 +115,12 @@ struct Purchases {
 }
 
 impl Purchases {
+    fn counts(claim: &Claim) -> bool {
+        claim.phase == Phase::Paid && claim.amount > 0
+    }
+
     fn record(&mut self, claim: &Claim) {
-        if claim.phase == Phase::Paid && claim.amount > 0 {
+        if Self::counts(claim) {
             self.jobs += 1;
             self.gross += claim.amount;
             self.last = self.last.max(Some(claim.since));
@@ -143,7 +147,7 @@ pub struct Ledger {
     rebuild: bool,
     /// The claims that are over, by their payers, and by what their names start with.
     over: Log<Claim>,
-    /// Totals for payers with at least two archived claims. A single record is its own summary.
+    /// Positive totals for payers with at least two archived claims. A single record is its own summary.
     purchases: Map<Purchases>,
 }
 
@@ -477,8 +481,9 @@ impl Ledger {
                 change.issued = Some((person(who), Purse { free: amount(n)?, earned: 0 }));
             }
             ["deposit", who, n, ref name @ ..] => {
-                change.claim = given(name, "", who, amount(n)?)?;
-                change.issued = Some((person(who), Purse { free: 0, earned: amount(n)? }));
+                let earned = amount(n)?;
+                change.claim = given(name, "", who, earned)?;
+                change.issued = Some((person(who), Purse { free: 0, earned }));
             }
             ["pay", from, to, n, ref name @ ..] => {
                 change.claim = given(name, from, to, amount(n)?)?;
@@ -489,8 +494,9 @@ impl Ledger {
                 change.moves = hand_over(person(from), to, paid).into();
             }
             ["withdraw", who, n, ref name @ ..] => {
-                change.claim = given(name, who, "", amount(n)?)?;
-                let (has, part) = (self.purse(&person(who)), Purse { free: 0, earned: amount(n)? });
+                let earned = amount(n)?;
+                change.claim = given(name, who, "", earned)?;
+                let (has, part) = (self.purse(&person(who)), Purse { free: 0, earned });
                 if part.earned > has.earned {
                     return Err(format!("{who} can withdraw only {}; {} are free tokens", has.earned, has.free));
                 }
@@ -824,6 +830,10 @@ impl Ledger {
             self.put(&from, &mut change.claim, rest);
             self.put(&to, &mut change.claim, |purse| add(purse, part));
         }
+        let state = &mut *self.state;
+        state.judges.extend(change.judge);
+        state.checks.extend(change.check);
+        state.day += u64::from(change.day);
         if let Some((id, claim)) = change.claim {
             let is_undecided = |claim: &Claim| {
                 matches!(claim.phase, Phase::Disputed | Phase::Lapsed) && claim.disputed_by == claim.payer
@@ -839,17 +849,26 @@ impl Ledger {
             if is_over {
                 debug_assert_eq!((claim.reward, claim.bond, claim.stake), Default::default());
                 let groups = [&*claim.payer, first(&id), of_product.as_deref().unwrap_or_default()];
-                // Promote a payer on the second event, including a transfer or a cancellation.
-                self.purchases.update(claim.payer.clone(), |entry| {
-                    if let Some(totals) = entry {
-                        totals.record(&claim);
-                    } else if let Some((_, first)) = self.over.of(0, &claim.payer).next() {
-                        let totals = entry.get_or_insert_default();
+                let archive = archive.expect("prepared before applying a finished claim");
+                match self.over.commit_with_history(&id, groups, archive, 0) {
+                    Prior::One(first) => {
+                        let mut totals = Purchases::default();
                         totals.record(&first);
                         totals.record(&claim);
+                        if totals.jobs > 0 {
+                            self.purchases.insert(claim.payer.clone(), totals);
+                        }
                     }
-                });
-                self.over.commit(&id, groups, archive.expect("prepared before applying a finished claim"));
+                    Prior::Many if Purchases::counts(&claim) => {
+                        self.purchases
+                            .update(claim.payer.clone(), |entry| entry.get_or_insert_default().record(&claim));
+                    }
+                    _ => {}
+                }
+                // Named deposits, withdrawals and transfers never occupied an open claim or a deadline.
+                if phase == Phase::Given {
+                    return;
+                }
             }
             let of_maker = (phase == Phase::Refuted).then(|| claim.by.clone());
             for name in of_maker.into_iter().chain(of_product.filter(|_| failed)) {
@@ -890,10 +909,6 @@ impl Ledger {
                 }
             }
         }
-        let state = &mut *self.state;
-        state.judges.extend(change.judge);
-        state.checks.extend(change.check);
-        state.day += u64::from(change.day);
     }
 }
 
