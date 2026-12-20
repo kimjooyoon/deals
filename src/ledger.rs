@@ -1947,9 +1947,12 @@ impl lines::Document for Ledger {
         };
         let ended: Vec<_> = if change.day {
             let day = self.day + 1;
-            let due = self.lists.prefix_len(&format!("due {day:010} "), usize::MAX);
+            let prefix = format!("due {day:010} ");
+            let due = self.lists.prefix_len(&prefix, usize::MAX);
             self.over.prefetch_appends(due);
-            if due >= 1024 && self.open.rows.prefix_len("", due * 2 + 1) <= due * 2 {
+            if due == 0 {
+                Vec::new()
+            } else if due >= 1024 && self.open.rows.prefix_len("", due * 2 + 1) <= due * 2 {
                 // One day advances at a time. Equal deadlines have the same ID order as open.
                 let mut ended = Vec::with_capacity(due);
                 for (id, claim) in self.open.from("") {
@@ -1960,10 +1963,20 @@ impl lines::Document for Ledger {
                 debug_assert_eq!(ended.len(), due);
                 ended
             } else {
-                self.list("due", "")
-                    .take_while(|(.., claim)| Ledger::due(claim) <= day)
-                    .map(|(_, id, claim)| prepare(id, claim.ending(day)))
-                    .collect::<Result<_, _>>()?
+                // Equal deadlines are ordered by ID. Reuse adjacent snapshot positions
+                // and avoid building public list cursors for internal settlement.
+                let mut read = self.open.rows.views(Claim::clone);
+                let mut ended = Vec::with_capacity(due);
+                for (key, ()) in self.lists.from(&prefix).take(due) {
+                    let raw = key.strip_prefix(&prefix).ok_or("inconsistent deadline index")?;
+                    let id = self.ids.decode(raw);
+                    let claim = read(&id).map_err(|e| e.to_string())?.ok_or("missing scheduled claim")?;
+                    if claim.deadline() != Some(day) {
+                        return Err("inconsistent claim deadline".into());
+                    }
+                    ended.push(prepare(id.into(), self.open.expand(claim).ending(day))?);
+                }
+                ended
             }
         } else if change.expires_rewards {
             self.settle();
@@ -1996,6 +2009,14 @@ impl lines::Document for Ledger {
             self.open = OpenClaims::default();
             self.lists = Map::default();
             self.ids = ListIds::default();
+        } else if already_removed && self.rebuild && ended.is_sorted_by(|a, b| a.0 < b.0) {
+            // Both scans visit live IDs in order. Only deadlines survive a pending
+            // index rebuild, so no set of paid names or cursor decoding is needed.
+            let mut paid = ended.iter().peekable();
+            self.open.rows.retain_keys(|id| paid.next_if(|(name, _)| name.as_bytes() == id).is_none());
+            debug_assert!(paid.next().is_none());
+            let today = format!("due {:010} ", self.day + 1);
+            self.lists.retain_keys(|key| key.starts_with(b"due ") && !key.starts_with(today.as_bytes()));
         } else if already_removed {
             let paid: HashSet<&[u8]> = ended.iter().map(|(id, _)| id.as_bytes()).collect();
             let first = *paid.iter().min().unwrap();

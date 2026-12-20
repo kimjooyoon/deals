@@ -2302,3 +2302,48 @@ fn pooled_and_literal_proofs_survive_reload_cancellation_and_payment() {
     verify(195);
     std::fs::remove_dir_all(folder).unwrap();
 }
+
+#[test]
+fn interleaved_deadlines_survive_two_bulk_days_during_replay() {
+    use crate::ledger::FAIL_ARCHIVE;
+    let (mut batch, mut each) = (ledger(), ledger());
+    let mut both = |line: &str| {
+        batch.add(0, line).unwrap();
+        add(&mut each, line).unwrap();
+    };
+    both("deposit payer 100000");
+    both("deposit maker 300000");
+    for group in 0..3 {
+        for i in (0..1024).rev() {
+            let id = format!("scheduled-report-{i:04}-{group}");
+            both(&format!("offer {id} payer 10 maker"));
+            if group < 2 {
+                both(&format!("claim {id} maker"));
+            }
+        }
+        if group == 0 {
+            both("day");
+        }
+    }
+    for _ in 2..WINDOW {
+        both("day");
+    }
+    assert_eq!(batch.day, WINDOW - 1);
+    assert_eq!(batch.list("due", "").count(), 2048);
+    for left in [1024, 0] {
+        drop(batch.parts());
+        let before = batch.audited_balances();
+        FAIL_ARCHIVE.set(1024);
+        assert!(batch.add(0, "day").unwrap_err().contains("injected archive error"));
+        assert_eq!(batch.audited_balances(), before);
+        batch.add(0, "day").unwrap();
+        add(&mut each, "day").unwrap();
+        assert_eq!(batch.list("due", "").count(), left);
+        assert_eq!(batch.claims(), each.claims());
+        assert_eq!(all(batch.places()), all(each.places()));
+    }
+    batch.settle();
+    for list in ["due", "of payer", "mine payer", "for maker", "offers"] {
+        assert!(batch.list(list, "").eq(each.list(list, "")), "{list}");
+    }
+}
