@@ -458,11 +458,13 @@ impl ListIds {
 }
 
 /// Only open rows use short proof codes. Archive entries, events and public
-/// views always carry the complete proof. Slots never change within a snapshot.
+/// views always carry the complete proof. A code stays fixed while any live row uses it.
 #[derive(Default)]
 struct OpenClaims {
     rows: Map<Claim>,
-    proofs: Whole<Vec<Name>>,
+    // Count coded rows only. Literal rows with identical proofs need no slot.
+    proofs: Whole<Vec<(Name, usize)>>,
+    vacant: u64,
     // Hints are local to one reader. A collision can only admit a literal early.
     recent: Vec<u64>,
     tags: Vec<u64>,
@@ -482,11 +484,13 @@ impl OpenClaims {
         debug_assert!(c.proof.len() > 1);
         // Rebuild the small lookup index lazily when reopening a snapshot.
         if self.tags.len() != self.proofs.len() {
-            self.tags = self.proofs.iter().map(|p| self.hash.hash_one(p)).collect();
+            self.tags = self.proofs.iter().map(|(p, _)| self.hash.hash_one(p)).collect();
+            self.vacant =
+                self.proofs.iter().enumerate().fold(0, |mask, (i, (_, count))| mask | (u64::from(*count == 0) << i));
         }
         let tag = self.hash.hash_one(&c.proof);
-        let slot = self.tags.iter().position(|&t| t == tag).unwrap_or(self.proofs.len());
-        if slot == Self::SLOTS {
+        let mut slot = self.tags.iter().position(|&t| t == tag).unwrap_or(self.proofs.len());
+        if slot == Self::SLOTS && self.vacant == 0 {
             return c;
         }
         if slot == self.proofs.len() {
@@ -498,21 +502,48 @@ impl OpenClaims {
                 self.recent.push(tag);
                 return c;
             }
-            self.proofs.push(c.proof);
-            self.tags.push(tag);
-        } else if self.proofs[slot] != c.proof {
+            if self.vacant == 0 {
+                self.proofs.push((c.proof, 0));
+                self.tags.push(tag);
+            } else {
+                slot = self.vacant.trailing_zeros() as usize;
+                assert_eq!(self.proofs[slot].1, 0);
+                self.proofs[slot].0 = c.proof;
+                self.tags[slot] = tag;
+            }
+        } else if self.proofs[slot].0 != c.proof {
             // A tag never establishes proof identity.
             return c;
         }
+        self.vacant &= !(1 << slot);
+        self.proofs[slot].1 += 1;
         c.proof = name!("{}", char::from(b'!' + slot as u8));
         c
     }
 
-    fn lookup(&self, proof: &str) -> Option<&Name> {
+    fn code(proof: &str) -> Option<usize> {
         match proof.as_bytes() {
-            [code] => Some(&self.proofs[usize::from(*code - b'!')]),
+            [code] => Some(usize::from(*code - b'!')),
             _ => None,
         }
+    }
+
+    fn lookup(&self, proof: &str) -> Option<&Name> {
+        Some(&self.proofs[Self::code(proof)?].0)
+    }
+
+    // Only offered rows can carry proofs. Deadline batches remove only
+    // manually claimed jobs, never coded offers.
+    fn release(&mut self, mut c: Claim) -> Claim {
+        if let Some(slot) = Self::code(&c.proof) {
+            let (proof, count) = &mut self.proofs[slot];
+            c.proof = proof.clone();
+            *count -= 1;
+            if *count == 0 {
+                self.vacant |= 1 << slot;
+            }
+        }
+        c
     }
 
     fn expand(&self, mut c: Claim) -> Claim {
@@ -2041,7 +2072,7 @@ impl Ledger {
         let next = claim.filter(|_| !is_over).map(|c| self.open.pack(c));
         let mut old = None;
         self.open.rows.update(id.clone(), |there| old = std::mem::replace(there, next));
-        let before = old.map(|c| self.open.expand(c));
+        let before = old.map(|c| self.open.release(c));
         if let Some(old) = before.as_ref().filter(|c| c.phase == Phase::Offered) {
             self.exact_offer_changed(old, false);
             self.offer_changed(&id, false);
@@ -3055,6 +3086,45 @@ fn recurring_proofs_enter_after_unique_orders_and_never_alias() {
     open.tags.clear();
     assert_eq!(open.pack(claim(4096)), first);
     assert_eq!(open.expand(first), claim(4096));
+}
+
+#[test]
+fn proof_codes_stay_live_until_the_last_coded_order_leaves() {
+    use lines::Document;
+    let mut l = Ledger::default();
+    let proof = |i: u8| format!("sha256-{}", check::hash(&[i]));
+    l.add(0, "deposit p 100000").unwrap();
+    for i in 0..64 {
+        for j in 0..3 {
+            l.add(0, &format!("offer old{i}.{j} p 20 {}", proof(i))).unwrap();
+        }
+    }
+    l.settle();
+    drop(l.parts());
+    assert_eq!(l.open.proofs.len(), 64);
+    for i in [0, 63] {
+        let old = proof(i);
+        let new = proof(i + 64);
+        l.add(0, &format!("cancel old{i}.1 p")).unwrap();
+        assert_eq!(l.open.vacant, 0);
+        l.add(0, &format!("offer early{i} p 20 {new}")).unwrap();
+        assert_eq!(l.active_claim(&format!("old{i}.2")).unwrap().proof, old);
+        l.add(0, &format!("prove old{i}.2 m {i:02x}")).unwrap();
+        assert_eq!(l.open.vacant, 1u64 << i);
+        l.open.tags.clear();
+        l.open.vacant = 0;
+        for j in 0..2 {
+            l.add(0, &format!("offer new{i}.{j} p 20 {new}")).unwrap();
+        }
+        assert_eq!(l.open.vacant, 0);
+        assert_eq!(l.open.rows.get(&format!("new{i}.1")).unwrap().proof.len(), 1);
+        assert_eq!(l.active_claim(&format!("new{i}.1")).unwrap().proof, new);
+        for j in 0..3 {
+            assert_eq!(l.find(&format!("old{i}.{j}")).unwrap().proof, old);
+        }
+        l.add(0, &format!("reuse old{i}.0 m old{i}.2")).unwrap();
+        assert_eq!(l.open.vacant, 0);
+    }
 }
 
 #[test]
