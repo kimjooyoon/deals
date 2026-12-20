@@ -2124,3 +2124,41 @@ fn grouped_proofs_follow_shared_ids_and_new_outliers() {
     }
     assert_eq!(grouped, ranked);
 }
+
+#[test]
+fn multi_project_settlement_keeps_interleaved_survivors() {
+    let mut batch = ledger();
+    let mut plain = ledger();
+    for l in [&mut batch, &mut plain] {
+        l.add(0, "deposit p 1000000").unwrap();
+        l.add(0, "deposit m 1000000").unwrap();
+    }
+    for i in 0..1024 {
+        let id = format!("project-{:03}-공동주문-{i:04}", i % 64);
+        for line in [format!("offer {id} p 10 m"), format!("claim {id} m")] {
+            batch.add(0, &line).unwrap();
+            add(&mut plain, &line).unwrap();
+        }
+    }
+    batch.settle();
+    drop(batch.parts());
+    drop(plain.parts());
+    for i in 0..64 {
+        for id in [format!("project-{i:03}-공동주문-keep"), format!("project-{i:03}-힣")] {
+            let line = format!("offer {id} p 10");
+            add(&mut batch, &line).unwrap();
+            add(&mut plain, &line).unwrap();
+        }
+    }
+    for _ in 0..WINDOW {
+        add(&mut batch, "day").unwrap();
+        add(&mut plain, "day").unwrap();
+    }
+    assert_eq!(batch.list("offers", "").count(), 128);
+    assert_eq!(batch.list("due", "").count(), 0);
+    for list in ["of p", "mine p", "offers", "work"] {
+        assert!(batch.list(list, "").eq(plain.list(list, "")));
+    }
+    assert_eq!(all(batch.places()), all(plain.places()));
+    assert_eq!(ask(&batch, "audit", ""), ask(&plain, "audit", ""));
+}

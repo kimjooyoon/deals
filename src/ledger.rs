@@ -274,36 +274,61 @@ impl Ledger {
     }
 }
 
-// The final field of every secondary key is the ID. Keep a shared
-// prefix once per snapshot. Three ordered tags preserve lexical order
-// even for unrelated IDs inserted between rebuilds.
+// The last field of every secondary key is the ID. Odd tags identify
+// sorted disjoint prefixes. Even tags keep all other IDs in the gaps,
+// including names that arrive after the snapshot was built.
 #[derive(Default, Serialize, Deserialize)]
-struct IdPrefix(Name);
+struct IdPrefixes(Vec<Name>);
 
-impl IdPrefix {
+impl IdPrefixes {
     fn choose(open: &Map<Claim>) -> Self {
+        const MIN: usize = 16;
         let prefix = open.common_prefix();
-        if prefix.len() >= 16 { Self(prefix.into()) } else { Self::default() }
+        if prefix.len() >= MIN {
+            return Self(vec![prefix.into()]);
+        }
+        // Four hits out of 1024 bound the dictionary to 256 prefixes. Only
+        // compression depends on the sample, never lookup correctness.
+        let keys = open.sample_keys(1024);
+        let mut prefixes = Vec::new();
+        for group in keys.chunk_by(|a, b| a.as_bytes().get(..MIN) == b.as_bytes().get(..MIN)) {
+            if group.len() < 4 || group[0].len() < MIN {
+                continue;
+            }
+            let first = group[0];
+            let len = first.bytes().zip(group.last().unwrap().bytes()).take_while(|(a, b)| a == b).count();
+            let len = first.floor_char_boundary(len);
+            if len >= MIN {
+                prefixes.push(first[..len].into());
+            }
+        }
+        Self(prefixes)
     }
 
     fn encode(&self, id: &str) -> Option<Name> {
         if self.0.is_empty() {
             return None;
         }
-        Some(if let Some(rest) = id.strip_prefix(self.0.as_str()) {
-            name!("1{rest}")
-        } else if id < self.0.as_str() {
-            name!("0{id}")
+        let n = self.0.partition_point(|p| p.as_str() <= id);
+        let gap = '!' as u32 + 2 * n as u32;
+        let (tag, rest) = if n > 0
+            && let Some(rest) = id.strip_prefix(self.0[n - 1].as_str())
+        {
+            (gap - 1, rest)
         } else {
-            name!("2{id}")
-        })
+            (gap, id)
+        };
+        Some(name!("{}{rest}", char::from_u32(tag).unwrap()))
     }
 
     fn decode<'a>(&self, id: &'a str) -> std::borrow::Cow<'a, str> {
         if self.0.is_empty() {
             return id.into();
         }
-        if let Some(rest) = id.strip_prefix('1') { format!("{}{rest}", self.0).into() } else { id[1..].into() }
+        let mut chars = id.chars();
+        let tag = chars.next().unwrap() as usize - '!' as usize;
+        let rest = chars.as_str();
+        if tag % 2 == 1 { format!("{}{rest}", self.0[tag / 2]).into() } else { rest.into() }
     }
 
     fn seek(&self, key: &mut String) {
@@ -337,7 +362,7 @@ pub struct Ledger {
     open: Map<Claim>,
     /// In which lists those are, see [`Claim::lists`], and when they are due.
     lists: Map<()>,
-    ids: Whole<IdPrefix>,
+    ids: Whole<IdPrefixes>,
     /// The claims that changed since the lists were right, with the places in them that they had then. Most claims are
     /// over before anybody asks for a list.
     changed: HashMap<Name, Vec<Name>>,
@@ -1216,7 +1241,7 @@ impl lines::Document for Ledger {
     fn settle(&mut self) {
         self.prepare_lists();
         if std::mem::take(&mut self.rebuild) {
-            *self.ids = IdPrefix::choose(&self.open);
+            *self.ids = IdPrefixes::choose(&self.open);
             // An unassigned offer appears under its payer, deadline, price and kind.
             self.lists = Map::build_set(self.open.prefix_len("", usize::MAX) * 4, |add| {
                 for (id, claim) in self.open.from("") {
@@ -2013,7 +2038,7 @@ fn shared_ids_keep_cursors_when_unrelated_names_arrive() {
         plain.settle();
     }
     packed.settle();
-    assert_eq!(packed.ids.0, prefix);
+    assert_eq!(packed.ids.0, [prefix]);
     assert!(plain.ids.0.is_empty());
     drop(packed.parts());
     for line in [
@@ -2042,4 +2067,44 @@ fn shared_ids_keep_cursors_when_unrelated_names_arrive() {
             assert!(packed.list(list, from).take(3).eq(plain.list(list, from).take(3)), "{list} {from}");
         }
     }
+}
+
+#[test]
+fn ordered_tags_round_trip_all_groups_and_gaps_including_multibyte_tags() {
+    let mut open = Map::default();
+    let mut names = vec![String::new(), "a".to_string(), "힣".to_string()];
+    for i in 0..256 {
+        let p = format!("market-{i:03}-거래대상-");
+        for suffix in ["a", "b", "가", "각"] {
+            let id = format!("{p}{suffix}");
+            open.insert(id.clone().into(), Claim::default());
+            names.push(id);
+        }
+        names.extend([format!("market-{i:03}"), format!("market-{i:03}-힣"), p]);
+    }
+    names.sort();
+    for _ in 0..2 {
+        let ids = IdPrefixes::choose(&open);
+        assert_eq!(ids.0.len(), 256);
+        let encoded = names.iter().map(|id| ids.encode(id).unwrap()).collect::<Vec<_>>();
+        assert!(encoded.windows(2).all(|w| w[0] < w[1]));
+        for (key, name) in encoded.iter().zip(&names) {
+            assert!(!key.contains(' '));
+            assert_eq!(ids.decode(key), name.as_str());
+        }
+        open.parts();
+    }
+}
+
+#[test]
+fn a_single_outlier_cannot_break_order_or_hide_a_shared_group() {
+    let mut open = Map::default();
+    for i in 0..4096 {
+        open.insert(name!("project-공동주문-{i:04}"), Claim::default());
+    }
+    open.insert("a".into(), Claim::default());
+    let ids = IdPrefixes::choose(&open);
+    assert_eq!(ids.0, ["project-공동주문-"]);
+    assert!(ids.encode("project-공동주문-1234").unwrap().len() < 8);
+    assert_eq!(ids.decode(&ids.encode("다른주문").unwrap()), "다른주문");
 }
