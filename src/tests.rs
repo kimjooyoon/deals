@@ -2347,3 +2347,29 @@ fn interleaved_deadlines_survive_two_bulk_days_during_replay() {
         assert!(batch.list(list, "").eq(each.list(list, "")), "{list}");
     }
 }
+
+#[test]
+fn watch_counts_survive_switching_between_positions_and_totals() {
+    let mut l = run("deposit ann 1000\ndeposit bob 1000\noffer r-a ann 10 bob\npay ann bob 5 r-old");
+    let ids = ["a", "b", "a", "old", "b", "b"];
+    let (initial, counts) = l.watch_phase_counts("r-", &ids, "first");
+    assert_eq!(json!(counts), json!({"missing":3,"offered":2,"given":1}));
+    for line in ["offer r-b ann 10", "claim r-b bob", "claim r-a bob", "dispute r-b dan", "clear r-b carl"] {
+        add(&mut l, line).unwrap();
+    }
+    assert!(l.phase_counts("wrong", "second").is_none());
+    let (next, counts) = l.phase_counts(&initial, "second").unwrap();
+    assert_eq!(json!(counts), json!({"open":5,"given":1}));
+    assert!(l.phase_changes(&initial, "second").is_none());
+    assert_eq!(l.phase_counts(&next, "second").unwrap(), (next.clone(), counts));
+    add(&mut l, "accept r-a ann").unwrap();
+    let (third, changes) = l.phase_changes(&next, "third").unwrap();
+    assert_eq!(json!(changes), json!({"paid":[0,2]}));
+    assert_eq!(json!(l.phase_counts(&third, "third").unwrap().1), json!({"open":3,"paid":2,"given":1}));
+    for _ in 0..WINDOW {
+        add(&mut l, "day").unwrap();
+    }
+    let (last, counts) = l.phase_counts(&third, "last").unwrap();
+    assert_eq!(json!(counts), json!({"paid":5,"given":1}));
+    assert!(l.phase_changes(&last, "last").unwrap().1.is_empty());
+}

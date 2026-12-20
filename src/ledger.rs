@@ -155,6 +155,7 @@ impl Purchases {
 
 /// One transient subscription. Neither the IDs nor the cursor enter snapshots.
 struct PhaseWatch {
+    counts: BTreeMap<&'static str, usize>,
     token: String,
     prefix: String,
     names: String,
@@ -217,6 +218,33 @@ impl Ledger {
         ids: &[&str],
         revision: &str,
     ) -> (String, Vec<Option<&'static str>>) {
+        let mut phases = Vec::with_capacity(ids.len());
+        let watch = self.start_watch(prefix, ids, revision, Some(&mut phases));
+        let token = watch.token.clone();
+        *self.watch.lock().unwrap() = Some(watch);
+        (token, phases)
+    }
+
+    /// Count every input position, including repeated IDs and missing claims.
+    pub fn watch_phase_counts(
+        &self,
+        prefix: &str,
+        ids: &[&str],
+        revision: &str,
+    ) -> (String, BTreeMap<&'static str, usize>) {
+        let watch = self.start_watch(prefix, ids, revision, None);
+        let result = (watch.token.clone(), watch.counts.clone());
+        *self.watch.lock().unwrap() = Some(watch);
+        result
+    }
+
+    fn start_watch(
+        &self,
+        prefix: &str,
+        ids: &[&str],
+        revision: &str,
+        mut phases: Option<&mut Vec<Option<&'static str>>>,
+    ) -> Box<PhaseWatch> {
         let mut buffer = prefix.to_owned();
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
@@ -226,7 +254,7 @@ impl Ledger {
         let index = RandomState::new();
         let count = ids.len().div_ceil(4).max(1);
         let mut buckets = vec![0usize; count + 1];
-        let mut phases = Vec::with_capacity(ids.len());
+        let mut counts = BTreeMap::new();
         for run in ids.chunk_by(|a, b| a == b) {
             let id = run[0];
             let full = if prefix.is_empty() {
@@ -246,6 +274,10 @@ impl Ledger {
                 0
             };
             let label = last.map(|(phase, doubt)| phase.label(doubt));
+            *counts.entry(label.unwrap_or("missing")).or_default() += run.len();
+            if let Some(out) = &mut phases {
+                out.extend(std::iter::repeat_n(label, run.len()));
+            }
             for _ in run {
                 hash.update((full.len() as u64).to_le_bytes());
                 hash.update(full);
@@ -253,7 +285,6 @@ impl Ledger {
                     names.push_str(id);
                 }
                 slots.push(WatchSlot { tag, end: names.len(), last, next: None });
-                phases.push(label);
             }
         }
         // Convert counts to end offsets, then fill backwards to leave start offsets.
@@ -273,17 +304,17 @@ impl Ledger {
             order[range[0]..range[1]].sort_unstable_by_key(|&i| (slots[i].tag, ids[i]));
         }
         let token = lines::to_hex(&hash.finalize());
-        *self.watch.lock().unwrap() = Some(Box::new(PhaseWatch {
+        Box::new(PhaseWatch {
+            counts,
             prefix: prefix.to_owned(),
-            token: token.clone(),
+            token,
             names,
             slots,
             order,
             hash: index,
             buckets,
             pending: Vec::new(),
-        }));
-        (token, phases)
+        })
     }
 
     /// Consume net changes only when the caller still has the matching baseline.
@@ -291,29 +322,51 @@ impl Ledger {
         let mut guard = self.watch.lock().unwrap();
         let watch = guard.as_mut().filter(|watch| watch.token == token)?;
         let mut changes = BTreeMap::<_, Vec<_>>::new();
-        for start in std::mem::take(&mut watch.pending) {
-            let first = watch.order[start];
-            let slot = &mut watch.slots[first];
-            let (phase, doubt) = slot.next.take().unwrap();
-            let label = phase.label(doubt);
-            if slot.last.is_some_and(|(old, flag)| old.label(flag) == label) {
-                continue;
-            }
-            slot.last = Some((phase, doubt));
-            let positions = changes.entry(label).or_default();
-            let id = watch.id(first);
-            let tag = watch.slots[first].tag;
-            positions.extend(
-                watch.order[start..].iter().copied().take_while(|&i| watch.slots[i].tag == tag && watch.id(i) == id),
-            );
-        }
+        watch.advance(revision, |label, positions| changes.entry(label).or_default().extend_from_slice(positions));
         for positions in changes.values_mut() {
             positions.sort_unstable();
         }
-        if !changes.is_empty() {
-            watch.token = check::hash(format!("{token}:{revision}").as_bytes());
-        }
         Some((watch.token.clone(), changes))
+    }
+
+    /// Consume the same net changes without allocating or sorting position lists.
+    pub fn phase_counts(&self, token: &str, revision: &str) -> Option<(String, BTreeMap<&'static str, usize>)> {
+        let mut guard = self.watch.lock().unwrap();
+        let watch = guard.as_mut().filter(|watch| watch.token == token)?;
+        watch.advance(revision, |_, _| {});
+        Some((watch.token.clone(), watch.counts.clone()))
+    }
+}
+
+impl PhaseWatch {
+    fn advance(&mut self, revision: &str, mut emit: impl FnMut(&'static str, &[usize])) {
+        let mut changed = false;
+        for start in std::mem::take(&mut self.pending) {
+            let first = self.order[start];
+            let slot = &mut self.slots[first];
+            let (phase, doubt) = slot.next.take().unwrap();
+            let label = phase.label(doubt);
+            let old = slot.last.map_or("missing", |(p, flag)| p.label(flag));
+            if old == label {
+                continue;
+            }
+            slot.last = Some((phase, doubt));
+            changed = true;
+            let tag = slot.tag;
+            let id = self.id(first);
+            let rest = &self.order[start..];
+            let n = rest.iter().take_while(|&&i| self.slots[i].tag == tag && self.id(i) == id).count();
+            emit(label, &rest[..n]);
+            let previous = self.counts.get_mut(old).unwrap();
+            *previous -= n;
+            if *previous == 0 {
+                self.counts.remove(old);
+            }
+            *self.counts.entry(label).or_default() += n;
+        }
+        if changed {
+            self.token = check::hash(format!("{}:{revision}", self.token).as_bytes());
+        }
     }
 }
 
