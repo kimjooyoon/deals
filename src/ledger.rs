@@ -446,7 +446,7 @@ impl ListIds {
         }
         // Partial cursors can stop before the ID, including inside a price.
         let fields = match key.split(' ').next().unwrap() {
-            "mine" | "for" | "verify" | "in" => 3,
+            "m" | "f" | "v" | "in" => 3,
             _ => 2,
         };
         if let Some((i, _)) = key.match_indices(' ').nth(fields - 1) {
@@ -657,7 +657,7 @@ struct Skipped {
 impl Skipped {
     fn contains(&self, id: &str, c: &Claim) -> bool {
         c.phase == Phase::Offered && !c.proof.is_empty() && (c.by.is_empty() || c.by == self.who) && {
-            let key = name!("{} {id}", dear(c.amount));
+            let key = name!("{} {id}", price_key(c.amount));
             self.first <= key && key <= self.through
         }
     }
@@ -1255,22 +1255,86 @@ impl Ledger {
         self.positions("offers", from)
     }
 
+    /// Pack one page without allocating a cursor or a full name per order.
+    /// The next cursor includes the first omitted order, in public decimal form.
+    pub fn offer_page(&self, from: &str, limit: usize, max_bytes: usize) -> (String, Option<Name>) {
+        let mut ids = String::new();
+        for (i, key) in self.list_keys("offers", &packed_price(from)).enumerate() {
+            let (_, raw) = key.split_once(' ').unwrap();
+            let (prefix, rest) = self.ids.pieces(raw);
+            if i == limit || ids.len() + usize::from(i > 0) + prefix.len() + rest.len() > max_bytes {
+                return (ids, Some(price_cursor(key, raw, &self.ids.decode(raw))));
+            }
+            if i > 0 {
+                ids.push(' ');
+            }
+            ids.push_str(prefix);
+            ids.push_str(rest);
+        }
+        (ids, None)
+    }
+
     fn list_keys<'a>(&'a self, list: &str, from: &str) -> impl Iterator<Item = &'a str> + use<'a> {
         debug_assert!(
             list == "due" || (!self.rebuild && self.changed.is_empty()),
             "the lists are behind: settle first"
         );
-        let list = format!("{list} ");
+        let kind = list.split(' ').next().unwrap();
+        let tag = match kind {
+            "offers" => "o",
+            "work" => "w",
+            "proof" => "p",
+            "for" => "f",
+            "verify" => "v",
+            "mine" => "m",
+            "of" | "in" | "due" | "disputes" => kind,
+            _ => "unknown",
+        };
+        let list = format!("{tag}{} ", &list[kind.len()..]);
         let mut seek = format!("{list}{from}");
         self.ids.seek(&mut seek);
         self.lists.from(&seek).map_while(move |(key, ())| key.strip_prefix(&list)).fuse()
     }
 
     fn positions<'a>(&'a self, list: &str, from: &str) -> impl Iterator<Item = (Name, Name)> + use<'a> {
-        self.list_keys(list, from).filter_map(move |key| {
+        let owners = matches!(list, "mine" | "for" | "verify");
+        let owner = list.split_once(' ').filter(|(_, who)| !who.contains(' ')).map(|(kind, _)| kind);
+        let priced =
+            matches!(list, "offers" | "work" | "proof" | "for" | "verify") || matches!(owner, Some("for" | "verify"));
+        let mine = list == "mine" || owner == Some("mine");
+        // Unscoped lists include the owner before the rank in their public cursors.
+        let encode = |cursor: &str| -> Name {
+            if priced {
+                packed_price(cursor)
+            } else if let Some(rest) = cursor.strip_prefix(EARLY) {
+                name!("/{rest}")
+            } else if cursor < EARLY {
+                Name::default()
+            } else {
+                cursor.into()
+            }
+        };
+        let encoded = if owners {
+            from.split_once(' ').map(|(who, rest)| name!("{who} {}", encode(rest)))
+        } else {
+            (priced || mine).then(|| encode(from))
+        };
+        self.list_keys(list, encoded.as_deref().unwrap_or(from)).filter_map(move |key| {
             let raw = key.rsplit(' ').next()?;
             let id: Name = self.ids.decode(raw).into();
-            let place = if self.ids.plain() { key.into() } else { name!("{}{id}", &key[..key.len() - raw.len()]) };
+            let rank = if owners { key.split_once(' ')?.1 } else { key };
+            let mut place = if priced {
+                price_cursor(rank, raw, &id)
+            } else if mine && rank.starts_with('/') {
+                name!("{EARLY}{}{id}", &rank[1..rank.len() - raw.len()])
+            } else if self.ids.plain() {
+                rank.into()
+            } else {
+                name!("{}{id}", &rank[..rank.len() - raw.len()])
+            };
+            if owners {
+                place = name!("{}{place}", &key[..key.len() - rank.len()]);
+            }
             Some((place, id))
         })
     }
@@ -1295,13 +1359,13 @@ impl Ledger {
     /// For a full scan, group candidates by payer when most outstanding jobs are relevant.
     /// Inspect index keys only, stopping early on sparse markets. Otherwise use proof_candidates.
     pub fn payer_proofs<'a>(&'a self, who: &'a str) -> Option<impl Iterator<Item = Claim> + 'a> {
-        let assigned = format!("verify {who} ");
-        let count = |limit| self.lists.prefix_len("proof ", limit) + self.lists.prefix_len(&assigned, limit);
+        let assigned = format!("v {who} ");
+        let count = |limit| self.lists.prefix_len("p ", limit) + self.lists.prefix_len(&assigned, limit);
         // Avoid touching the payer index for a small candidate set, even on a large market.
         if count(128) < 128 {
             return None;
         }
-        let mine = || self.lists.from("mine ").take_while(|(k, ())| k.starts_with("mine "));
+        let mine = || self.lists.from("m ").take_while(|(k, ())| k.starts_with("m "));
         // A small payer map costs less than visiting claims in payer order. Sample only keys.
         let mut previous = "";
         let mut distinct = 0;
@@ -1317,7 +1381,7 @@ impl Ledger {
         }
         let n = count(usize::MAX);
         let max = n + n / 4;
-        if self.lists.prefix_len("mine ", max + 1) > max {
+        if self.lists.prefix_len("m ", max + 1) > max {
             return None;
         }
         Some(mine().filter_map(move |(key, ())| {
@@ -2174,22 +2238,26 @@ impl Claim {
         match self.phase {
             Phase::Offered => {
                 let day = self.since + if self.by.is_empty() { WINDOW } else { 1 };
-                add(format_args!("mine {} {day:010} {id}", self.payer));
-                let dear = dear(self.amount);
-                add(format_args!("offers {dear} {id}"));
+                if day < 100 {
+                    add(format_args!("m {} /{day:02} {id}", self.payer));
+                } else {
+                    add(format_args!("m {} {day:010} {id}", self.payer));
+                }
+                let dear = price_key(self.amount);
+                add(format_args!("o {dear} {id}"));
                 match (&*self.by, &*self.proof) {
-                    ("", "") => add(format_args!("work {dear} {id}")),
-                    ("", _) => add(format_args!("proof {dear} {id}")),
-                    (by, "") => add(format_args!("for {by} {dear} {id}")),
-                    (by, _) => add(format_args!("verify {by} {dear} {id}")),
+                    ("", "") => add(format_args!("w {dear} {id}")),
+                    ("", _) => add(format_args!("p {dear} {id}")),
+                    (by, "") => add(format_args!("f {by} {dear} {id}")),
+                    (by, _) => add(format_args!("v {by} {dear} {id}")),
                 }
             }
-            Phase::Open => add(format_args!("mine {} 0000000000 {id}", self.payer)),
+            Phase::Open => add(format_args!("m {} /00 {id}", self.payer)),
             Phase::Disputed => {
                 let due = Ledger::due(self);
                 add(format_args!("disputes {due:010} {id}"));
                 if self.disputed_by != self.payer {
-                    add(format_args!("mine {} 0000000000 {id}", self.payer));
+                    add(format_args!("m {} /00 {id}", self.payer));
                 }
                 for who in BTreeSet::from(self.people()) {
                     add(format_args!("in {who} {due:010} {id}"));
@@ -2211,6 +2279,39 @@ fn merge<T>(
         (_, Some(_)) => b.next(),
         _ => a.next(),
     })
+}
+
+// The first hundred days sort before all later decimal dates.
+const EARLY: &str = "00000000";
+const NINES: &str = "9999999999";
+
+// Write the complemented digits directly, omitting the leading nines.
+fn price_key(mut amount: u64) -> Name {
+    let mut bytes = [0; 11];
+    let mut i = NINES.len();
+    while amount != 0 {
+        bytes[i] = b'9' - (amount % 10) as u8;
+        amount /= 10;
+        i -= 1;
+    }
+    bytes[i] = b'A' + i as u8;
+    std::str::from_utf8(&bytes[i..]).unwrap().into()
+}
+
+fn price_cursor(key: &str, raw: &str, id: &str) -> Name {
+    let digits = (key.as_bytes()[0] - b'A') as usize;
+    name!("{}{}{id}", &NINES[..digits], &key[1..key.len() - raw.len()])
+}
+
+/// Replace the leading run of nines with its length. More nines sort
+/// later. A partial cursor can stop anywhere in the ten decimal digits.
+/// A larger non-digit after only nines is beyond every possible price.
+fn packed_price(cursor: &str) -> Name {
+    let n = cursor.bytes().take(NINES.len()).take_while(|&b| b == b'9').count();
+    if n < NINES.len() && cursor.as_bytes().get(n).is_some_and(|&b| b > b'9') {
+        return "Z".into();
+    }
+    name!("{}{}", char::from(b'A' + n as u8), &cursor[n..])
 }
 
 /// Sorts large amounts before small ones. (No amount is larger than 1000000000.)
@@ -3226,4 +3327,50 @@ fn exact_history_rejects_gaps_and_never_crosses_makers() {
     let before = l.exact_marker("m");
     l.add(0, "reuse new m src").unwrap();
     assert_eq!(l.exact_changes_since(&before).unwrap().collect::<Vec<_>>(), [ExactChange::Removed(38)]);
+}
+#[test]
+fn compact_ranks_keep_decimal_cursors_and_page_byte_limits() {
+    let mut ledger = Ledger::default();
+    let mut offers = Vec::new();
+    let mut mine = Vec::new();
+    let amounts =
+        [2, 9, 10, 11, 99, 100, 999, 1000, 10000, 100000, 1000000, 10000000, 100000000, 999999999, 1000000000];
+    for (i, amount) in amounts.into_iter().enumerate() {
+        for suffix in ["a", "aa", "한"] {
+            let id = name!("order-{i}-{suffix}");
+            let since = [0, 1, 92, 93, 99, 100, 999, 10000][i % 8];
+            let c = Claim { amount, payer: "p".into(), since, ..Claim::default() };
+            for key in c.lists(&id) {
+                ledger.lists.insert(key, ());
+            }
+            offers.push((name!("{:010} {id}", 9_999_999_999u64 - amount), id.clone()));
+            mine.push((name!("{:010} {id}", since + WINDOW), id));
+        }
+    }
+    let all = mine.iter().map(|(key, id)| (name!("p {key}"), id.clone())).collect();
+    for (list, mut rows) in [("offers", offers), ("mine p", mine), ("mine", all)] {
+        rows.sort();
+        let mut cursors = BTreeSet::new();
+        for (place, _) in &rows {
+            for (at, _) in place.char_indices() {
+                cursors.insert(place[..at].to_owned());
+            }
+            cursors.insert(place.to_string());
+            cursors.insert(format!("{place}\0"));
+        }
+        for cursor in ["9999999999", "9:", "9999x", "999999999:", "0", "00/", "00000000", "한"] {
+            cursors.insert(cursor.to_owned());
+        }
+        for from in cursors {
+            let start = rows.partition_point(|(place, _)| place.as_str() < from.as_str());
+            assert!(ledger.positions(list, &from).eq(rows[start..].iter().cloned()), "{list} {from:?}");
+        }
+    }
+    let rows: Vec<_> = ledger.offer_ids("").collect();
+    let size = rows[0].1.len() + 1 + rows[1].1.len();
+    for (limit, bytes, taken) in [(0, size, 0), (10, 0, 0), (10, size - 1, 1), (10, size, 2), (2, 1000, 2)] {
+        let (ids, next) = ledger.offer_page("", limit, bytes);
+        assert!(ids.split_ascii_whitespace().eq(rows[..taken].iter().map(|(_, id)| id.as_str())));
+        assert_eq!(next, Some(rows[taken].0.clone()));
+    }
 }
