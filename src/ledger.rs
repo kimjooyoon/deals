@@ -295,6 +295,7 @@ struct PhaseWatch {
     prefix: String,
     names: String,
     slots: Vec<WatchSlot>,
+    range: Option<Box<WatchRange>>,
     /// Original input positions by ID. Empty means the positions are already consecutive.
     order: Vec<usize>,
     width: usize,
@@ -305,8 +306,86 @@ struct PhaseWatch {
 struct WatchSlot {
     end: usize,
     through: usize,
+    state: WatchState,
+}
+
+#[derive(Clone, Copy)]
+struct WatchState {
     last: Option<(Phase, bool)>,
     next: Option<(Phase, bool)>,
+}
+
+const WATCH_PAGE: usize = 128;
+
+enum WatchPage {
+    Same(WatchState),
+    Mixed(Box<[WatchState; WATCH_PAGE]>),
+}
+
+// A validated decimal progression is its own ID-to-position index.
+// The original input still determines the token and repeat period.
+struct WatchRange {
+    stem: String,
+    digits: usize,
+    first: i64,
+    step: i64,
+    pages: Vec<WatchPage>,
+}
+
+impl WatchRange {
+    fn detect(ids: &[&str]) -> Option<Box<Self>> {
+        if ids.len() < WATCH_PAGE {
+            return None;
+        }
+        let stem = ids[0].trim_end_matches(|ch: char| ch.is_ascii_digit());
+        let digits = ids[0].len().min(ids.last()?.len()).checked_sub(stem.len())?;
+        let first = ids[0][stem.len()..].parse::<i64>().ok()?;
+        let step = ids[1].strip_prefix(stem)?.parse::<i64>().ok()?.checked_sub(first)?;
+        if step == 0 || digits == 0 {
+            return None;
+        }
+        let mut range = Self { stem: stem.into(), digits, first, step, pages: Vec::new() };
+        for (i, id) in ids.iter().enumerate() {
+            if range.position(id)? != i {
+                return None;
+            }
+        }
+        range.pages.reserve_exact(ids.len().div_ceil(WATCH_PAGE));
+        Some(Box::new(range))
+    }
+
+    fn position(&self, id: &str) -> Option<usize> {
+        let digits = id.strip_prefix(&self.stem)?;
+        // No signs, shortened padding, or alternate spellings of the same number.
+        if digits.len() < self.digits
+            || (digits.len() > self.digits && digits.starts_with('0'))
+            || !digits.as_bytes().first()?.is_ascii_digit()
+        {
+            return None;
+        }
+        let delta = digits.parse::<i64>().ok()? - self.first;
+        if delta % self.step != 0 {
+            return None;
+        }
+        usize::try_from(delta / self.step).ok()
+    }
+
+    fn push(&mut self, i: usize, state: WatchState) {
+        if i.is_multiple_of(WATCH_PAGE) {
+            self.pages.push(WatchPage::Same(state));
+        } else if !matches!(&self.pages[i / WATCH_PAGE], WatchPage::Same(s) if s.last == state.last) {
+            *self.at(i) = state;
+        }
+    }
+
+    fn at(&mut self, i: usize) -> &mut WatchState {
+        let page = &mut self.pages[i / WATCH_PAGE];
+        if let WatchPage::Same(state) = page {
+            *page = WatchPage::Mixed(Box::new([*state; WATCH_PAGE]));
+        }
+        let WatchPage::Mixed(rows) = page else { unreachable!() };
+        &mut rows[i % WATCH_PAGE]
+    }
 }
 
 fn watch_key(id: &str) -> (usize, &str) {
@@ -392,8 +471,13 @@ impl PhaseWatch {
 
     fn record(&mut self, id: &str, phase: Phase, doubted: bool) {
         let Some(id) = id.strip_prefix(&self.prefix) else { return };
-        let Some(i) = watch_index(id, self.slots.len(), |i| self.id(i)) else { return };
-        let slot = &mut self.slots[i];
+        let (i, slot) = if let Some(range) = &mut self.range {
+            let Some(i) = range.position(id).filter(|&i| i < self.width) else { return };
+            (i, range.at(i))
+        } else {
+            let Some(i) = watch_index(id, self.slots.len(), |i| self.id(i)) else { return };
+            (i, &mut self.slots[i].state)
+        };
         if slot.next.is_none() {
             self.pending.push(i);
         }
@@ -460,6 +544,76 @@ impl Ledger {
         Some(result)
     }
 
+    /// Watch prefix + zero-padded decimal numbers without expanding the ID list.
+    /// Emit one label per number in the first block only. Counts, token and
+    /// change positions cover every copy. Invalid ranges leave the watch intact.
+    pub fn watch_numbered_phases(
+        &self,
+        prefix: &str,
+        digits: usize,
+        numbers: std::iter::StepBy<std::ops::Range<u32>>,
+        revision: &str,
+        repeat: usize,
+        mut emit: impl FnMut(Option<&'static str>),
+    ) -> Option<(String, BTreeMap<&'static str, usize>)> {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write;
+        let width = numbers.len();
+        if width == 0 || repeat == 0 || repeat > 32768 / width || !(1..=9).contains(&digits) {
+            return None;
+        }
+        let mut values = numbers.clone();
+        let first = values.next()?;
+        let step = values.next().map_or(1, |n| n - first);
+        let last = numbers.clone().next_back()?;
+        if last > 999_999_999 || prefix.len() + digits.max(last.to_string().len()) > lines::events::LONG_NAME {
+            return None;
+        }
+        let mut range = WatchRange {
+            stem: String::new(),
+            digits,
+            first: first.into(),
+            step: step.into(),
+            pages: Vec::with_capacity(width.div_ceil(WATCH_PAGE)),
+        };
+        let mut hash = Sha256::new();
+        hash.update(revision);
+        let mut counts = BTreeMap::new();
+        let mut id = prefix.to_owned();
+        let mut read = self.claim_views();
+        let mut active = false;
+        for copy in 0..repeat {
+            for (i, n) in numbers.clone().enumerate() {
+                id.truncate(prefix.len());
+                write!(id, "{n:0digits$}").unwrap();
+                hash.update((id.len() as u64).to_le_bytes());
+                hash.update(id.as_bytes());
+                if copy == 0 {
+                    let last = read(&id).map(|c| (c.phase, c.is_doubted));
+                    let label = last.map(|(p, d)| p.label(d));
+                    *counts.entry(label.unwrap_or("missing")).or_default() += repeat;
+                    active |= last.is_none_or(|(p, _)| !p.is_over());
+                    range.push(i, WatchState { last, next: None });
+                    emit(label);
+                }
+            }
+        }
+        let token = lines::to_hex(&hash.finalize());
+        *self.watch.lock().unwrap() = Some(Box::new(PhaseWatch {
+            counts: counts.clone(),
+            token: token.clone(),
+            prefix: prefix.to_owned(),
+            names: String::new(),
+            slots: Vec::new(),
+            range: active.then(|| Box::new(range)),
+            order: Vec::new(),
+            width,
+            copies: repeat,
+            pending: Vec::new(),
+        }));
+        Some((token, counts))
+    }
+
     fn start_watch(
         &self,
         prefix: &str,
@@ -489,7 +643,9 @@ impl Ledger {
         let copies = ids.len().checked_div(width).unwrap_or(1) * repeat;
         let ids = &ids[..width];
         let mut read_claim = self.claim_views();
-        let mut order = watch_order(ids);
+        let mut range = WatchRange::detect(ids);
+        let mut active = false;
+        let mut order = if range.is_some() { Vec::new() } else { watch_order(ids) };
         if let Some(out) = &mut phases {
             out.resize(ids.len(), None);
         }
@@ -517,7 +673,12 @@ impl Ledger {
                     out[position(i)] = label;
                 }
             }
-            if last.is_none_or(|(phase, _)| !phase.is_over()) {
+            let state = WatchState { last, next: None };
+            let live = last.is_none_or(|(phase, _)| !phase.is_over());
+            if let Some(range) = &mut range {
+                active |= live;
+                range.push(read, state);
+            } else if live {
                 // Compact in place. Writes never reach unread positions.
                 if through != read {
                     if order.is_empty() {
@@ -527,7 +688,7 @@ impl Ledger {
                 }
                 through += end - read;
                 bytes += id.len();
-                slots.push(WatchSlot { end: bytes, through, last, next: None });
+                slots.push(WatchSlot { end: bytes, through, state });
             }
             read = end;
         }
@@ -546,6 +707,7 @@ impl Ledger {
         order.shrink_to_fit();
         let token = lines::to_hex(&hash.finalize());
         Box::new(PhaseWatch {
+            range: range.filter(|_| active),
             counts,
             prefix: prefix.to_owned(),
             token,
@@ -596,9 +758,15 @@ impl Ledger {
 impl PhaseWatch {
     fn advance(&mut self, revision: &str, mut emit: impl FnMut(&'static str, &[usize], std::ops::Range<usize>)) {
         let mut changed = false;
+        let dense = self.pending.len() >= self.width.div_ceil(8);
         for first in std::mem::take(&mut self.pending) {
-            let start = if first == 0 { 0 } else { self.slots[first - 1].through };
-            let slot = &mut self.slots[first];
+            let (range, slot) = if let Some(seq) = &mut self.range {
+                (first..first + 1, seq.at(first))
+            } else {
+                let start = if first == 0 { 0 } else { self.slots[first - 1].through };
+                let slot = &mut self.slots[first];
+                (start..slot.through, &mut slot.state)
+            };
             let (phase, doubt) = slot.next.take().unwrap();
             let label = phase.label(doubt);
             let old = slot.last.map_or("missing", |(p, flag)| p.label(flag));
@@ -607,14 +775,26 @@ impl PhaseWatch {
             }
             slot.last = Some((phase, doubt));
             changed = true;
-            let n = (slot.through - start) * self.copies;
-            emit(label, &self.order, start..slot.through);
+            let n = range.len() * self.copies;
+            emit(label, &self.order, range);
             let previous = self.counts.get_mut(old).unwrap();
             *previous -= n;
             if *previous == 0 {
                 self.counts.remove(old);
             }
             *self.counts.entry(label).or_default() += n;
+        }
+        // Reclaim uniform pages after a burst. Keep sparse polls proportional
+        // to their changes instead of rescanning the whole subscription.
+        if dense && let Some(range) = &mut self.range {
+            for (i, page) in range.pages.iter_mut().enumerate() {
+                if let WatchPage::Mixed(rows) = page {
+                    let len = (self.width - i * WATCH_PAGE).min(WATCH_PAGE);
+                    if rows[..len].iter().all(|state| state.last == rows[0].last) {
+                        *page = WatchPage::Same(rows[0]);
+                    }
+                }
+            }
         }
         if changed {
             self.token = check::hash(format!("{}:{revision}", self.token).as_bytes());
@@ -5031,5 +5211,151 @@ fn dense_payments_keep_later_deadlines_live_until_indexes_are_rebuilt() {
         assert_eq!(ledger.find("extra").unwrap().phase, Phase::Paid);
         assert_eq!(ledger.list("due", "").count(), 0);
         assert_eq!(ledger.list("of p", "").count(), left - usize::from(later));
+    }
+}
+
+#[test]
+fn watch_range_rejects_alternate_spellings_and_overflow() {
+    for reverse in [false, true] {
+        let mut keys: Vec<_> = (0..257).map(|i| format!("주문-{:03}", 901 + 3 * i)).collect();
+        if reverse {
+            keys.reverse();
+        }
+        let mut ids: Vec<_> = keys.iter().map(String::as_str).collect();
+        let range = WatchRange::detect(&ids).unwrap();
+        for (i, key) in ids.iter().enumerate() {
+            assert_eq!(range.position(key), Some(i));
+        }
+        for invalid in [
+            "주문-0901",
+            "주문-902",
+            "주문-+901",
+            "주문-1000x",
+            "주문--901",
+            "주문-９０１",
+            "주문-09001",
+            "주문-9223372036854775808",
+            "주문-",
+            "x901",
+        ] {
+            assert_eq!(range.position(invalid), None);
+        }
+        ids[255] = ids[12];
+        assert!(WatchRange::detect(&ids).is_none());
+    }
+    let large: Vec<_> = (0..128).map(|i| format!("k{}", i64::MAX - i)).collect();
+    let ids: Vec<_> = large.iter().map(String::as_str).collect();
+    let range = WatchRange::detect(&ids).unwrap();
+    assert_eq!(range.position(ids[127]), Some(127));
+    assert_eq!(range.position("k9223372036854775808"), None);
+}
+
+#[test]
+fn watch_range_matches_materialized_positions_and_releases_uniform_pages() {
+    use lines::Document;
+    let mut l = Ledger::default();
+    l.add(0, "deposit p 100000").unwrap();
+    let names: Vec<_> = (0..259).rev().map(|i| format!("{:03}", 700 + 3 * i)).collect();
+    let suffixes: Vec<_> = names.iter().map(String::as_str).collect();
+    let full: Vec<_> = names.iter().map(|s| format!("job-{s}")).collect();
+    let ids: Vec<_> = full.iter().map(String::as_str).collect();
+    let (token, labels) = l.watch_phases(&ids.repeat(3), "start");
+    let mut out = Vec::new();
+    let (again, counts) = l.watch_repeated_phases("job-", &suffixes, "start", 3, Some(&mut out)).unwrap();
+    assert_eq!((again, out), (token.clone(), labels));
+    assert_eq!(counts["missing"], 777);
+    let uniform = |l: &Ledger| {
+        let guard = l.watch.lock().unwrap();
+        let w = guard.as_ref().unwrap();
+        assert!(w.order.is_empty() && w.slots.is_empty() && w.names.is_empty());
+        w.range.as_ref().unwrap().pages.iter().filter(|page| matches!(page, WatchPage::Same(_))).count()
+    };
+    assert_eq!(uniform(&l), 3);
+    for id in ["job-0700", "job-701", "job-697", "job-1477", "other-700"] {
+        l.add(0, &format!("offer {id} p 10")).unwrap();
+    }
+    assert!(l.phase_changes(&token, "extra").unwrap().1.is_empty());
+    assert_eq!(uniform(&l), 3);
+    for i in [0, 127, 128, 258] {
+        l.add(0, &format!("offer {} p 10", ids[i])).unwrap();
+    }
+    assert!(l.phase_changes("wrong", "bad").is_none());
+    let (token, delta) = l.phase_changes(&token, "sparse").unwrap();
+    assert_eq!(delta["offered"], [0, 127, 128, 258, 259, 386, 387, 517, 518, 645, 646, 776]);
+    for (i, id) in ids.iter().enumerate() {
+        if ![0, 127, 128, 258].contains(&i) {
+            l.add(0, &format!("offer {id} p 10")).unwrap();
+        }
+    }
+    let (token, counts) = l.phase_counts(&token, "filled").unwrap();
+    assert_eq!(counts["offered"], 777);
+    assert_eq!(uniform(&l), 3);
+    for i in [128, 258, 0] {
+        l.add(0, &format!("cancel {} p", ids[i])).unwrap();
+    }
+    let (token, changes) = l.phase_changes(&token, "cancel").unwrap();
+    assert_eq!(changes["cancelled"], [0, 128, 258, 259, 387, 517, 518, 646, 776]);
+    let counts = l.phase_counts(&token, "final").unwrap().1;
+    assert_eq!((counts["cancelled"], counts["offered"]), (9, 768));
+}
+
+#[test]
+fn watch_range_handles_mixed_initial_states_and_skips_an_archived_block() {
+    use lines::Document;
+    let mut l = Ledger::default();
+    l.add(0, "deposit p 100000").unwrap();
+    let keys: Vec<_> = (0..300).map(|i| format!("j{i}")).collect();
+    let ids: Vec<_> = keys.iter().map(String::as_str).collect();
+    for (i, id) in ids.iter().enumerate() {
+        l.add(0, &format!("offer {id} p 10")).unwrap();
+        if i % 2 == 0 {
+            l.add(0, &format!("cancel {id} p")).unwrap();
+        }
+    }
+    let (token, phases) = l.watch_phases(&ids, "t");
+    for (i, label) in phases.into_iter().enumerate() {
+        assert_eq!(label, Some(if i % 2 == 0 { "cancelled" } else { "offered" }));
+    }
+    for id in ids.iter().skip(1).step_by(2) {
+        l.add(0, &format!("cancel {id} p")).unwrap();
+    }
+    assert_eq!(l.phase_changes(&token, "t2").unwrap().1["cancelled"], (1..300).step_by(2).collect::<Vec<_>>());
+    let (_, totals) = l.watch_phase_counts("", &ids, "t2");
+    assert_eq!(totals["cancelled"], 300);
+    assert!(l.watch.lock().unwrap().as_ref().unwrap().range.is_none());
+}
+
+#[test]
+fn numbered_phase_watch_matches_explicit_ids_and_preserves_cursor_on_invalid_input() {
+    use lines::Document;
+    let mut ledger = Ledger::default();
+    ledger.add(0, "deposit p 10000").unwrap();
+    for n in [97, 101, 513] {
+        ledger.add(0, &format!("offer 일-{n:02} p 10")).unwrap();
+    }
+    for (first, end, step, digits, repeat) in [(97, 641, 2, 2, 3), (97, 98, 999, 3, 2), (0, 32768, 1, 5, 1)] {
+        let numbers = (first..end).step_by(step);
+        let ids: Vec<_> = numbers.clone().map(|n| format!("일-{n:0digits$}")).collect();
+        let keys: Vec<_> = ids.iter().map(String::as_str).collect();
+        let (token, labels) = ledger.watch_phases(&keys.repeat(repeat), "start");
+        let mut out = Vec::new();
+        let (again, counts) =
+            ledger.watch_numbered_phases("일-", digits, numbers, "start", repeat, |label| out.push(label)).unwrap();
+        assert_eq!(again, token);
+        assert_eq!(out.repeat(repeat), labels);
+        assert_eq!(counts.values().sum::<usize>(), labels.len());
+        for (prefix, digits, range, copies) in [
+            ("", 1, 0..0, 1),
+            ("", 1, 0..32769, 1),
+            ("", 1, 0..2, 16385),
+            ("", 0, 0..1, 1),
+            ("", 9, 999999999..1000000001, 1),
+            ("a".repeat(499).as_str(), 1, 9..11, 1),
+        ] {
+            assert!(
+                ledger.watch_numbered_phases(prefix, digits, range.step_by(1), "bad", copies, |_| panic!()).is_none()
+            );
+        }
+        assert_eq!(ledger.phase_counts(&token, "start").unwrap().1, counts);
     }
 }
