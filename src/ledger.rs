@@ -278,19 +278,32 @@ impl Ledger {
 // sorted disjoint prefixes. Even tags keep all other IDs in the gaps,
 // including names that arrive after the snapshot was built.
 #[derive(Default, Serialize, Deserialize)]
-struct IdPrefixes(Vec<Name>);
+struct Dictionary {
+    prefixes: Vec<Name>,
+    retired: usize,
+}
 
-impl IdPrefixes {
-    fn choose(open: &Map<Claim>) -> Self {
+#[derive(Default)]
+struct ListIds {
+    dictionary: Whole<Dictionary>,
+    // The dictionary stays immutable until the next bulk rebuild. Entries
+    // never move when open claims are inserted, archived or repacked.
+    ranges: lines::Array<[u32; 2]>,
+    bytes: lines::Array<u8>,
+}
+
+impl ListIds {
+    fn choose(open: &Map<Claim>, count: usize) -> (Self, bool) {
+        let mut ids = Self::default();
         const MIN: usize = 16;
         let prefix = open.common_prefix();
         if prefix.len() >= MIN {
-            return Self(vec![prefix.into()]);
+            ids.dictionary.prefixes.push(prefix.into());
+            return (ids, false);
         }
         // Four hits out of 1024 bound the dictionary to 256 prefixes. Only
         // compression depends on the sample, never lookup correctness.
         let keys = open.sample_keys(1024);
-        let mut prefixes = Vec::new();
         for group in keys.chunk_by(|a, b| a.as_bytes().get(..MIN) == b.as_bytes().get(..MIN)) {
             if group.len() < 4 || group[0].len() < MIN {
                 continue;
@@ -299,20 +312,61 @@ impl IdPrefixes {
             let len = first.bytes().zip(group.last().unwrap().bytes()).take_while(|(a, b)| a == b).count();
             let len = first.floor_char_boundary(len);
             if len >= MIN {
-                prefixes.push(first[..len].into());
+                ids.dictionary.prefixes.push(first[..len].into());
             }
         }
-        Self(prefixes)
+        // Prefer shared prefixes. Long unrelated IDs would otherwise be
+        // repeated in every index. Four ordered digits hold 24 bits,
+        // including the gap bit. Offsets must also fit in 32 bits.
+        let ranks = ids.dictionary.prefixes.is_empty()
+            && (1024..1 << 23).contains(&count)
+            && count <= u32::MAX as usize / events::LONG_NAME
+            && keys.iter().map(|key| key.len()).sum::<usize>() >= 24 * keys.len();
+        if ranks {
+            ids.ranges = Vec::with_capacity(count).into();
+        }
+        (ids, ranks)
+    }
+
+    fn plain(&self) -> bool {
+        self.ranges.is_empty() && self.dictionary.prefixes.is_empty()
+    }
+
+    // Six bits per ASCII digit, excluding the space that separates fields.
+    // Odd codes point into the dictionary. An even code followed by the
+    // literal ID sorts new arrivals just before the next dictionary key.
+    fn code(rank: usize) -> Name {
+        let digits = [18, 12, 6, 0].map(|shift| b'!' + ((rank >> shift) & 63) as u8);
+        std::str::from_utf8(&digits).unwrap().into()
+    }
+
+    fn append(&mut self, id: &str) -> Name {
+        let start = self.bytes.len() as u32;
+        self.bytes.extend(id.as_bytes());
+        self.ranges.push([start, self.bytes.len() as u32]);
+        Self::code(2 * self.ranges.len() - 1)
+    }
+
+    fn key(&self, [start, end]: [u32; 2]) -> &[u8] {
+        self.bytes.slice(start as usize..end as usize)
     }
 
     fn encode(&self, id: &str) -> Option<Name> {
-        if self.0.is_empty() {
+        if !self.ranges.is_empty() {
+            let i = self.ranges.partition_point(|r| self.key(*r) < id.as_bytes());
+            return Some(if i < self.ranges.len() && self.key(self.ranges[i]) == id.as_bytes() {
+                Self::code(2 * i + 1)
+            } else {
+                name!("{}{id}", Self::code(2 * i))
+            });
+        }
+        if self.dictionary.prefixes.is_empty() {
             return None;
         }
-        let n = self.0.partition_point(|p| p.as_str() <= id);
+        let n = self.dictionary.prefixes.partition_point(|p| p.as_str() <= id);
         let gap = '!' as u32 + 2 * n as u32;
         let (tag, rest) = if n > 0
-            && let Some(rest) = id.strip_prefix(self.0[n - 1].as_str())
+            && let Some(rest) = id.strip_prefix(self.dictionary.prefixes[n - 1].as_str())
         {
             (gap - 1, rest)
         } else {
@@ -321,18 +375,26 @@ impl IdPrefixes {
         Some(name!("{}{rest}", char::from_u32(tag).unwrap()))
     }
 
-    fn decode<'a>(&self, id: &'a str) -> std::borrow::Cow<'a, str> {
-        if self.0.is_empty() {
+    fn decode<'a>(&'a self, id: &'a str) -> std::borrow::Cow<'a, str> {
+        if !self.ranges.is_empty() {
+            let rank = id.as_bytes()[..4].iter().fold(0usize, |n, &b| n * 64 + (b - b'!') as usize);
+            return if rank % 2 == 0 {
+                id[4..].into()
+            } else {
+                std::str::from_utf8(self.key(self.ranges[rank / 2])).unwrap().into()
+            };
+        }
+        if self.dictionary.prefixes.is_empty() {
             return id.into();
         }
         let mut chars = id.chars();
         let tag = chars.next().unwrap() as usize - '!' as usize;
         let rest = chars.as_str();
-        if tag % 2 == 1 { format!("{}{rest}", self.0[tag / 2]).into() } else { rest.into() }
+        if tag % 2 == 1 { format!("{}{rest}", self.dictionary.prefixes[tag / 2]).into() } else { rest.into() }
     }
 
     fn seek(&self, key: &mut String) {
-        if self.0.is_empty() {
+        if self.plain() {
             return;
         }
         // Partial cursors can stop before the ID, including inside a price.
@@ -362,7 +424,7 @@ pub struct Ledger {
     open: Map<Claim>,
     /// In which lists those are, see [`Claim::lists`], and when they are due.
     lists: Map<()>,
-    ids: Whole<IdPrefixes>,
+    ids: ListIds,
     /// The claims that changed since the lists were right, with the places in them that they had then. Most claims are
     /// over before anybody asks for a list.
     changed: HashMap<Name, Vec<Name>>,
@@ -757,7 +819,7 @@ impl Ledger {
             let raw = key.rsplit(' ').next()?;
             let id: Name = self.ids.decode(raw).into();
             let claim = self.open.get(&id)?;
-            let place = if self.ids.0.is_empty() {
+            let place = if self.ids.plain() {
                 key[start..].into()
             } else {
                 name!("{}{id}", &key[start..key.len() - raw.len()])
@@ -1216,7 +1278,9 @@ impl Ledger {
     // Check at packing and read boundaries, not on every event.
     fn prepare_lists(&mut self) {
         let n = self.changed.len();
-        if n >= 1024 && self.lists.prefix_len("of ", n + 1) <= n {
+        // Reclaim old ranks after at most half a dictionary of removals.
+        let recycle = !self.ids.ranges.is_empty() && self.ids.dictionary.retired >= self.ids.ranges.len().div_ceil(2);
+        if recycle || (n >= 1024 && self.lists.prefix_len("of ", n + 1) <= n) {
             self.changed = HashMap::new();
             self.rebuild = true;
         }
@@ -1241,11 +1305,13 @@ impl lines::Document for Ledger {
     fn settle(&mut self) {
         self.prepare_lists();
         if std::mem::take(&mut self.rebuild) {
-            *self.ids = IdPrefixes::choose(&self.open);
+            let count = self.open.prefix_len("", usize::MAX);
+            let (ids, ranks) = ListIds::choose(&self.open, count);
+            self.ids = ids;
             // An unassigned offer appears under its payer, deadline, price and kind.
-            self.lists = Map::build_set(self.open.prefix_len("", usize::MAX) * 4, |add| {
+            self.lists = Map::build_set(count * 4, |add| {
                 for (id, claim) in self.open.from("") {
-                    let short = self.ids.encode(id);
+                    let short = if ranks { Some(self.ids.append(id)) } else { self.ids.encode(id) };
                     let id = short.as_deref().unwrap_or(id);
                     if let Some(due) = claim.due(id) {
                         add(format_args!("{due}"));
@@ -1276,7 +1342,9 @@ impl lines::Document for Ledger {
         parts.extend(self.lost.parts());
         parts.extend(self.open.parts());
         parts.extend(self.lists.parts());
-        parts.push(&mut self.ids);
+        parts.push(&mut self.ids.dictionary);
+        parts.push(&mut self.ids.ranges);
+        parts.push(&mut self.ids.bytes);
         parts.push(&mut self.state);
         parts
     }
@@ -1348,6 +1416,7 @@ impl lines::Document for Ledger {
             // Each due claim occurs once. With no survivors all open indexes are empty.
             self.open = Map::default();
             self.lists = Map::default();
+            self.ids = ListIds::default();
         } else if already_removed {
             let paid: HashSet<&[u8]> = ended.iter().map(|(id, _)| id.as_bytes()).collect();
             let first = *paid.iter().min().unwrap();
@@ -1355,14 +1424,13 @@ impl lines::Document for Ledger {
             // The last field encodes the exact claim ID. IDs cannot contain spaces.
             let keep = |id: &[u8]| id < first || id > last || !paid.contains(id);
             self.open.retain_keys(keep);
+            if !self.ids.ranges.is_empty() {
+                self.ids.dictionary.retired += paid.len();
+            }
             let ids = &self.ids;
             self.lists.retain_keys(|key| {
                 let raw = key.rsplit(|b| *b == b' ').next().unwrap();
-                if ids.0.is_empty() {
-                    keep(raw)
-                } else {
-                    keep(ids.decode(std::str::from_utf8(raw).unwrap()).as_bytes())
-                }
+                if ids.plain() { keep(raw) } else { keep(ids.decode(std::str::from_utf8(raw).unwrap()).as_bytes()) }
             });
         }
         self.apply(change, archive);
@@ -1488,6 +1556,9 @@ impl Ledger {
         let has_lapsed = matches!(phase, Phase::Lapsed | Phase::Open)
             && claim.as_ref().is_some_and(|claim| claim.judged_by.is_empty());
         let is_over = phase.is_over();
+        if is_over && !self.ids.ranges.is_empty() {
+            self.ids.dictionary.retired += 1;
+        }
         let short = self.ids.encode(&id);
         let key = short.as_deref().unwrap_or(&id);
         let is_due = claim.as_ref().and_then(|claim| claim.due(key));
@@ -2038,8 +2109,8 @@ fn shared_ids_keep_cursors_when_unrelated_names_arrive() {
         plain.settle();
     }
     packed.settle();
-    assert_eq!(packed.ids.0, [prefix]);
-    assert!(plain.ids.0.is_empty());
+    assert_eq!(packed.ids.dictionary.prefixes.as_slice(), [prefix]);
+    assert!(plain.ids.plain());
     drop(packed.parts());
     for line in [
         "offer a p 10",
@@ -2084,8 +2155,8 @@ fn ordered_tags_round_trip_all_groups_and_gaps_including_multibyte_tags() {
     }
     names.sort();
     for _ in 0..2 {
-        let ids = IdPrefixes::choose(&open);
-        assert_eq!(ids.0.len(), 256);
+        let ids = ListIds::choose(&open, open.prefix_len("", usize::MAX)).0;
+        assert_eq!(ids.dictionary.prefixes.len(), 256);
         let encoded = names.iter().map(|id| ids.encode(id).unwrap()).collect::<Vec<_>>();
         assert!(encoded.windows(2).all(|w| w[0] < w[1]));
         for (key, name) in encoded.iter().zip(&names) {
@@ -2103,8 +2174,76 @@ fn a_single_outlier_cannot_break_order_or_hide_a_shared_group() {
         open.insert(name!("project-공동주문-{i:04}"), Claim::default());
     }
     open.insert("a".into(), Claim::default());
-    let ids = IdPrefixes::choose(&open);
-    assert_eq!(ids.0, ["project-공동주문-"]);
+    let ids = ListIds::choose(&open, open.prefix_len("", usize::MAX)).0;
+    assert_eq!(ids.dictionary.prefixes.as_slice(), ["project-공동주문-"]);
     assert!(ids.encode("project-공동주문-1234").unwrap().len() < 8);
     assert_eq!(ids.decode(&ids.encode("다른주문").unwrap()), "다른주문");
+}
+
+#[test]
+fn ordered_codes_preserve_dictionary_entries_gaps_and_cursors() {
+    let mut ids = ListIds::default();
+    let mut all = vec![String::new(), "a".into(), "힣".into()];
+    for i in 0..4097 {
+        let name = format!("job-{i:05}-한글");
+        assert_eq!(ids.append(&name).len(), 4);
+        all.extend([format!("job-{i:05}"), format!("{name}-b"), name]);
+    }
+    all.sort();
+    let mut previous = None;
+    for id in all {
+        let key = ids.encode(&id).unwrap();
+        assert!(!key.contains(' '));
+        assert!(previous.as_ref().is_none_or(|p| p < &key));
+        assert_eq!(ids.decode(&key), id);
+        let mut cursor = format!("of who {id}");
+        ids.seek(&mut cursor);
+        assert_eq!(cursor, format!("of who {key}"));
+        previous = Some(key);
+    }
+    let codes = [0, 1, 63, 64, 4095, 4096, 262143, 262144, (1 << 24) - 2, (1 << 24) - 1].map(ListIds::code);
+    assert!(codes.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(codes.iter().all(|code| code.len() == 4 && !code.contains(' ')));
+}
+
+#[test]
+fn unrelated_ids_reclaim_old_ranks_and_keep_new_names_after_repacking() {
+    use lines::Document;
+    let mut bulk = Ledger::default();
+    let mut reference = Ledger::default();
+    let id = |i: usize| format!("{i:05}-independent-market-item");
+    for l in [&mut bulk, &mut reference] {
+        l.add(0, "deposit p 1000000").unwrap();
+        l.add(0, "deposit m 1000000").unwrap();
+    }
+    for i in 0..1024 {
+        let event = format!("offer {} p 10", id(i * 2));
+        bulk.add(0, &event).unwrap();
+        reference.add(0, &event).unwrap();
+        reference.settle();
+    }
+    bulk.settle();
+    assert_eq!(bulk.ids.ranges.len(), 1024);
+    assert!(reference.ids.plain());
+    for i in 0..512 {
+        for event in [format!("cancel {} p", id(i * 2)), format!("offer {} p 10", id(i * 2 + 1))] {
+            bulk.add(0, &event).unwrap();
+            reference.add(0, &event).unwrap();
+            reference.settle();
+        }
+        if [0, 510, 511].contains(&i) {
+            drop(bulk.parts());
+            bulk.settle();
+            assert_eq!(bulk.ids.ranges.len(), 1024);
+            assert_eq!(bulk.ids.dictionary.retired, if i == 511 { 0 } else { i + 1 });
+            for list in ["of p", "mine p", "offers", "work"] {
+                assert!(bulk.list(list, "").eq(reference.list(list, "")));
+            }
+            for seek in [id(0), id(1), id(513), id(1024), id(2049)] {
+                assert!(bulk.list("of p", &seek).take(5).eq(reference.list("of p", &seek).take(5)));
+            }
+        }
+    }
+    assert_eq!(bulk.ids.encode(&id(1)).unwrap().len(), 4);
+    assert!(bulk.ids.encode(&id(0)).unwrap().len() > 4);
 }

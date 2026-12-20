@@ -2162,3 +2162,41 @@ fn multi_project_settlement_keeps_interleaved_survivors() {
     assert_eq!(all(batch.places()), all(plain.places()));
     assert_eq!(ask(&batch, "audit", ""), ask(&plain, "audit", ""));
 }
+
+#[test]
+fn ranked_deadlines_keep_survivors_and_release_all_paid_ids() {
+    for extra in [0, 1, 1100] {
+        let mut batch = ledger();
+        let mut plain = ledger();
+        for l in [&mut batch, &mut plain] {
+            l.add(0, "deposit p 1000000").unwrap();
+            l.add(0, "deposit m 1000000").unwrap();
+        }
+        for i in 0..1024 + extra {
+            let id = format!("{i:06}-payment-with-long-id");
+            let event = format!("offer {id} p 10 m");
+            batch.add(0, &event).unwrap();
+            add(&mut plain, &event).unwrap();
+            if i < 1024 {
+                let event = format!("claim {id} m");
+                batch.add(0, &event).unwrap();
+                add(&mut plain, &event).unwrap();
+            }
+        }
+        batch.settle();
+        drop(batch.parts());
+        for _ in 0..WINDOW {
+            add(&mut batch, "day").unwrap();
+            add(&mut plain, "day").unwrap();
+        }
+        for l in [&mut batch, &mut plain] {
+            add(l, "offer after p 10").unwrap();
+        }
+        assert_eq!(batch.list("offers", "").count(), extra + 1);
+        for name in ["of p", "due", "of m", "mine p", "for m", "offers", "work"] {
+            assert!(batch.list(name, "").eq(plain.list(name, "")), "{name} {extra}");
+        }
+        assert_eq!(all(batch.places()), all(plain.places()));
+        assert_eq!(ask(&batch, "audit", ""), ask(&plain, "audit", ""));
+    }
+}
