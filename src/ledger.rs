@@ -640,6 +640,7 @@ impl Ledger {
         let assigned = format!("verify {who}");
         let keys = |from: &str| merge(self.list_keys(&assigned, from), self.list_keys("proof", from), |a, b| a <= b);
         let mut candidates = keys("");
+        let mut claim = self.open.views(Claim::borrowed);
         let mut expanded = String::new();
         let mut through = None;
         while let Some(key) = candidates.next() {
@@ -669,7 +670,7 @@ impl Ledger {
                     continue;
                 }
             }
-            let Some(c) = self.open.view(id, Claim::borrowed).expect("same claim layout") else { continue };
+            let Some(c) = claim(id).expect("same claim layout") else { continue };
             scanned += 1;
             let upper = c.amount - fee(c.amount);
             if upper <= floor {
