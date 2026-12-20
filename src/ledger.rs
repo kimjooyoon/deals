@@ -624,7 +624,75 @@ struct WatchPages {
     high: Vec<[u64; 2]>,
 }
 
+/// Cursor for one numeric range. Reloading the document or replacing the range expires it.
+pub struct ClaimMarker(std::sync::Arc<()>);
+
+struct TrackedClaims {
+    marker: ClaimMarker,
+    range: WatchRange,
+    count: usize,
+    prior: BTreeMap<Name, Option<(Phase, Name)>>,
+}
+
+impl Ledger {
+    /// Track first edits since the last poll without retaining unchanged claims.
+    /// Independent of the phase watch. Only active or absent claims can change.
+    pub fn track_claims(
+        &self,
+        prefix: &str,
+        digits: usize,
+        numbers: std::iter::StepBy<std::ops::Range<u32>>,
+    ) -> Option<ClaimMarker> {
+        let count = numbers.len();
+        let range = WatchRange::numbered(prefix, digits, numbers)?;
+        let marker = ClaimMarker(std::sync::Arc::new(()));
+        *self.tracked.lock().unwrap() = Some(Box::new(TrackedClaims {
+            marker: ClaimMarker(marker.0.clone()),
+            range,
+            count,
+            prior: BTreeMap::new(),
+        }));
+        Some(marker)
+    }
+
+    /// Drain each edited ID's original phase and maker (None for a new ID).
+    /// A missing cursor or more than 64 distinct edits requires a fresh scan.
+    pub fn claim_changes(&self, marker: &mut ClaimMarker) -> Option<BTreeMap<Name, Option<(Phase, Name)>>> {
+        let mut slot = self.tracked.lock().unwrap();
+        let tracked = slot.as_mut()?;
+        std::sync::Arc::ptr_eq(&tracked.marker.0, &marker.0).then(|| std::mem::take(&mut tracked.prior))
+    }
+
+    fn track_edits<'a>(&mut self, ids: impl Iterator<Item = &'a Name>) {
+        let slot = self.tracked.get_mut().unwrap();
+        let Some(tracked) = slot else { return };
+        for id in ids {
+            if tracked.range.position(id).is_some_and(|i| i < tracked.count) && !tracked.prior.contains_key(id) {
+                if tracked.prior.len() == 64 {
+                    *slot = None;
+                    break;
+                }
+                let prior = self.open.view(id).map(|c| (c.phase, c.by.into()));
+                tracked.prior.insert(id.clone(), prior);
+            }
+        }
+    }
+}
+
 impl WatchRange {
+    fn numbered(prefix: &str, digits: usize, mut numbers: std::iter::StepBy<std::ops::Range<u32>>) -> Option<Self> {
+        let first = numbers.next()?;
+        let step = numbers.next().map_or(1, |n| n - first);
+        Some(Self {
+            stem: prefix.into(),
+            suffix: String::new(),
+            digits,
+            first: first.into(),
+            step: step.into(),
+            index: DecimalIndex::Direct,
+        })
+    }
+
     fn rank(&self, i: usize, inverse: &mut Vec<u16>) -> usize {
         let positions = match &self.index {
             DecimalIndex::Direct => return i,
@@ -949,17 +1017,7 @@ impl Ledger {
         emit: impl FnMut(Option<&'static str>),
     ) -> Option<(String, BTreeMap<&'static str, usize>)> {
         let width = numbers.len();
-        let mut values = numbers;
-        let first = values.next()?;
-        let step = values.next().map_or(1, |n| n - first);
-        let seq = WatchRange {
-            stem: String::new(),
-            suffix: String::new(),
-            digits,
-            first: first.into(),
-            step: step.into(),
-            index: DecimalIndex::Direct,
-        };
+        let seq = WatchRange::numbered("", digits, numbers)?;
         self.watch_decimal(prefix, seq, width, revision, repeat, emit)
     }
 
@@ -1892,6 +1950,7 @@ pub struct Ledger {
     exact_changes: VecDeque<ExactChange>,
     skipped: std::sync::Mutex<Option<Box<Skipped>>>,
     watch: std::sync::Mutex<Option<Box<PhaseWatch>>>,
+    tracked: std::sync::Mutex<Option<Box<TrackedClaims>>>,
     activity_watch: std::sync::Mutex<Option<Box<ActivityWatch>>>,
     offers_since: std::sync::Mutex<Option<Box<OfferWatch>>>,
     text: Option<Text>,
@@ -3721,6 +3780,8 @@ impl lines::Document for Ledger {
             Some((_, claim)) => claim.archive(|claim| self.over.prepare_next(claim))?,
             None => None,
         };
+        // Capture the old state before bulk settlement can remove open rows.
+        self.track_edits(change.claim.iter().map(|(id, _)| id).chain(ended.iter().map(|(id, _)| id)));
         self.audited.take();
         if change.expires_rewards {
             // Expiry can move funds before an offer leaves the open index.
@@ -4358,12 +4419,16 @@ fn deadlines_alone_allow_bulk_indexing_but_a_settled_payer_keeps_incremental_upd
         ledger.settle();
         assert_eq!(ledger.list("of alice", "").count(), 1025 + usize::from(settled));
         assert_eq!(ledger.list("of bob", "").count(), 1025);
+        let mut marker = ledger.track_claims("x", 1, (1020..1025).step_by(1)).unwrap();
         for _ in 0..WINDOW {
             ledger.add(0, "day").unwrap();
         }
         ledger.settle();
         assert_eq!(ledger.list("of alice", "").count(), usize::from(settled));
         assert_eq!(ledger.list("due", "").count(), 0);
+        let before = ledger.claim_changes(&mut marker).unwrap();
+        assert_eq!(before.len(), 5);
+        assert_eq!(before["x1023"], Some((Phase::Open, "bob".into())));
         assert_eq!(ledger.find("x1023").unwrap().phase, Phase::Paid);
     }
 }
@@ -6662,4 +6727,42 @@ fn peer_refresh_declines_an_open_offer_stream_without_consuming_watches() {
     reader.add(0, "offer job p 10").unwrap();
     assert_eq!(reader.phase_counts(&token, "new").unwrap().1["offered"], 1);
     assert!(reader.offer_changes(Some("old"), "new").unwrap().0.contains("job"));
+}
+
+#[test]
+fn tracked_edits_keep_the_first_state_and_expire_on_overflow_or_replacement() {
+    use lines::Document;
+    let mut l = Ledger::default();
+    for line in ["deposit p 10000", "deposit m 1000", "offer 가001 p 20 m"] {
+        l.add(0, line).unwrap();
+    }
+    let mut marker = l.track_claims("가", 3, (1..300).step_by(2)).unwrap();
+    for line in [
+        "claim 가001 m",
+        "accept 가001 p",
+        "offer 가003 p 10",
+        "claim 가003 m",
+        "offer 가1 p 10",
+        "offer 가0001 p 10",
+        "offer 가002 p 10",
+        "offer 가301 p 10",
+    ] {
+        l.add(0, line).unwrap();
+    }
+    let edits = l.claim_changes(&mut marker).unwrap();
+    assert_eq!(edits.len(), 2);
+    assert_eq!(edits["가001"], Some((Phase::Offered, "m".into())));
+    assert_eq!(edits["가003"], None);
+    assert!(l.claim_changes(&mut marker).unwrap().is_empty());
+    let mut next = l.track_claims("x", 3, (0..256).step_by(1)).unwrap();
+    assert!(l.claim_changes(&mut marker).is_none());
+    assert!(Ledger::default().claim_changes(&mut next).is_none());
+    for i in 0..64 {
+        l.add(0, &format!("offer x{i:03} p 10")).unwrap();
+    }
+    assert_eq!(l.claim_changes(&mut next).unwrap().len(), 64);
+    for i in 64..129 {
+        l.add(0, &format!("offer x{i:03} p 10")).unwrap();
+    }
+    assert!(l.claim_changes(&mut next).is_none());
 }
