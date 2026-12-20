@@ -59,9 +59,27 @@ fn show(purse: Purse) -> Value {
     }
 }
 
+impl Claim {
+    /// The public phase, including a dispute awaiting a second judge.
+    pub fn phase_name(&self) -> &'static str {
+        match self.phase {
+            Phase::Offered => "offered",
+            Phase::Cancelled => "cancelled",
+            Phase::Ignored => "ignored",
+            Phase::Open => "open",
+            Phase::Disputed if self.is_doubted => "doubted",
+            Phase::Disputed => "disputed",
+            Phase::Paid => "paid",
+            Phase::Refuted => "refuted",
+            Phase::Lapsed => "lapsed",
+            Phase::Given => "given",
+        }
+    }
+}
+
 fn show_claim(id: &str, claim: &Claim) -> Value {
     json!({
-        "claim": id, "by": claim.by, "payer": claim.payer, "phase": if claim.is_doubted && claim.phase == Phase::Disputed { "doubted".into() } else { format!("{:?}", claim.phase).to_lowercase() },
+        "claim": id, "by": claim.by, "payer": claim.payer, "phase": claim.phase_name(),
         "due_on_day": matches!(claim.phase, Phase::Open | Phase::Disputed).then(|| Ledger::due(claim)),
         "amount": (claim.phase == Phase::Given).then_some(claim.amount),
         "reward": show(claim.reward), "bond": show(claim.bond),
