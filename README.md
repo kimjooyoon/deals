@@ -26,4 +26,4 @@ clear report dave
 
 The rules are proved, the program is tested with random events: [src/tests.rs](src/tests.rs).
 
-Ask `deals FILE usage PAYER` for completed jobs, gross rewards before fees and the most recent payment day. It counts positive paid claims only. Named transfers, pending work and cancellations do not count. Inside one process, repeated queries reuse totals for up to 256 payers. The next query after eviction or restart rebuilds a total from the payer's history.
+Ask `deals FILE usage PAYER` for completed jobs, gross rewards before fees and the most recent payment day. It counts positive paid claims only. Named transfers, pending work and cancellations do not count. From the second archived record for a payer, snapshots keep a running total. A query reads at most one individual record after the ledger is up to date.

@@ -1259,7 +1259,7 @@ fn a_season_only_expires_new_grants_and_returns_the_earned_part_once() {
 }
 
 #[test]
-fn usage_follows_other_writers_eviction_and_replacement() {
+fn usage_follows_other_writers_many_payers_and_replacement() {
     let folder = std::env::temp_dir().join(format!("deals-usage-{}", std::process::id()));
     std::fs::create_dir(&folder).unwrap();
     let path = folder.join("market.deals");
@@ -1537,5 +1537,66 @@ fn rebuilding_lists_keeps_deadlines_live_before_and_after_a_snapshot() {
         }
         assert_eq!(batch.claims(), each.claims());
         assert_eq!(all(batch.places()), all(each.places()));
+    }
+}
+
+#[test]
+fn usage_survives_snapshot_boundaries_and_counts_only_final_rewards() {
+    let folder = std::env::temp_dir().join(format!("payer-snapshot-{}", std::process::id()));
+    std::fs::create_dir(&folder).unwrap();
+    let path = folder.join("market.deals");
+    let open =
+        || Store::<Ledger>::with_keys(path.to_str().unwrap(), folder.join("keys")).with_cache(folder.join("cache"));
+    let proof = sha(b"a");
+    let mut data = String::from("deposit bob 10000\ndeposit ann 1000000\npay ann bob 10 gift\n");
+    for i in 0..4200 {
+        data += &format!("offer j{i} ann 10 sha256-{proof}\nprove j{i} bob 61\n");
+    }
+    data += "offer pending ann 50\nclaim pending bob\noffer cancelled ann 50\ncancel cancelled ann\n";
+    data += "grant eve 30\noffer expired eve 30\nclaim expired bob\nseason\naccept expired eve\n";
+    std::fs::write(&path, &data).unwrap();
+    let verify = |day, jobs, gross, last| {
+        let mut reader = open();
+        let ledger = reader.read().unwrap();
+        assert_eq!(
+            ledger.usage("ann"),
+            json!({"payer":"ann","day":day,"paid_jobs":jobs,"gross_rewards":gross,"last_paid_day":last})
+        );
+        assert_eq!(ledger.usage("eve")["last_paid_day"], json!(null));
+        assert_eq!(ledger.usage("eve")["paid_jobs"], 0);
+        let paid = ledger.bought("ann").filter(|(_, c)| c.phase == Phase::Paid && c.amount > 0);
+        assert_eq!(paid.map(|(_, c)| c.amount).sum::<u64>(), gross);
+    };
+    verify(0, 4200, 42000, 0);
+    assert!(
+        std::fs::read_dir(folder.join("cache"))
+            .unwrap()
+            .flatten()
+            .any(|f| f.path().extension().is_some_and(|e| e == "lines"))
+    );
+    verify(0, 4200, 42000, 0);
+    open().add(&"day\n".repeat(WINDOW as usize)).unwrap();
+    verify(WINDOW, 4201, 42050, WINDOW);
+    std::fs::remove_dir_all(folder.join("cache")).unwrap();
+    verify(WINDOW, 4201, 42050, WINDOW);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn a_second_archive_entry_neither_loses_nor_repeats_the_first_payment() {
+    let proof = sha(b"a");
+    for second in ["pay ann bob 10 gift", "offer cancelme ann 10\ncancel cancelme ann", "withdraw ann 10 out"] {
+        let mut l = run(&format!("deposit ann 100\noffer first ann 10 sha256-{proof}\nprove first bob 61"));
+        drop(l.parts());
+        assert_eq!(l.usage("ann")["paid_jobs"], 1);
+        add(&mut l, "day").unwrap();
+        for line in second.lines() {
+            add(&mut l, line).unwrap();
+        }
+        drop(l.parts());
+        assert_eq!(l.usage("ann"), json!({"payer":"ann","day":1,"paid_jobs":1,"gross_rewards":10,"last_paid_day":0}));
+        add(&mut l, &format!("offer later ann 12 sha256-{proof}")).unwrap();
+        add(&mut l, "prove later bob 61").unwrap();
+        assert_eq!(l.usage("ann"), json!({"payer":"ann","day":1,"paid_jobs":2,"gross_rewards":22,"last_paid_day":1}));
     }
 }

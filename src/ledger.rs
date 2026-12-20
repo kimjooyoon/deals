@@ -6,7 +6,6 @@
 //! Every event only moves tokens from one place to another, so that none appear or vanish.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Mutex;
 
 use lines::events::{self, By, Event};
 use lines::{Log, Map, Name, Part, Signer, Text, Whole, name};
@@ -108,7 +107,7 @@ pub struct Claim {
     pub since: u64,
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 struct Purchases {
     jobs: u64,
     gross: u64,
@@ -144,8 +143,8 @@ pub struct Ledger {
     rebuild: bool,
     /// The claims that are over, by their payers, and by what their names start with.
     over: Log<Claim>,
-    /// Only for payers asked about in this process. Snapshots keep the original log alone.
-    purchases: Mutex<HashMap<Name, Purchases>>,
+    /// Totals for payers with at least two archived claims. A single record is its own summary.
+    purchases: Map<Purchases>,
 }
 
 /// What follows from the events.
@@ -374,22 +373,12 @@ impl Ledger {
         self.over.of(0, payer)
     }
 
-    /// Count positive, settled work. New payments advance a cached total at the same time as the archive.
+    /// Read at most one archived claim, even after restarting.
     pub fn usage(&self, payer: &str) -> lines::Value {
-        let cached = self.purchases.lock().unwrap().get(payer).copied();
-        let totals = cached.unwrap_or_else(|| {
+        let totals = self.purchases.get(payer).unwrap_or_else(|| {
             let mut totals = Purchases::default();
-            let mut claims = self.bought(payer).peekable();
-            if claims.peek().is_some() {
-                for (_, claim) in claims {
-                    totals.record(&claim);
-                }
-                let mut recent = self.purchases.lock().unwrap();
-                if recent.len() >= 256 {
-                    let victim = recent.keys().next().unwrap().clone();
-                    recent.remove(&victim);
-                }
-                recent.insert(payer.into(), totals);
+            if let Some((_, claim)) = self.bought(payer).next() {
+                totals.record(&claim);
             }
             totals
         });
@@ -770,6 +759,7 @@ impl lines::Document for Ledger {
     fn parts(&mut self) -> Vec<&mut dyn Part> {
         let mut parts = self.over.parts();
         parts.extend(self.people.parts());
+        parts.extend(self.purchases.parts());
         parts.extend(self.undecided.parts());
         parts.extend(self.lost.parts());
         parts.extend(self.open.parts());
@@ -849,12 +839,17 @@ impl Ledger {
             if is_over {
                 debug_assert_eq!((claim.reward, claim.bond, claim.stake), Default::default());
                 let groups = [&*claim.payer, first(&id), of_product.as_deref().unwrap_or_default()];
+                // Promote a payer on the second event, including a transfer or a cancellation.
+                self.purchases.update(claim.payer.clone(), |entry| {
+                    if let Some(totals) = entry {
+                        totals.record(&claim);
+                    } else if let Some((_, first)) = self.over.of(0, &claim.payer).next() {
+                        let totals = entry.get_or_insert_default();
+                        totals.record(&first);
+                        totals.record(&claim);
+                    }
+                });
                 self.over.commit(&id, groups, archive.expect("prepared before applying a finished claim"));
-                if phase == Phase::Paid
-                    && let Some(totals) = self.purchases.get_mut().unwrap().get_mut(&claim.payer)
-                {
-                    totals.record(&claim);
-                }
             }
             let of_maker = (phase == Phase::Refuted).then(|| claim.by.clone());
             for name in of_maker.into_iter().chain(of_product.filter(|_| failed)) {
