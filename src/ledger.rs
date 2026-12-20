@@ -540,9 +540,30 @@ impl ListIds {
             && keys.iter().map(|key| key.len()).sum::<usize>() >= 24 * keys.len();
         if ranks {
             ids.ranges = Vec::with_capacity(count).into();
-        } else if ids.dictionary.prefixes.is_empty() && count >= 16384 && prefix.len() >= 4 {
-            // At least three bytes saved per index key, after trying longer prefixes and ranks.
-            ids.dictionary.prefixes.push(prefix.into());
+        } else if ids.dictionary.prefixes.is_empty() && count >= 16384 {
+            // At most 512 disjoint groups. A missed group uses a literal gap
+            // code, so only split a short shared prefix with broad coverage.
+            for width in [prefix.len() + 3, prefix.len() + 2] {
+                if width < 4 {
+                    continue;
+                }
+                let mut hits = 0;
+                for group in keys.chunk_by(|a, b| a.get(..width) == b.get(..width)) {
+                    if group.len() >= 2
+                        && let Some(part) = group[0].get(..width)
+                    {
+                        ids.dictionary.prefixes.push(part.into());
+                        hits += group.len();
+                    }
+                }
+                if hits * 16 >= keys.len() * 15 {
+                    return (ids, false);
+                }
+                ids.dictionary.prefixes.clear();
+            }
+            if prefix.len() >= 4 {
+                ids.dictionary.prefixes.push(prefix.into());
+            }
         }
         (ids, ranks)
     }
@@ -583,6 +604,10 @@ impl ListIds {
             return None;
         }
         let n = self.dictionary.prefixes.partition_point(|p| p.as_str() <= id);
+        Some(self.encode_prefix(id, n))
+    }
+
+    fn encode_prefix(&self, id: &str, n: usize) -> Name {
         let gap = '!' as u32 + 2 * n as u32;
         let (tag, rest) = if n > 0
             && let Some(rest) = id.strip_prefix(self.dictionary.prefixes[n - 1].as_str())
@@ -591,7 +616,10 @@ impl ListIds {
         } else {
             (gap, id)
         };
-        Some(name!("{}{rest}", char::from_u32(tag).unwrap()))
+        let mut encoded = Name::default();
+        encoded.push(char::from_u32(tag).unwrap());
+        encoded.push_str(rest);
+        encoded
     }
 
     fn pieces<'a>(&'a self, id: &'a str) -> (&'a str, &'a str) {
@@ -2534,11 +2562,24 @@ impl lines::Document for Ledger {
             let count = self.open.rows.prefix_len("", usize::MAX);
             let (ids, ranks) = ListIds::choose(&self.open.rows, count);
             self.ids = ids;
-            // An unassigned offer appears under its payer, deadline, price and kind.
-            self.lists = Map::build_set(count * 4, |add| {
-                // Index membership only distinguishes empty and nonempty proofs.
+            // Assigned offers have a fifth key. Leave room for it and for
+            // later groups whose UTF-8 tags need a second byte.
+            let lists = if self.ids.dictionary.prefixes.len() > 1 { 5 } else { 4 };
+            self.lists = Map::build_set(count * lists, |add| {
+                // Both streams are sorted. Advance the prefix cursor once per group.
+                let mut n = 0;
                 for (id, OpenRow(claim)) in self.open.rows.from("") {
-                    let short = if ranks { Some(self.ids.append(id)) } else { self.ids.encode(id) };
+                    let short = if ranks {
+                        Some(self.ids.append(id))
+                    } else if self.ids.dictionary.prefixes.is_empty() {
+                        None
+                    } else {
+                        let prefixes = &self.ids.dictionary.prefixes;
+                        while n < prefixes.len() && prefixes[n].as_str() <= id {
+                            n += 1;
+                        }
+                        Some(self.ids.encode_prefix(id, n))
+                    };
                     let id = short.as_deref().unwrap_or(id);
                     if let Some(due) = claim.due(id) {
                         add(format_args!("{due}"));
@@ -3514,10 +3555,11 @@ fn short_shared_prefix_preserves_order_for_late_arrivals() {
     open.parts();
     let (ids, ranks) = ListIds::choose(&open, 16384);
     assert!(!ranks);
-    assert_eq!(ids.dictionary.prefixes.as_slice(), ["job-"]);
+    assert!((2..=512).contains(&ids.dictionary.prefixes.len()));
+    assert!(ids.dictionary.prefixes.iter().all(|p| p.starts_with("job-")));
     let names = ["job", "job-", "job-00000", "job-00000가", "job-16383", "job.", "주문"];
     let codes = names.map(|id| ids.encode(id).unwrap());
-    assert_eq!(codes[2].len(), 6);
+    assert!(codes[2].len() < 6);
     assert!(codes.windows(2).all(|pair| pair[0] < pair[1]));
     for (code, id) in codes.iter().zip(names) {
         assert_eq!(ids.decode(code), id);
@@ -4643,5 +4685,41 @@ fn live_offer_packing_preserves_borrowed_and_owned_claims_and_every_exception() 
             assert_eq!(rows.view("j", OpenRow::borrowed).unwrap().unwrap().0, claim.borrowed());
             rows.parts();
         }
+    }
+}
+
+#[test]
+fn short_order_groups_keep_public_pages_and_late_ids_in_order() {
+    use lines::Document;
+    let mut ledger = Ledger::default();
+    ledger.add(0, "deposit p 1000000").unwrap();
+    let mut names: Vec<_> = (0..32768).map(|i| format!("j{i:06}")).collect();
+    for id in &names {
+        ledger.add(0, &format!("offer {id} p 10")).unwrap();
+    }
+    ledger.settle();
+    assert!(ledger.ids.dictionary.prefixes.len() > 48);
+    drop(ledger.parts());
+    for id in ["a", "j", "j000", "j000999한", "j015500a", "j032767z", "j040000", "한글"] {
+        ledger.add(0, &format!("offer {id} p 10")).unwrap();
+        names.push(id.into());
+    }
+    ledger.add(0, "cancel j000999 p").unwrap();
+    names.retain(|s| s != "j000999");
+    names.sort();
+    ledger.settle();
+    for _ in 0..2 {
+        let mut cursor = None;
+        let mut found = Vec::new();
+        loop {
+            let (ids, next) = ledger.offer_page(cursor.as_deref().unwrap_or(""), 511, 65536);
+            found.extend(ids.split_ascii_whitespace().map(str::to_owned));
+            if next.is_none() {
+                break;
+            }
+            cursor = next;
+        }
+        assert_eq!(found, names);
+        drop(ledger.parts());
     }
 }
