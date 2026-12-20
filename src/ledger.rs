@@ -388,6 +388,7 @@ enum WatchPage {
     // Four pending entries fit alongside the saved page pointer without
     // increasing the size of the page table on 64-bit targets.
     Few { original: Box<WatchPage>, edits: [(u8, (Phase, bool)); 4], count: u8 },
+    UniformEdit(WatchState),
     Dirty(Box<[WatchState; WATCH_PAGE]>),
 }
 
@@ -461,7 +462,7 @@ impl WatchPage {
                 codes[word + 2] = (codes[word + 2] & !bit) | if code & 2 != 0 { bit } else { 0 };
             }
             Self::Mixed(rows) => rows[i] = state,
-            Self::Few { .. } | Self::Dirty(_) => unreachable!(),
+            Self::Few { .. } | Self::UniformEdit(_) | Self::Dirty(_) => unreachable!(),
         }
     }
 
@@ -480,6 +481,7 @@ impl WatchPage {
             }
             Self::Mixed(rows) => rows[i],
             Self::Few { original, .. } => original.get(i, high),
+            Self::UniformEdit(state) => state.last,
             Self::Dirty(rows) => rows[i].last,
         }
     }
@@ -487,6 +489,13 @@ impl WatchPage {
     fn record(&mut self, i: usize, phase: Phase, doubted: bool, high: Option<&[u64; 2]>) -> bool {
         let value = (phase, doubted);
         match self {
+            Self::UniformEdit(state) => {
+                if state.next != Some(value) {
+                    let mut rows = Box::new([*state; WATCH_PAGE]);
+                    rows[i].next = Some(value);
+                    *self = Self::Dirty(rows);
+                }
+            }
             Self::Dirty(rows) => rows[i].next = Some(value),
             Self::Few { original, edits, count } => {
                 let n = *count as usize;
@@ -930,6 +939,78 @@ impl PhaseWatch {
         };
         if let Some(i) = index {
             self.record_at(i, phase, doubted);
+        }
+    }
+
+    fn record_run(&mut self, id: &str, count: u16, phase: Phase, doubted: bool) {
+        use std::fmt::Write;
+        if count == 1 {
+            return self.record(id, phase, doubted);
+        }
+        let (stem, first) = numbered_tail(id).unwrap();
+        let digits = id.len() - stem.len();
+        if !stem.starts_with(&self.prefix) && !self.prefix.starts_with(stem) {
+            return;
+        }
+        if let Some(range) = &mut self.range
+            && let WatchKeys::Decimal(seq) = &range.keys
+            && matches!(seq.index, DecimalIndex::Direct)
+            && seq.step > 0
+            && seq.digits == digits
+            && seq.suffix.is_empty()
+            && stem.strip_prefix(&self.prefix) == Some(seq.stem.as_str())
+        {
+            let start = i64::from(first) - seq.first;
+            // Intersect the half-open ID interval with this watch's stride.
+            let bound = |delta: i64| (delta.max(0) as u64).div_ceil(seq.step as u64) as usize;
+            let mut i = bound(start);
+            let end = bound(start + i64::from(count)).min(range.len);
+            while i < end {
+                range.ensure_page(i, range.len, true);
+                let index = i / WATCH_PAGE;
+                let page = &mut range.pages[index - range.offset];
+                let limit = ((index + 1) * WATCH_PAGE).min(range.len);
+                if i.is_multiple_of(WATCH_PAGE)
+                    && limit <= end
+                    && let WatchPage::Same(last) = *page
+                {
+                    *page = WatchPage::UniformEdit(WatchState { last, next: Some((phase, doubted)) });
+                    self.pending.push(index);
+                    i = limit;
+                    continue;
+                }
+                while i < end.min(limit) {
+                    if page.record(i % WATCH_PAGE, phase, doubted, range.high.get(index)) {
+                        self.pending.push(index);
+                    }
+                    i += 1;
+                }
+            }
+            return;
+        }
+        // For short or irregular subscriptions scan the smaller side.
+        let width = self.range.as_ref().map_or(self.slots.len(), |r| r.len);
+        if width < usize::from(count) {
+            let mut key = self.prefix.clone();
+            let mut inverse = Vec::new();
+            for i in 0..width {
+                key.truncate(self.prefix.len());
+                self.append_id(&mut key, i, &mut inverse);
+                if key.len() == id.len()
+                    && let Some((prefix, n)) = numbered_tail(&key)
+                    && prefix == stem
+                    && (first..first + u32::from(count)).contains(&n)
+                {
+                    self.record_at(i, phase, doubted);
+                }
+            }
+            return;
+        }
+        let mut key = id.to_owned();
+        for n in first..first + u32::from(count) {
+            key.truncate(stem.len());
+            write!(key, "{n:0digits$}").unwrap();
+            self.record(&key, phase, doubted);
         }
     }
 
@@ -1432,6 +1513,7 @@ impl PhaseWatch {
         mut emit: impl FnMut(&'static str, WatchOrder<'_>, std::ops::Range<usize>, usize),
     ) {
         let mut changed = false;
+        let paged = self.range.is_some();
         let mut apply =
             |index: usize, mut range: std::ops::Range<usize>, slot: &mut WatchState, literal: Option<&WatchNames>| {
                 let Some((phase, doubt)) = slot.next.take() else { return };
@@ -1453,7 +1535,15 @@ impl PhaseWatch {
                     WatchOrder::Wide(&self.order)
                 };
                 let n = range.len() * self.copies;
-                emit(label, order, range, index);
+                // A decimal page has one distinct ID per position. Counts-only
+                // callers can discard this loop and update both totals once.
+                if paged && literal.is_none() && range.len() > 1 {
+                    for i in range {
+                        emit(label, WatchOrder::Wide(&[]), i..i + 1, i);
+                    }
+                } else {
+                    emit(label, order, range, index);
+                }
                 let previous = self.counts.get_mut(old).unwrap();
                 *previous -= n;
                 if *previous == 0 {
@@ -1490,6 +1580,11 @@ impl PhaseWatch {
                                 *page = WatchPage::Same(first);
                             }
                         }
+                        continue;
+                    }
+                    WatchPage::UniformEdit(mut state) => {
+                        apply(start, start..start + len, &mut state, None);
+                        *page = WatchPage::Same(state.last);
                         continue;
                     }
                     WatchPage::Dirty(rows) => rows,
@@ -2085,6 +2180,7 @@ struct WatchSessions {
     current: u8,
     others: BTreeMap<u8, Watches>,
     edits: Vec<(Name, WatchEdit)>,
+    events: usize,
     bytes: usize,
     unread: usize,
     phases: bool,
@@ -2094,18 +2190,29 @@ struct WatchSessions {
 
 #[derive(Clone, Copy)]
 enum WatchEdit {
-    Phase(Phase, bool),
+    Phase(Phase, bool, u16),
     Activity,
     Offer(bool),
+}
+
+// Only combine fixed-width decimal tails with exactly the same stem.
+// Nine digits keep both the parsed number and exclusive end within u32.
+fn numbered_tail(id: &str) -> Option<(&str, u32)> {
+    let stem = id.trim_end_matches(|c: char| c.is_ascii_digit());
+    let digits = &id[stem.len()..];
+    if !(1..=9).contains(&digits.len()) {
+        return None;
+    }
+    Some((stem, digits.parse().ok()?))
 }
 
 impl Watches {
     fn catch_up(&mut self, edits: &[(Name, WatchEdit)]) {
         for (id, edit) in &edits[self.cursor..] {
             match *edit {
-                WatchEdit::Phase(phase, doubted) => {
+                WatchEdit::Phase(phase, doubted, count) => {
                     if let Some(watch) = &mut self.phases {
-                        watch.record(id, phase, doubted);
+                        watch.record_run(id, count, phase, doubted);
                     }
                 }
                 WatchEdit::Activity => {
@@ -2161,10 +2268,27 @@ impl WatchSessions {
         if !needed || self.others.is_empty() {
             return;
         }
-        self.edits.push((Name::from(id), edit));
-        self.bytes += id.len();
+        // A newly parked cursor points past the old tail. Only extend a
+        // run when every parked set still has that tail to consume.
+        if self.unread == self.others.len()
+            && let WatchEdit::Phase(phase, doubt, _) = edit
+            && let Some((start, WatchEdit::Phase(p, d, count))) = self.edits.last_mut()
+            && *p == phase
+            && *d == doubt
+            && start.len() == id.len()
+            && let Some((a, first)) = numbered_tail(start)
+            && let Some((b, n)) = numbered_tail(id)
+            && a == b
+            && first + u32::from(*count) == n
+        {
+            *count += 1;
+        } else {
+            self.edits.push((Name::from(id), edit));
+            self.bytes += id.len();
+        }
+        self.events += 1;
         self.unread = self.others.len();
-        if self.edits.len() >= 8192 || self.bytes >= 256 * 1024 {
+        if self.events >= 32768 || self.edits.len() >= 8192 || self.bytes >= 256 * 1024 {
             self.flush();
         }
     }
@@ -2182,6 +2306,7 @@ impl WatchSessions {
             self.offers |= set.offers.is_some();
         }
         self.edits.clear();
+        self.events = 0;
         self.bytes = 0;
         self.unread = 0;
     }
@@ -2213,7 +2338,7 @@ impl Ledger {
         if let Some(watch) = self.watch.get_mut().unwrap() {
             watch.record(id, phase, doubted);
         }
-        self.sessions.get_mut().unwrap().push(id, WatchEdit::Phase(phase, doubted));
+        self.sessions.get_mut().unwrap().push(id, WatchEdit::Phase(phase, doubted, 1));
     }
 }
 
@@ -7020,5 +7145,119 @@ fn parked_edits_survive_both_journal_limits_and_continue_after_recycling() {
         let (next, edits) = l.phase_changes(&token, "after").unwrap();
         assert_eq!(edits["paid"], [1, 2]);
         assert!(l.phase_changes(&next, "again").unwrap().1.is_empty());
+    }
+}
+
+#[test]
+fn consecutive_phase_runs_keep_late_registrations_and_overwrites_independent() {
+    let mut l = Ledger::default();
+    let start = |l: &Ledger| l.watch_numbered_phases("가", 4, (0..385).step_by(1), "init", 2, |_| {}).unwrap().0;
+    let first = start(&l);
+    l.select_watches(1, false);
+    for i in 0..128 {
+        l.record_phase(&format!("가{i:04}"), Phase::Offered, false);
+    }
+    let second = start(&l);
+    l.select_watches(2, false);
+    for i in 128..385 {
+        l.record_phase(&format!("가{i:04}"), Phase::Offered, false);
+    }
+    assert_eq!(l.sessions.get_mut().unwrap().edits.len(), 2);
+    l.record_phase("가0200", Phase::Paid, false);
+    l.select_watches(0, false);
+    let delta = l.distinct_phase_delta(&first, "now", true).unwrap();
+    assert_eq!(delta.changes["paid"], [200]);
+    assert_eq!(delta.changes["offered"], (0..385).filter(|&n| n != 200).collect::<Vec<_>>());
+    assert_eq!(delta.counts.unwrap()["offered"], 768);
+    assert!(l.phase_changes(&delta.watch, "later").unwrap().1.is_empty());
+    l.select_watches(1, false);
+    let delta = l.phase_id_delta(&second, "now", true).unwrap();
+    assert_eq!(delta.changes["paid"], ["가0200"]);
+    assert_eq!(
+        delta.changes["offered"],
+        (128..385).filter(|&n| n != 200).map(|i| format!("가{i:04}")).collect::<Vec<_>>()
+    );
+    assert_eq!(delta.counts.unwrap()["missing"], 256);
+}
+
+#[test]
+fn compressed_phase_runs_match_direct_delivery_across_id_formats() {
+    let mut l = Ledger::default();
+    let names = (0..385).map(|i| format!("업무{:03}", (i * 83) % 385)).collect::<Vec<_>>();
+    let permuted = names.iter().map(String::as_str).collect::<Vec<_>>();
+    let literals =
+        ["업무000", "업무001", "업무001", "업무01", "업무99", "업무099", "업무100", "업무999", "업무1000", "다른001"];
+    for ids in [&permuted[..], &literals[..]] {
+        l.select_watches(0, true);
+        let (token, _) = l.watch_phases(ids, "init");
+        l.select_watches(1, true);
+        l.watch_phases(ids, "init");
+        for n in 0..=1000 {
+            l.record_phase(&format!("업무{n:03}"), Phase::Offered, false);
+        }
+        for n in 80..=100 {
+            l.record_phase(&format!("업무{n:02}"), Phase::Paid, false);
+        }
+        for n in 0..3 {
+            l.record_phase(&format!("다른{n:03}"), Phase::Open, false);
+        }
+        let direct = l.phase_delta(&token, "end", true).unwrap();
+        l.select_watches(0, false);
+        let deferred = l.phase_delta(&token, "end", true).unwrap();
+        assert_eq!(direct.changes, deferred.changes);
+        assert_eq!(direct.counts, deferred.counts);
+        assert_eq!(direct.watch, deferred.watch);
+    }
+}
+
+#[test]
+fn compressed_phase_history_still_bounds_replay_work() {
+    let mut l = Ledger::default();
+    let (token, _) = l.watch_phases(&["j00000", "j32767", "j32768"], "start");
+    l.select_watches(1, false);
+    for i in 0..32768 {
+        l.record_phase(&format!("j{i:05}"), Phase::Offered, false);
+    }
+    assert!(l.sessions.get_mut().unwrap().edits.is_empty());
+    l.record_phase("j32768", Phase::Paid, false);
+    l.select_watches(0, false);
+    let (_, edits) = l.phase_changes(&token, "after").unwrap();
+    assert_eq!(edits["offered"], [0, 1]);
+    assert_eq!(edits["paid"], [2]);
+}
+
+#[test]
+fn compressed_phase_runs_clip_strides_and_preserve_packed_positions() {
+    for (prefix, digits, start, step) in [("k", 4, 3, 2), ("k", 4, 45, 7), ("k0", 3, 1, 3), ("k", 3, 999, 2)] {
+        let mut l = Ledger::default();
+        let watch = |l: &Ledger| {
+            l.watch_numbered_phases(
+                prefix,
+                digits,
+                (start..start + 257 * step).step_by(step as usize),
+                "start",
+                2,
+                |_| {},
+            )
+            .unwrap()
+            .0
+        };
+        let token = watch(&l);
+        l.select_watches(1, false);
+        watch(&l);
+        for (lo, hi, phase) in [(7, 715, Phase::Offered), (123, 548, Phase::Open), (1000, 1240, Phase::Paid)] {
+            for n in lo..hi {
+                l.record_phase(&format!("k{n:04}"), phase, false);
+            }
+        }
+        let direct = l.phase_delta(&token, "end", true).unwrap();
+        l.select_watches(0, false);
+        let deferred = l.packed_phase_ids(&token, "end", true).unwrap();
+        assert_eq!(direct.counts, deferred.counts);
+        assert_eq!(direct.changes.len(), deferred.changes.len());
+        for (label, group) in deferred.changes {
+            let PhaseIds::Numbers { ranks, .. } = group else { panic!() };
+            assert_eq!(direct.changes[label], ranks);
+        }
     }
 }
