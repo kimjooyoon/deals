@@ -290,12 +290,15 @@ impl Ledger {
 
 /// One transient subscription. Neither the IDs nor the cursor enter snapshots.
 struct PhaseWatch {
+    // Only an initial token can match a fresh registration. The revision
+    // length fixes the boundary before the first length-prefixed ID.
+    initial_revision_len: Option<usize>,
     counts: BTreeMap<&'static str, usize>,
     token: String,
     prefix: String,
     names: String,
     slots: Vec<WatchSlot>,
-    range: Option<Box<WatchRange>>,
+    range: Option<Box<WatchPages>>,
     /// Original input positions by ID. Empty means the positions are already consecutive.
     order: Vec<usize>,
     width: usize,
@@ -327,7 +330,9 @@ enum WatchPage {
     Three { states: [WatchedPhase; 3], low: [u64; 2] },
     Four { states: [WatchedPhase; 4], codes: Box<[u64; 4]> },
     Mixed(Box<[WatchedPhase; WATCH_PAGE]>),
-    One { original: Box<WatchPage>, index: u8, next: (Phase, bool) },
+    // Four pending entries fit alongside the saved page pointer without
+    // increasing the size of the page table on 64-bit targets.
+    Few { original: Box<WatchPage>, edits: [(u8, (Phase, bool)); 4], count: u8 },
     Dirty(Box<[WatchState; WATCH_PAGE]>),
 }
 
@@ -401,7 +406,7 @@ impl WatchPage {
                 codes[word + 2] = (codes[word + 2] & !bit) | if code & 2 != 0 { bit } else { 0 };
             }
             Self::Mixed(rows) => rows[i] = state,
-            Self::One { .. } | Self::Dirty(_) => unreachable!(),
+            Self::Few { .. } | Self::Dirty(_) => unreachable!(),
         }
     }
 
@@ -419,7 +424,7 @@ impl WatchPage {
                 states[(bit(0) | bit(2) << 1) as usize]
             }
             Self::Mixed(rows) => rows[i],
-            Self::One { original, .. } => original.get(i, high),
+            Self::Few { original, .. } => original.get(i, high),
             Self::Dirty(rows) => rows[i].last,
         }
     }
@@ -428,17 +433,28 @@ impl WatchPage {
         let value = (phase, doubted);
         match self {
             Self::Dirty(rows) => rows[i].next = Some(value),
-            Self::One { index, next, .. } if *index as usize == i => *next = value,
-            Self::One { original, index, next } => {
+            Self::Few { original, edits, count } => {
+                let n = *count as usize;
+                if let Some(entry) = edits[..n].iter_mut().find(|entry| entry.0 as usize == i) {
+                    entry.1 = value;
+                    return false;
+                }
+                if n < edits.len() {
+                    edits[n] = (i as u8, value);
+                    *count += 1;
+                    return false;
+                }
                 let mut rows =
                     Box::new(std::array::from_fn(|j| WatchState { last: original.get(j, high), next: None }));
-                rows[*index as usize].next = Some(*next);
+                for &(index, next) in edits.iter() {
+                    rows[index as usize].next = Some(next);
+                }
                 rows[i].next = Some(value);
                 *self = Self::Dirty(rows);
             }
             _ => {
                 let original = Box::new(std::mem::replace(self, Self::Same(None)));
-                *self = Self::One { original, index: i as u8, next: value };
+                *self = Self::Few { original, edits: [(i as u8, value); 4], count: 1 };
                 return true;
             }
         }
@@ -450,11 +466,94 @@ impl WatchPage {
 // The original input still determines the token and repeat period.
 struct WatchRange {
     stem: String,
+    suffix: String,
     digits: usize,
     first: i64,
     step: i64,
     // Numeric rank to original position for a permutation of a dense interval.
     positions: Box<[u16]>,
+}
+
+// Decimal progressions already identify the input position. For packed
+// literals the page position is the rank among the live, sorted names.
+enum WatchKeys {
+    Decimal(WatchRange),
+    Literal(WatchNames),
+}
+
+#[derive(Default)]
+struct WatchNames {
+    suffix: String,
+    stride: usize,
+    ends: Vec<u32>,
+    positions: Vec<u16>,
+    // Exclusive position boundaries, allocated only when IDs repeat.
+    through: Vec<u16>,
+}
+
+impl WatchNames {
+    fn pack(&mut self, ids: &[&str], order: &[usize], count: usize, bytes: usize, prefix: &mut String) -> String {
+        let key = |rank: usize| {
+            let i = if self.through.is_empty() || rank == 0 { rank } else { self.through[rank - 1] as usize };
+            ids[if order.is_empty() { i } else { order[i] }]
+        };
+        let first = key(0);
+        let mut head = first.len();
+        let mut tail = first.len();
+        let fixed = key(count - 1).len() == first.len();
+        for i in 1..count {
+            let id = key(i);
+            if head == 0 && tail == 0 {
+                break;
+            }
+            // Compare bytes; cut only where every ID has a UTF-8 boundary.
+            if !id.as_bytes().starts_with(&first.as_bytes()[..head]) {
+                head = first.bytes().zip(id.bytes()).take_while(|(a, b)| a == b).count().min(head);
+            }
+            if !id.as_bytes().ends_with(&first.as_bytes()[first.len() - tail..]) {
+                tail = first.bytes().rev().zip(id.bytes().rev()).take_while(|(a, b)| a == b).count().min(tail);
+            }
+        }
+        head = first.floor_char_boundary(head);
+        tail = first.len() - first.ceil_char_boundary(first.len() - tail.min(first.len() - head));
+        prefix.push_str(&first[..head]);
+        self.suffix = first[first.len() - tail..].to_owned();
+        let mut names = String::with_capacity(bytes - count * (head + tail));
+        if fixed {
+            self.stride = first.len() - head - tail;
+        } else {
+            self.ends.reserve_exact(count);
+        }
+        self.positions = order.iter().map(|&i| i as u16).collect();
+        for i in 0..count {
+            let id = key(i);
+            names.push_str(&id[head..id.len() - tail]);
+            if !fixed {
+                self.ends.push(names.len() as u32);
+            }
+        }
+        names
+    }
+
+    fn position(&self, names: &str, count: usize, id: &str) -> Option<usize> {
+        let id = id.strip_suffix(&self.suffix)?;
+        if self.ends.is_empty() {
+            if id.len() != self.stride {
+                return None;
+            }
+            watch_index(id, count, |i| &names[i * self.stride..(i + 1) * self.stride])
+        } else {
+            watch_index(id, count, |i| {
+                let start = if i == 0 { 0 } else { self.ends[i - 1] as usize };
+                &names[start..self.ends[i] as usize]
+            })
+        }
+    }
+}
+
+struct WatchPages {
+    keys: WatchKeys,
+    len: usize,
     // A lone changed page can sit anywhere before a full table is needed.
     offset: usize,
     base: WatchedPhase,
@@ -463,36 +562,34 @@ struct WatchRange {
 }
 
 impl WatchRange {
-    fn detect(ids: &[&str]) -> Option<Box<Self>> {
+    fn detect(ids: &[&str]) -> Option<Self> {
         if ids.len() < WATCH_PAGE {
             return None;
         }
-        let stem = ids[0].trim_end_matches(|ch: char| ch.is_ascii_digit());
-        let digits = ids[0].len().min(ids.last()?.len()).checked_sub(stem.len())?;
-        let first = ids[0][stem.len()..].parse::<i64>().ok()?;
-        let step = ids[1].strip_prefix(stem)?.parse::<i64>().ok()?.checked_sub(first)?;
+        // Allow a literal trailer after the last decimal component.
+        let numbered = ids[0].trim_end_matches(|ch: char| !ch.is_ascii_digit());
+        if numbered.is_empty() {
+            return None;
+        }
+        let suffix = &ids[0][numbered.len()..];
+        let stem = numbered.trim_end_matches(|ch: char| ch.is_ascii_digit());
+        let fixed = stem.len() + suffix.len();
+        let digits = ids[0].len().min(ids.last()?.len()).checked_sub(fixed)?;
+        let first = numbered[stem.len()..].parse::<i64>().ok()?;
+        let step = ids[1].strip_prefix(stem)?.strip_suffix(suffix)?.parse::<i64>().ok()?.checked_sub(first)?;
         if step == 0 || digits == 0 {
             return None;
         }
-        let mut range = Self {
-            stem: stem.into(),
-            digits,
-            first,
-            step,
-            positions: Box::default(),
-            offset: 0,
-            base: None,
-            pages: Vec::new(),
-            high: Vec::new(),
-        };
+        let mut range =
+            Self { stem: stem.into(), suffix: suffix.into(), digits, first, step, positions: Box::default() };
         if ids.iter().enumerate().all(|(i, id)| range.position(id) == Some(i)) {
-            return Some(Box::new(range));
+            return Some(range);
         }
         // Bound allocation by input size even when suffixes are very far apart.
         if ids.len() > u16::MAX as usize {
             return None;
         }
-        range.digits = ids.iter().map(|s| s.len()).min()?.checked_sub(stem.len())?;
+        range.digits = ids.iter().map(|s| s.len()).min()?.checked_sub(fixed)?;
         if range.digits == 0 {
             return None;
         }
@@ -520,11 +617,12 @@ impl WatchRange {
         range.first = low;
         range.step = 1;
         range.positions = positions.into_boxed_slice();
-        Some(Box::new(range))
+        Some(range)
     }
 
     fn number(&self, id: &str) -> Option<i64> {
         let digits = id.strip_prefix(&self.stem)?;
+        let digits = if self.suffix.is_empty() { digits } else { digits.strip_suffix(&self.suffix)? };
         // No signs, shortened padding, or alternate spellings of the same number.
         if digits.len() < self.digits
             || (digits.len() > self.digits && digits.starts_with('0'))
@@ -544,6 +642,12 @@ impl WatchRange {
             return None;
         }
         usize::try_from(delta / self.step).ok()
+    }
+}
+
+impl WatchPages {
+    fn new(keys: WatchKeys, len: usize) -> Self {
+        Self { keys, len, offset: 0, base: None, pages: Vec::new(), high: Vec::new() }
     }
 
     // An entirely uniform watch needs no page table.
@@ -663,8 +767,12 @@ impl PhaseWatch {
     fn record(&mut self, id: &str, phase: Phase, doubted: bool) {
         let Some(id) = id.strip_prefix(&self.prefix) else { return };
         if let Some(range) = &mut self.range {
-            let Some(i) = range.position(id).filter(|&i| i < self.width) else { return };
-            range.ensure_page(i, self.width, true);
+            let index = match &range.keys {
+                WatchKeys::Decimal(seq) => seq.position(id),
+                WatchKeys::Literal(keys) => keys.position(&self.names, range.len, id),
+            };
+            let Some(i) = index.filter(|&i| i < range.len) else { return };
+            range.ensure_page(i, range.len, true);
             let page = &mut range.pages[i / WATCH_PAGE - range.offset];
             // Queue a page once even when all its rows change before the poll.
             if page.record(i % WATCH_PAGE, phase, doubted, range.high.get(i / WATCH_PAGE)) {
@@ -695,7 +803,8 @@ impl Ledger {
         revision: &str,
     ) -> (String, Vec<Option<&'static str>>) {
         let mut phases = Vec::with_capacity(ids.len());
-        let watch = self.start_watch(prefix, ids, revision, 1, Some(&mut phases));
+        let token = Self::watch_token(prefix, ids, revision, 1);
+        let watch = self.start_watch(prefix, ids, revision, 1, Some(&mut phases), token);
         let token = watch.token.clone();
         *self.watch.lock().unwrap() = Some(watch);
         (token, phases)
@@ -708,10 +817,7 @@ impl Ledger {
         ids: &[&str],
         revision: &str,
     ) -> (String, BTreeMap<&'static str, usize>) {
-        let watch = self.start_watch(prefix, ids, revision, 1, None);
-        let result = (watch.token.clone(), watch.counts.clone());
-        *self.watch.lock().unwrap() = Some(watch);
-        result
+        self.register_phases(prefix, ids, revision, 1, None)
     }
 
     /// Watch a repeated ordered block without materializing its expanded IDs.
@@ -734,10 +840,7 @@ impl Ledger {
         if let Some(out) = &mut phases {
             out.clear();
         }
-        let watch = self.start_watch(prefix, ids, revision, repeat, phases);
-        let result = (watch.token.clone(), watch.counts.clone());
-        *self.watch.lock().unwrap() = Some(watch);
-        Some(result)
+        Some(self.register_phases(prefix, ids, revision, repeat, phases))
     }
 
     /// Watch prefix + zero-padded decimal numbers without expanding the ID list.
@@ -765,17 +868,15 @@ impl Ledger {
         if last > 999_999_999 || prefix.len() + digits.max(last.to_string().len()) > lines::events::LONG_NAME {
             return None;
         }
-        let mut range = WatchRange {
+        let seq = WatchRange {
             stem: String::new(),
+            suffix: String::new(),
             digits,
             first: first.into(),
             step: step.into(),
             positions: Box::default(),
-            offset: 0,
-            base: None,
-            pages: Vec::new(),
-            high: Vec::new(),
         };
+        let mut range = WatchPages::new(WatchKeys::Decimal(seq), width);
         let mut hash = Sha256::new();
         hash.update(revision);
         let mut counts = BTreeMap::new();
@@ -800,6 +901,7 @@ impl Ledger {
         }
         let token = lines::to_hex(&hash.finalize());
         *self.watch.lock().unwrap() = Some(Box::new(PhaseWatch {
+            initial_revision_len: Some(revision.len()),
             counts: counts.clone(),
             token: token.clone(),
             prefix: prefix.to_owned(),
@@ -814,21 +916,10 @@ impl Ledger {
         Some((token, counts))
     }
 
-    fn start_watch(
-        &self,
-        prefix: &str,
-        ids: &[&str],
-        revision: &str,
-        repeat: usize,
-        mut phases: Option<&mut Vec<Option<&'static str>>>,
-    ) -> Box<PhaseWatch> {
-        let mut buffer = prefix.to_owned();
+    fn watch_token(prefix: &str, ids: &[&str], revision: &str, repeat: usize) -> String {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
         hash.update(revision);
-        let mut bytes = 0;
-        let mut slots = Vec::new();
-        let mut counts = BTreeMap::new();
         // Bind every position, including the original order within each copy.
         for _ in 0..repeat {
             for id in ids {
@@ -839,13 +930,59 @@ impl Ledger {
                 hash.update(id);
             }
         }
+        lines::to_hex(&hash.finalize())
+    }
+
+    fn register_phases(
+        &self,
+        prefix: &str,
+        ids: &[&str],
+        revision: &str,
+        repeat: usize,
+        phases: Option<&mut Vec<Option<&'static str>>>,
+    ) -> (String, BTreeMap<&'static str, usize>) {
+        let token = Self::watch_token(prefix, ids, revision, repeat);
+        if phases.is_none()
+            && let Some(watch) = self.watch.lock().unwrap().as_ref()
+            && watch.initial_revision_len == Some(revision.len())
+            && watch.pending.is_empty()
+            && token == watch.token
+        {
+            return (token, watch.counts.clone());
+        }
+        let watch = self.start_watch(prefix, ids, revision, repeat, phases, token);
+        let result = (watch.token.clone(), watch.counts.clone());
+        *self.watch.lock().unwrap() = Some(watch);
+        result
+    }
+
+    fn start_watch(
+        &self,
+        prefix: &str,
+        ids: &[&str],
+        revision: &str,
+        repeat: usize,
+        mut phases: Option<&mut Vec<Option<&'static str>>>,
+        token: String,
+    ) -> Box<PhaseWatch> {
+        let mut buffer = prefix.to_owned();
+        let mut bytes = 0;
+        let mut slots = Vec::new();
+        let mut counts = BTreeMap::new();
         let width = watch_period(ids);
         let copies = ids.len().checked_div(width).unwrap_or(1) * repeat;
         let ids = &ids[..width];
         let mut read_claim = self.claim_views();
-        let mut range = WatchRange::detect(ids);
+        let mut range = WatchRange::detect(ids).map(|seq| WatchPages::new(WatchKeys::Decimal(seq), width));
         let mut active = false;
         let mut order = if range.is_some() { Vec::new() } else { watch_order(ids) };
+        // Bound the compact rank and byte offsets even for direct library callers.
+        let literal = range.is_none()
+            && (WATCH_PAGE..=u16::MAX as usize).contains(&width)
+            && ids.iter().all(|id| id.len() <= u16::MAX as usize);
+        if literal {
+            range = Some(WatchPages::new(WatchKeys::Literal(WatchNames::default()), 0));
+        }
         if let Some(out) = &mut phases {
             out.resize(ids.len(), None);
         }
@@ -875,7 +1012,7 @@ impl Ledger {
             }
             let state = WatchState { last, next: None };
             let live = last.is_none_or(|(phase, _)| !phase.is_over());
-            if let Some(range) = &mut range {
+            if !literal && let Some(range) = &mut range {
                 active |= live;
                 range.push(read, width, last);
             } else if live {
@@ -888,7 +1025,20 @@ impl Ledger {
                 }
                 through += end - read;
                 bytes += id.len();
-                slots.push(WatchSlot { end: bytes, through, state });
+                if let Some(pages) = &mut range {
+                    active = true;
+                    let WatchKeys::Literal(keys) = &mut pages.keys else { unreachable!() };
+                    if end - read > 1 && keys.through.is_empty() {
+                        keys.through.extend(1..=pages.len as u16);
+                    }
+                    if end - read > 1 || !keys.through.is_empty() {
+                        keys.through.push(through as u16);
+                    }
+                    pages.push(pages.len, width, last);
+                    pages.len += 1;
+                } else {
+                    slots.push(WatchSlot { end: bytes, through, state });
+                }
             }
             read = end;
         }
@@ -897,19 +1047,28 @@ impl Ledger {
                 out.extend_from_within(..out.len().min(width * copies - out.len()));
             }
         }
-        // Allocate once for exactly the active, distinct suffixes.
-        let mut names = String::with_capacity(bytes);
-        for slot in &slots {
-            let i = slot.through - 1;
-            names.push_str(ids[if order.is_empty() { i } else { order[i] }]);
-        }
         order.truncate(through);
-        order.shrink_to_fit();
-        let token = lines::to_hex(&hash.finalize());
+        let mut prefix = prefix.to_owned();
+        let names = if literal && active {
+            let pages = range.as_mut().unwrap();
+            let WatchKeys::Literal(keys) = &mut pages.keys else { unreachable!() };
+            let packed = keys.pack(ids, &order, pages.len, bytes, &mut prefix);
+            order = Vec::new();
+            packed
+        } else {
+            let mut names = String::with_capacity(bytes);
+            for slot in &slots {
+                let i = slot.through - 1;
+                names.push_str(ids[if order.is_empty() { i } else { order[i] }]);
+            }
+            order.shrink_to_fit();
+            names
+        };
         Box::new(PhaseWatch {
-            range: range.filter(|_| active),
+            initial_revision_len: Some(revision.len()),
+            range: range.filter(|_| active).map(Box::new),
             counts,
-            prefix: prefix.to_owned(),
+            prefix,
             token,
             names,
             slots,
@@ -928,16 +1087,18 @@ impl Ledger {
         let (width, copies) = (watch.width, watch.copies);
         watch.advance(revision, |label, order, range| {
             let positions = changes.entry(label).or_default();
-            if copies > 1 {
-                positions.reserve(range.len() * copies);
-                for i in range {
-                    let offset = if order.is_empty() { i } else { order[i] };
+            positions.reserve(range.len() * copies);
+            for i in range {
+                let offset = match order {
+                    WatchOrder::Wide([]) | WatchOrder::Packed([]) => i,
+                    WatchOrder::Wide(order) => order[i],
+                    WatchOrder::Packed(order) => order[i] as usize,
+                };
+                if copies == 1 {
+                    positions.push(offset);
+                } else {
                     positions.extend((0..copies).map(|j| j * width + offset));
                 }
-            } else if order.is_empty() {
-                positions.extend(range);
-            } else {
-                positions.extend_from_slice(&order[range]);
             }
         });
         for positions in changes.values_mut() {
@@ -955,10 +1116,15 @@ impl Ledger {
     }
 }
 
+enum WatchOrder<'a> {
+    Wide(&'a [usize]),
+    Packed(&'a [u16]),
+}
+
 impl PhaseWatch {
-    fn advance(&mut self, revision: &str, mut emit: impl FnMut(&'static str, &[usize], std::ops::Range<usize>)) {
+    fn advance(&mut self, revision: &str, mut emit: impl FnMut(&'static str, WatchOrder<'_>, std::ops::Range<usize>)) {
         let mut changed = false;
-        let mut apply = |range: std::ops::Range<usize>, slot: &mut WatchState| {
+        let mut apply = |mut range: std::ops::Range<usize>, slot: &mut WatchState, literal: Option<&WatchNames>| {
             let Some((phase, doubt)) = slot.next.take() else { return };
             let label = phase.label(doubt);
             let old = slot.last.map_or("missing", |(p, flag)| p.label(flag));
@@ -967,8 +1133,18 @@ impl PhaseWatch {
             }
             slot.last = Some((phase, doubt));
             changed = true;
+            let order = if let Some(keys) = literal {
+                if !keys.through.is_empty() {
+                    let rank = range.start;
+                    let start = if rank == 0 { 0 } else { keys.through[rank - 1] as usize };
+                    range = start..keys.through[rank] as usize;
+                }
+                WatchOrder::Packed(&keys.positions)
+            } else {
+                WatchOrder::Wide(&self.order)
+            };
             let n = range.len() * self.copies;
-            emit(label, &self.order, range);
+            emit(label, order, range);
             let previous = self.counts.get_mut(old).unwrap();
             *previous -= n;
             if *previous == 0 {
@@ -978,28 +1154,43 @@ impl PhaseWatch {
         };
         let pending = std::mem::take(&mut self.pending);
         if let Some(range) = &mut self.range {
-            let total = self.width.div_ceil(WATCH_PAGE);
+            let total = range.len.div_ceil(WATCH_PAGE);
+            let literal = match &range.keys {
+                WatchKeys::Literal(keys) => Some(keys),
+                WatchKeys::Decimal(_) => None,
+            };
             let dense = pending.len() >= total.div_ceil(8);
             let shared_pages = dense.then_some(total);
             for i in pending {
                 let start = i * WATCH_PAGE;
-                let len = (self.width - start).min(WATCH_PAGE);
+                let len = (range.len - start).min(WATCH_PAGE);
                 let page = &mut range.pages[i - range.offset];
                 let mut rows = match std::mem::replace(page, WatchPage::Same(None)) {
-                    WatchPage::One { original, index, next } => {
+                    WatchPage::Few { original, edits, count } => {
                         *page = *original;
-                        let offset = index as usize;
-                        let mut state = WatchState { last: page.get(offset, range.high.get(i)), next: Some(next) };
-                        apply(start + offset..start + offset + 1, &mut state);
-                        page.push(start + offset, state.last, &mut range.high, shared_pages);
+                        for &(index, next) in &edits[..count as usize] {
+                            let offset = index as usize;
+                            let mut state = WatchState { last: page.get(offset, range.high.get(i)), next: Some(next) };
+                            let input = start + offset;
+                            apply(input..input + 1, &mut state, literal);
+                            page.push(input, state.last, &mut range.high, shared_pages);
+                        }
+                        if len <= edits.len() {
+                            let first = page.get(0, range.high.get(i));
+                            if (1..len).all(|j| page.get(j, range.high.get(i)) == first) {
+                                *page = WatchPage::Same(first);
+                            }
+                        }
                         continue;
                     }
                     WatchPage::Dirty(rows) => rows,
                     _ => unreachable!(),
                 };
                 for (offset, state) in rows[..len].iter_mut().enumerate() {
-                    let index = start + offset;
-                    apply(index..index + 1, state);
+                    if state.next.is_some() {
+                        let input = start + offset;
+                        apply(input..input + 1, state, literal);
+                    }
                     if offset == 0 {
                         *page = WatchPage::Same(state.last);
                     } else {
@@ -1020,10 +1211,11 @@ impl PhaseWatch {
             for i in pending {
                 let start = if i == 0 { 0 } else { self.slots[i - 1].through };
                 let slot = &mut self.slots[i];
-                apply(start..slot.through, &mut slot.state);
+                apply(start..slot.through, &mut slot.state, None);
             }
         }
         if changed {
+            self.initial_revision_len = None;
             self.token = check::hash(format!("{}:{revision}", self.token).as_bytes());
         }
     }
@@ -5639,8 +5831,8 @@ fn watch_bits_match_plain_slots_for_all_states_and_multiple_writes() {
     for i in (0..385).step_by(3) {
         ledger.add(0, &format!("offer {} p 10", ids[i])).unwrap();
     }
-    let mut fast = ledger.start_watch("", &ids, "start", 2, None);
-    let mut plain = ledger.start_watch("", &ids, "start", 2, None);
+    let mut fast = ledger.start_watch("", &ids, "start", 2, None, Ledger::watch_token("", &ids, "start", 2));
+    let mut plain = ledger.start_watch("", &ids, "start", 2, None, Ledger::watch_token("", &ids, "start", 2));
     plain.range = None;
     for (i, id) in ids.iter().enumerate() {
         plain.names.push_str(id);
@@ -5776,4 +5968,160 @@ fn watch_sparse_third_state_does_not_allocate_a_full_plane() {
         assert_eq!(std::array::from_fn(|j| page.get(j, None)), expected);
     }
     assert!(high.is_empty());
+}
+
+#[test]
+fn watch_literal_names_keep_duplicate_positions_and_skip_archived_groups() {
+    use lines::Document;
+    for sorted in [true, false] {
+        let mut l = Ledger::default();
+        l.add(0, "deposit p 500000").unwrap();
+        let mut names = Vec::new();
+        for n in 0..401 {
+            let key = format!("공통-{:x}{}-값", n, if n % 2 == 0 { "가" } else { "각" });
+            if n % 7 == 0 {
+                l.add(0, &format!("pay p m 10 tx-{key}")).unwrap();
+            }
+            names.push(key.clone());
+            if n % 11 == 0 {
+                names.push(key);
+            }
+        }
+        names.sort_unstable_by(|a, b| watch_key(a).cmp(&watch_key(b)));
+        if !sorted {
+            names.rotate_left(143);
+            names.reverse();
+        }
+        let ids: Vec<_> = names.iter().map(String::as_str).collect();
+        let mut labels = Vec::new();
+        let (mut token, counts) = l.watch_repeated_phases("tx-", &ids, "a", 4, Some(&mut labels)).unwrap();
+        assert_eq!(counts.values().sum::<usize>(), 4 * ids.len());
+        let guard = l.watch.lock().unwrap();
+        let watch = guard.as_ref().unwrap();
+        let pages = watch.range.as_ref().unwrap();
+        let WatchKeys::Literal(keys) = &pages.keys else { panic!() };
+        assert_eq!(pages.len, 343);
+        assert_eq!(watch.prefix, "tx-공통-");
+        assert_eq!(keys.suffix, "-값");
+        assert_eq!(keys.through.len(), pages.len);
+        assert_eq!(keys.ends.len(), pages.len);
+        drop(guard);
+        for (cmd, label) in [("offer", "offered"), ("cancel", "cancelled")] {
+            let mut changed = Vec::new();
+            for n in (0..401).rev().filter(|n| n % 7 != 0 && n % 3 != 1) {
+                let id = format!("공통-{:x}{}-값", n, if n % 2 == 0 { "가" } else { "각" });
+                let amount = if cmd == "offer" { " 10" } else { "" };
+                l.add(0, &format!("{cmd} tx-{id} p{amount}")).unwrap();
+                changed.extend(
+                    ids.iter().cycle().take(ids.len() * 4).enumerate().filter_map(|(i, &k)| (k == id).then_some(i)),
+                );
+            }
+            changed.sort_unstable();
+            assert!(l.phase_changes("bad", "bad").is_none());
+            let (next, delta) = l.phase_changes(&token, label).unwrap();
+            assert_eq!(delta[label], changed);
+            token = next;
+            assert_eq!(l.phase_counts(&token, "same").unwrap().1[label], changed.len());
+        }
+    }
+}
+
+#[test]
+fn watch_literal_overlap_and_partial_utf8_never_alias() {
+    use lines::Document;
+    for key in ["aa", "가", "안끝"] {
+        let mut l = Ledger::default();
+        l.add(0, "deposit p 500000").unwrap();
+        let mut names: Vec<_> = (0..256).map(|i| format!("{key}{i:x}{key}")).collect();
+        names.push(key.to_owned());
+        let ids: Vec<_> = names.iter().map(String::as_str).collect();
+        let (token, _) = l.watch_phase_counts("", &ids, "a");
+        for name in ["a", "각", "안꼴", "aaba", "가b각", "안끝안끝"] {
+            l.add(0, &format!("offer {name} p 10")).unwrap();
+        }
+        assert!(l.phase_changes(&token, "noise").unwrap().1.is_empty());
+        l.add(0, &format!("offer {key} p 10")).unwrap();
+        assert_eq!(l.phase_changes(&token, "b").unwrap().1["offered"], [256]);
+    }
+}
+
+#[test]
+fn watch_decimal_middle_matches_exact_trailer_and_width() {
+    for shuffled in [false, true] {
+        let names: Vec<_> =
+            (0..257).map(|i| format!("일-{:02}-끝", 94 + if shuffled { (i * 73) % 257 } else { i })).collect();
+        let keys: Vec<_> = names.iter().map(String::as_str).collect();
+        let range = WatchRange::detect(&keys).unwrap();
+        for (i, id) in keys.iter().enumerate() {
+            assert_eq!(range.position(id), Some(i));
+        }
+        for bad in ["일-094-끝", "일-94", "일-94-끗", "일-94-끝0", "일--94-끝", "일-９４-끝"] {
+            assert_eq!(range.position(bad), None);
+        }
+    }
+}
+
+#[test]
+fn watch_retry_reuses_only_a_clean_matching_baseline() {
+    use lines::Document;
+    let mut l = Ledger::default();
+    l.add(0, "deposit p 50000").unwrap();
+    let names: Vec<_> = (0..259).map(|i| format!("q{i:x}x")).collect();
+    let ids: Vec<_> = names.iter().map(String::as_str).collect();
+    let (token, counts) = l.watch_phase_counts("job-", &ids, "r");
+    let ptr = || l.watch.lock().unwrap().as_ref().unwrap().names.as_ptr();
+    let original = ptr();
+    let full: Vec<_> = ids.iter().map(|id| format!("job-{id}")).collect();
+    let keys: Vec<_> = full.iter().map(String::as_str).collect();
+    assert_eq!(l.watch_phase_counts("", &keys, "r"), (token.clone(), counts));
+    assert_eq!(ptr(), original);
+    l.add(0, "offer job-q0x p 10").unwrap();
+    assert_eq!(l.watch_phase_counts("job-", &ids, "r").1["offered"], 1);
+    assert!(l.phase_changes(&token, "same").unwrap().1.is_empty());
+    l.add(0, "cancel job-q0x p").unwrap();
+    let (changed, delta) = l.phase_changes(&token, "c").unwrap();
+    assert_eq!(delta["cancelled"], [0]);
+    assert_ne!(changed, token);
+    let (again, counts) = l.watch_phase_counts("", &keys, "r");
+    assert_eq!(again, token);
+    assert_eq!(counts["cancelled"], 1);
+    let mut labels = Vec::new();
+    l.watch_repeated_phases("job-", &ids, "r", 1, Some(&mut labels)).unwrap();
+    assert_eq!(labels[0], Some("cancelled"));
+    assert_eq!(labels.len(), ids.len());
+    // The raw token stream starts with revision bytes. A revision containing
+    // the first encoded ID must not make the shorter request reuse its counts.
+    let (t, _) = l.watch_phase_counts("", &["a", "b"], "x");
+    let (u, c) = l.watch_phase_counts("", &["b"], "x\x01\0\0\0\0\0\0\0a");
+    assert_eq!(t, u);
+    assert_eq!(c["missing"], 1);
+}
+
+#[test]
+fn watch_sparse_edits_overwrite_then_promote_without_dropping_positions() {
+    use lines::Document;
+    for count in 1..=6 {
+        let mut l = Ledger::default();
+        l.add(0, "deposit p 50000").unwrap();
+        let names: Vec<_> = (0..259).map(|i| format!("q{i:03}-ok")).collect();
+        let keys: Vec<_> = names.iter().map(String::as_str).collect();
+        let (token, _) = l.watch_phase_counts("", &keys, "a");
+        let ids = &[127, 0, 64, 63, 1, 2][..count];
+        for &i in ids {
+            l.add(0, &format!("offer {} p 10", names[i])).unwrap();
+        }
+        l.add(0, &format!("cancel {} p", names[127])).unwrap();
+        {
+            let guard = l.watch.lock().unwrap();
+            let w = guard.as_ref().unwrap();
+            assert_eq!(w.pending, [0]);
+            let page = &w.range.as_ref().unwrap().pages[0];
+            assert_eq!(matches!(page, WatchPage::Few { .. }), count <= 4);
+        }
+        let (_, delta) = l.phase_changes(&token, "b").unwrap();
+        assert_eq!(delta["cancelled"], [127]);
+        let mut offered = ids[1..].to_vec();
+        offered.sort_unstable();
+        assert_eq!(delta.get("offered").cloned().unwrap_or_default(), offered);
+    }
 }
