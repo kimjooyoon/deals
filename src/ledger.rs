@@ -27,6 +27,12 @@ impl Purse {
         self.free + self.earned
     }
 
+    /// Actual fee and amount received, including the free part of each.
+    pub fn split_fee(mut self) -> (Purse, Purse) {
+        let charge = self.take(fee(self.sum())).unwrap_or_default();
+        (charge, self)
+    }
+
     /// Takes tokens out, free ones first.
     fn take(&mut self, amount: u64) -> Option<Purse> {
         let free = amount.min(self.free);
@@ -80,6 +86,8 @@ pub struct Claim {
     pub payer: Name,
     /// The reward that was offered, or once it is paid, what was left of it.
     pub amount: u64,
+    /// Free units received from the reward after fees, at payment time. Never a holding.
+    pub paid_free: u64,
     pub disputed_by: Name,
     /// The last judge who said something of it, and whether they found it wrong and another one still has to agree.
     pub judged_by: Name,
@@ -179,6 +187,12 @@ struct Change {
 }
 
 impl Claim {
+    /// Net reward paid to the maker. Bond returns and dispute proceeds are separate.
+    pub fn payout(&self) -> Option<Purse> {
+        (self.phase == Phase::Paid)
+            .then(|| Purse { free: self.paid_free, earned: self.amount - fee(self.amount) - self.paid_free })
+    }
+
     /// Finished claims have released every holding. Encode their final state before moving any tokens.
     fn archive(&mut self) -> Result<Option<lines::Prepared<Self>>, String> {
         if !self.phase.is_over() {
@@ -186,6 +200,9 @@ impl Claim {
         }
         #[cfg(test)]
         archive_fault()?;
+        if self.phase == Phase::Paid {
+            self.paid_free = self.reward.split_fee().1.free;
+        }
         let held = (self.reward, self.bond, self.stake);
         (self.reward, self.bond, self.stake) = Default::default();
         let record = Log::prepare(self);
@@ -1047,8 +1064,8 @@ pub fn bond(reward: u64) -> u64 {
 }
 
 /// The only way for tokens to get from one person to another.
-fn hand_over(from: Place, to: &str, mut part: Purse) -> [(Place, Place, Purse); 2] {
-    let fee = part.take(fee(part.sum())).unwrap_or_default();
+fn hand_over(from: Place, to: &str, part: Purse) -> [(Place, Place, Purse); 2] {
+    let (fee, part) = part.split_fee();
     [(from.clone(), Place::Fees, fee), (from, Place::Person(to.into()), part)]
 }
 

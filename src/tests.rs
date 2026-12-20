@@ -1436,3 +1436,52 @@ fn draft_discovery_agrees_with_attempts_and_skips_programs() {
     assert!(l.draft(&"a".repeat(PROOF_BYTES as usize)).is_ok());
     assert!(l.draft(&"a".repeat(PROOF_BYTES as usize + 1)).is_err());
 }
+
+#[test]
+fn payout_remembers_the_reward_split_even_after_spending_and_expiry() {
+    let hash = sha(b"x");
+    for gross in [2u64, 3, 19, 20, 21, 99, 100, 101] {
+        for free in 0..=gross {
+            let mut l = ledger();
+            if free > 0 {
+                add(&mut l, &format!("grant p {free}")).unwrap();
+            }
+            if free < gross {
+                add(&mut l, &format!("deposit p {}", gross - free)).unwrap();
+            }
+            add(&mut l, &format!("offer job p {gross} sha256-{hash}")).unwrap();
+            assert_eq!(l.find("job").unwrap().payout(), None);
+            add(&mut l, "prove job maker 78").unwrap();
+            let got = l.find("job").unwrap();
+            let paid = got.payout().unwrap();
+            assert_eq!(paid.free, free.saturating_sub(fee(gross)));
+            assert_eq!(paid.sum(), gross - fee(gross));
+            assert_eq!(paid, l.purse(&Place::Person("maker".into())));
+            assert_eq!(got.reward, Purse::default());
+            if paid.earned > 0 {
+                add(&mut l, &format!("withdraw maker {}", paid.earned)).unwrap();
+            }
+            add(&mut l, "season").unwrap();
+            assert_eq!(has(&l, "maker"), (0, 0));
+            assert_eq!(l.bought("p").next().unwrap().1.payout(), Some(paid));
+        }
+    }
+}
+
+#[test]
+fn paid_work_excludes_bonds_transfers_and_rewards_expired_before_settlement() {
+    let base = "grant p 8\ndeposit p 50\ndeposit maker 100\noffer job p 21\nclaim job maker";
+    for end in ["accept job p", "day\nday\nday\nday\nday\nday\nday"] {
+        for (before, expected) in [("", Purse { free: 6, earned: 13 }), ("season\n", Purse { free: 0, earned: 12 })] {
+            let l = run(&format!("{base}\n{before}{end}"));
+            let c = l.find("job").unwrap();
+            assert_eq!(c.payout(), Some(expected));
+            assert_eq!(has(&l, "maker"), (expected.free, 100 + expected.earned));
+        }
+    }
+    let l = run(
+        "grant p 10\ndeposit maker 100\noffer job p 10\nclaim job maker\nseason\naccept job p\npay maker p 10 gift",
+    );
+    assert_eq!(l.find("job").unwrap().payout(), Some(Purse::default()));
+    assert_eq!(l.find("gift").unwrap().payout(), None);
+}
