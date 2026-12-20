@@ -1868,6 +1868,33 @@ impl Ledger {
         })
     }
 
+    fn dense_market(&self, who: &str, public: bool, assigned: bool) -> bool {
+        let bound = self.open.rows.scan_bound().div_ceil(4);
+        let open = if public { self.lists.prefix_len("p ", bound) } else { 0 };
+        open == bound || (assigned && self.lists.prefix_len(&format!("v {who} "), bound - open) == bound - open)
+    }
+
+    /// Unordered alternative to proof_offers for ranking a full group.
+    /// A known match count can rule out a dense scan even in a busy market.
+    pub fn dense_offers<'a>(
+        &'a self,
+        who: &'a str,
+        public: bool,
+        assigned: bool,
+        matches: Option<usize>,
+    ) -> Option<impl Iterator<Item = (&'a str, Claim<&'a str>)> + 'a> {
+        let dense = matches
+            .map_or_else(|| self.dense_market(who, public, assigned), |n| n >= self.open.rows.scan_bound().div_ceil(4));
+        dense.then(|| {
+            self.open.rows.entry_views(Claim::borrowed).filter_map(move |(id, row)| {
+                let c = row.expect("same claim layout");
+                let visible = if c.by.is_empty() { public } else { assigned && c.by == who };
+                (visible && c.phase == Phase::Offered && !c.proof.is_empty() && c.payer != who)
+                    .then(|| (id, self.open.borrow(c)))
+            })
+        })
+    }
+
     /// Full demand scan without cursors. The flag says whether all orders
     /// of a payer are contiguous. No other ordering is promised.
     pub fn demand_views<'a>(&'a self, who: &'a str) -> (bool, impl Iterator<Item = Claim<&'a str>> + 'a) {
@@ -1882,9 +1909,7 @@ impl Ledger {
             let assigned = format!("verify {who}");
             // A sequential scan avoids decoding IDs and probing the open map
             // once per order. Only use it when at least a quarter are relevant.
-            let bound = self.open.rows.scan_bound().div_ceil(4);
-            let public = self.lists.prefix_len("p ", bound);
-            if public == bound || self.lists.prefix_len(&format!("v {who} "), bound - public) == bound - public {
+            if self.dense_market(who, true, true) {
                 jobs = Box::new(self.open.values().filter(eligible));
                 return (false, jobs);
             }
@@ -4381,6 +4406,21 @@ fn demand_views_agree_with_ranked_pages_in_dense_sparse_and_payer_scans() {
                     });
                     assert!(l.proof_rewards("m", assigned, most).eq(rewards));
                 }
+            }
+            for (public, assigned) in [(true, false), (false, true), (true, true)] {
+                for who in ["m", "single", "payer0001"] {
+                    let mut want = [false, true]
+                        .into_iter()
+                        .filter(|&side| if side { assigned } else { public })
+                        .flat_map(|side| l.proof_offers(who, side, u64::MAX))
+                        .map(|(id, c)| (id.into_owned(), c))
+                        .collect::<Vec<_>>();
+                    want.sort_by(|a, b| a.0.cmp(&b.0));
+                    let rows = l.dense_offers(who, public, assigned, Some(usize::MAX)).unwrap();
+                    assert!(rows.map(|(id, c)| (id.to_owned(), c)).eq(want));
+                }
+                assert!(l.dense_offers("m", public, assigned, Some(0)).is_none());
+                assert_eq!(l.dense_offers("m", public, assigned, None).is_some(), !sparse);
             }
             let (grouped, all) = l.demand_views("m");
             assert_eq!(grouped, many);
