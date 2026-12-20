@@ -1280,7 +1280,10 @@ impl Ledger {
         let n = self.changed.len();
         // Reclaim old ranks after at most half a dictionary of removals.
         let recycle = !self.ids.ranges.is_empty() && self.ids.dictionary.retired >= self.ids.ranges.len().div_ceil(2);
-        if recycle || (n >= 1024 && self.lists.prefix_len("of ", n + 1) <= n) {
+        // Literal gap keys stop saving space when a ranked market doubles.
+        let doubled = self.ids.ranges.len() * 2;
+        let expand = n >= 1024 && doubled != 0 && self.open.prefix_len("", doubled) == doubled;
+        if expand || recycle || (n >= 1024 && self.lists.prefix_len("of ", n + 1) <= n) {
             self.changed = HashMap::new();
             self.rebuild = true;
         }
@@ -1559,7 +1562,9 @@ impl Ledger {
         if is_over && !self.ids.ranges.is_empty() {
             self.ids.dictionary.retired += 1;
         }
-        let short = self.ids.encode(&id);
+        // A new offer has no previous rows or deadline. Encode its ID
+        // once at settlement, after the dictionary has been chosen.
+        let short = if phase == Phase::Offered { None } else { self.ids.encode(&id) };
         let key = short.as_deref().unwrap_or(&id);
         let is_due = claim.as_ref().and_then(|claim| claim.due(key));
         let mut before = None;
@@ -2246,4 +2251,27 @@ fn unrelated_ids_reclaim_old_ranks_and_keep_new_names_after_repacking() {
     }
     assert_eq!(bulk.ids.encode(&id(1)).unwrap().len(), 4);
     assert!(bulk.ids.encode(&id(0)).unwrap().len() > 4);
+}
+
+#[test]
+fn a_doubled_ranked_market_rebuilds_after_deadline_updates() {
+    use lines::Document;
+    let mut ledger = Ledger::default();
+    ledger.add(0, "deposit p 1000000").unwrap();
+    ledger.add(0, "deposit m 1000000").unwrap();
+    for parity in [0, 1] {
+        for i in 0..1024 {
+            let n = i * 2 + parity;
+            ledger.add(0, &format!("offer {n:05}-long-ranked-order-id p 10")).unwrap();
+        }
+        ledger.add(0, &format!("claim {parity:05}-long-ranked-order-id m")).unwrap();
+        drop(ledger.parts());
+        assert_eq!(ledger.list("due", "").count(), parity + 1);
+        ledger.settle();
+        assert_eq!(ledger.ids.ranges.len(), 1024 * (parity + 1));
+        assert_eq!(ledger.list("offers", "").count(), 1023 * (parity + 1));
+        assert_eq!(ledger.list("due", "").count(), parity + 1);
+    }
+    assert_eq!(ledger.ids.encode("00001-long-ranked-order-id").unwrap().len(), 4);
+    assert_eq!(ledger.list("of p", "00001-long-ranked-order-id").count(), 2047);
 }
