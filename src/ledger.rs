@@ -767,6 +767,7 @@ pub struct Ledger {
     audited: std::sync::OnceLock<(u64, u64)>,
     // Immutable paid results only. Keep this local to the ledger and out of snapshots.
     recent_sources: std::sync::Mutex<Vec<Origin>>,
+    demand_changes: VecDeque<DemandChange>,
     demand_marker: std::sync::Mutex<Option<DemandMarker>>,
     exact_marker: std::sync::Mutex<Option<ExactMarker>>,
     exact_changes: VecDeque<ExactChange>,
@@ -801,12 +802,23 @@ pub struct Ledger {
 /// Session-local identity for one maker's text demand. Excluded proof orders
 /// only affect the number scanned and skipped. Never use as a payment revision.
 #[derive(Clone, Debug)]
-pub struct DemandMarker(std::sync::Arc<str>, isize);
+pub struct DemandMarker(std::sync::Arc<str>, isize, u64);
+
+const DEMAND_HISTORY: usize = 64;
+
+/// A text or program offer entering or leaving one maker's demand scan.
+pub struct DemandChange {
+    pub proof: Name,
+    pub payer: Name,
+    pub reward: Purse,
+    pub assigned: bool,
+    pub added: bool,
+}
 
 impl DemandMarker {
     /// Net change to both counters, or None when a full scan is needed.
     pub fn skipped_since(&self, previous: &Self) -> Option<isize> {
-        if !std::sync::Arc::ptr_eq(&self.0, &previous.0) {
+        if self.2 != previous.2 || !std::sync::Arc::ptr_eq(&self.0, &previous.0) {
             return None;
         }
         self.1.checked_sub(previous.1)
@@ -875,7 +887,23 @@ impl Ledger {
         {
             return current.clone();
         }
-        slot.insert(DemandMarker(who.into(), 0)).clone()
+        slot.insert(DemandMarker(who.into(), 0, 0)).clone()
+    }
+
+    /// Changes between two reads on this ledger. A gap, reload or expiry requires a full scan.
+    pub fn demand_changes_since(
+        &self,
+        previous: &DemandMarker,
+        current: &DemandMarker,
+    ) -> Option<(isize, impl Iterator<Item = &DemandChange>)> {
+        let slot = self.demand_marker.lock().unwrap();
+        let live = slot.as_ref()?;
+        if !std::sync::Arc::ptr_eq(&previous.0, &current.0) || live.skipped_since(current)? != 0 {
+            return None;
+        }
+        let n = usize::try_from(current.2.checked_sub(previous.2)?).ok()?;
+        let start = self.demand_changes.len().checked_sub(n)?;
+        Some((current.1.checked_sub(previous.1)?, self.demand_changes.range(start..)))
     }
 
     fn demand_changed(&mut self, claim: &Claim, added: bool) {
@@ -885,16 +913,31 @@ impl Ledger {
         if claim.proof.is_empty() || (!claim.by.is_empty() && claim.by.as_str() != who) {
             return;
         }
-        // Resolve a coded offer before its slot is released. A registered
-        // check is immutable. Conservatively rescan even for program checks.
+        // Resolve a coded offer before its slot is released.
         let proof = self.open.lookup(&claim.proof).unwrap_or(&claim.proof);
-        if (claim.payer.as_str() == who || !proof.starts_with("check-"))
-            && let Some(next) = current.1.checked_add(if added { 1 } else { -1 })
-        {
-            current.1 = next;
-        } else {
-            *slot = None;
+        if claim.payer.as_str() == who || !proof.starts_with("check-") {
+            if let Some(next) = current.1.checked_add(if added { 1 } else { -1 }) {
+                current.1 = next;
+            } else {
+                *slot = None;
+            }
+            return;
         }
+        if current.2 == u64::MAX {
+            *slot = None;
+            return;
+        }
+        current.2 += 1;
+        if self.demand_changes.len() == DEMAND_HISTORY {
+            self.demand_changes.pop_front();
+        }
+        self.demand_changes.push_back(DemandChange {
+            proof: proof.clone(),
+            payer: claim.payer.clone(),
+            reward: claim.reward,
+            assigned: !claim.by.is_empty(),
+            added,
+        });
     }
 
     /// Equal markers imply identical eligible exact offers and earnings for this maker.
@@ -2246,6 +2289,10 @@ impl lines::Document for Ledger {
             None => None,
         };
         self.audited.take();
+        if change.expires_rewards {
+            // Expiry can move funds before an offer leaves the open index.
+            *self.demand_marker.get_mut().unwrap() = None;
+        }
         // Only ordinary payments can drop all their rows together. Bound the scan
         // to 32 list rows per payment. During replay only deadlines are indexed,
         // so separately bound the scan of open records, including unclaimed offers.
@@ -3905,4 +3952,36 @@ fn demand_tracks_skipped_proofs_and_invalidates_on_text_changes() {
     assert_eq!(l.demand_marker("other").skipped_since(&end), None);
     assert_eq!(l.demand_marker("m").skipped_since(&end), None);
     assert_eq!(Ledger::default().demand_marker("m").skipped_since(&end), None);
+}
+
+#[test]
+fn demand_history_is_bounded_and_never_crosses_makers_or_expiry() {
+    use lines::Document;
+    let mut l = Ledger::default();
+    let proof = format!("check-{}", check::hash(b"has x"));
+    for line in ["check 6861732078", "grant p 10000"] {
+        l.add(0, line).unwrap();
+    }
+    let start = l.demand_marker("m");
+    for i in 0..DEMAND_HISTORY {
+        l.add(0, &format!("offer j{i} p 10 m {proof}")).unwrap();
+    }
+    let middle = l.demand_marker("m");
+    let (n, mut changes) = l.demand_changes_since(&start, &middle).unwrap();
+    assert_eq!(n, 0);
+    assert!(changes.all(|c| c.proof == proof && c.assigned && c.reward.free == 10 && c.added));
+    drop(changes);
+    l.add(0, "cancel j0 p").unwrap();
+    let last = l.demand_marker("m");
+    assert!(l.demand_changes_since(&start, &last).is_none());
+    assert!(l.demand_changes_since(&start, &middle).is_none());
+    let (_, mut removed) = l.demand_changes_since(&middle, &last).unwrap();
+    let c = removed.next().unwrap();
+    assert!(!c.added && c.reward.free == 10 && c.proof == proof);
+    assert!(removed.next().is_none());
+    drop(removed);
+    l.add(0, "season").unwrap();
+    let after = l.demand_marker("m");
+    assert!(l.demand_changes_since(&last, &after).is_none());
+    assert!(l.demand_changes_since(&after, &l.demand_marker("other")).is_none());
 }
