@@ -73,7 +73,7 @@ pub fn bytes(hex: &str) -> Result<Vec<u8>, String> {
 }
 
 pub fn hash(content: &[u8]) -> String {
-    Sha256::digest(content).iter().map(|byte| format!("{byte:02x}")).collect()
+    lines::to_hex(&Sha256::digest(content))
 }
 
 fn wrong(error: impl Display) -> String {
