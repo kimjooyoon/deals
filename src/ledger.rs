@@ -3993,11 +3993,17 @@ impl lines::Document for Ledger {
     }
 
     fn prepare_batch<'a>(&mut self, verbs: impl Iterator<Item = &'a str>) {
-        let mut payments = 0;
-        for verb in verbs {
-            if !matches!(verb, "reuse" | "prove") {
+        self.prepare_append(verbs);
+    }
+
+    fn prepare_append<'a>(&mut self, statements: impl Iterator<Item = &'a str>) {
+        let (mut payments, mut key_bytes) = (0, 0usize);
+        for statement in statements {
+            let mut words = statement.split_whitespace();
+            if !matches!(words.next(), Some("reuse" | "prove")) {
                 return;
             }
+            key_bytes = key_bytes.saturating_add(words.next().map_or(0, str::len));
             payments += 1;
         }
         // Lines already applied one statement. Include a full 1024-order arrival page.
@@ -4018,6 +4024,7 @@ impl lines::Document for Ledger {
             self.ids = ListIds::default();
         }
         self.over.prefetch_appends(payments);
+        self.over.reserve_appends(payments, key_bytes);
     }
 
     fn settle(&mut self) {
@@ -5287,7 +5294,9 @@ fn dense_proof_batches_rebuild_at_half_and_keep_deadlines() {
         }
         bulk.prepare_batch(std::iter::repeat_n("reuse", n).chain(["day"]));
         assert!(!bulk.rebuild);
-        bulk.prepare_batch((0..n).map(|i| if i % 2 == 0 { "reuse" } else { "prove" }));
+        bulk.prepare_append(std::iter::repeat_n("reuse a m src", n).chain(["day"]));
+        assert!(!bulk.rebuild);
+        bulk.prepare_append((0..n).map(|i| if i % 2 == 0 { "  reuse\t한 m src" } else { "prove id m 78" }));
         assert_eq!(bulk.rebuild, expected);
         if expected && !due {
             assert_eq!(bulk.lists.prefix_len("", 1), 0);
