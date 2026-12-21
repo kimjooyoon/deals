@@ -1187,6 +1187,24 @@ impl Ledger {
         repeat: usize,
         mut phases: Option<&mut Vec<Option<&'static str>>>,
     ) -> Option<(String, BTreeMap<&'static str, usize>)> {
+        let result = self.watch_phase_block(prefix, ids, revision, repeat, phases.as_deref_mut())?;
+        if let Some(out) = phases {
+            let total = ids.len() * repeat;
+            while out.len() < total {
+                out.extend_from_within(..out.len().min(total - out.len()));
+            }
+        }
+        Some(result)
+    }
+
+    pub fn watch_phase_block(
+        &self,
+        prefix: &str,
+        ids: &[&str],
+        revision: &str,
+        repeat: usize,
+        mut phases: Option<&mut Vec<Option<&'static str>>>,
+    ) -> Option<(String, BTreeMap<&'static str, usize>)> {
         if ids.is_empty()
             || repeat == 0
             || repeat > 32768 / ids.len()
@@ -1314,13 +1332,32 @@ impl Ledger {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
         hash.update(revision);
-        for _ in 0..repeat {
+        fn feed(prefix: &str, ids: &[&str], mut write: impl FnMut(&[u8])) {
             for id in ids {
-                hash.update(((prefix.len() + id.len()) as u64).to_le_bytes());
+                write(&((prefix.len() + id.len()) as u64).to_le_bytes());
                 if !prefix.is_empty() {
-                    hash.update(prefix);
+                    write(prefix.as_bytes());
                 }
-                hash.update(id);
+                write(id.as_bytes());
+            }
+        }
+        let bytes = || ids.iter().map(|id| 8 + prefix.len() + id.len()).sum::<usize>();
+        if repeat >= 8
+            && let size @ 1..=4096 = bytes()
+        {
+            let mut block = Vec::with_capacity(4096.min(size * repeat));
+            feed(prefix, ids, |data| block.extend_from_slice(data));
+            let batch = (4096 / size).min(repeat);
+            while block.len() < batch * size {
+                block.extend_from_within(..block.len().min(batch * size - block.len()));
+            }
+            for _ in 0..repeat / batch {
+                hash.update(&block);
+            }
+            hash.update(&block[..repeat % batch * size]);
+        } else {
+            for _ in 0..repeat {
+                feed(prefix, ids, |data| hash.update(data));
             }
         }
         lines::to_hex(&hash.finalize())
@@ -1363,7 +1400,8 @@ impl Ledger {
         let mut slots = Vec::new();
         let mut counts = BTreeMap::new();
         let width = watch_period(ids);
-        let copies = ids.len().checked_div(width).unwrap_or(1) * repeat;
+        let block_len = ids.len();
+        let copies = block_len.checked_div(width).unwrap_or(1) * repeat;
         let ids = &ids[..width];
         let mut read_claim = self.claim_views();
         let mut range = WatchRange::detect(ids).map(|seq| WatchPages::new(WatchKeys::Decimal(seq), width));
@@ -1434,8 +1472,8 @@ impl Ledger {
             read = end;
         }
         if let Some(out) = phases {
-            while out.len() < width * copies {
-                out.extend_from_within(..out.len().min(width * copies - out.len()));
+            while out.len() < block_len {
+                out.extend_from_within(..out.len().min(block_len - out.len()));
             }
         }
         order.truncate(through);
@@ -7661,4 +7699,26 @@ fn releasing_a_claim_range_cannot_cancel_its_replacement() {
     ledger.release_claims(active);
     ledger.track_edits(std::iter::once((&"x2".into(), None)));
     assert!(ledger.tracked.lock().unwrap().is_none());
+}
+
+#[test]
+fn watch_block_retains_only_input_labels_even_for_periodic_ids() {
+    use lines::Document;
+    let mut ledger = Ledger::default();
+    ledger.add(0, "deposit p 100").unwrap();
+    ledger.add(0, "offer 가-a p 10").unwrap();
+    let mut labels = Vec::new();
+    for width in [1, 2, 170, 171, 205] {
+        let ids = ["a", "b"].repeat(width);
+        for copies in [1, 7, 8, 13, 32768 / ids.len()] {
+            let full = ids.repeat(copies);
+            let (expected, expanded) = ledger.watch_prefixed_phases("가-", &full, "revision");
+            let (token, counts) = ledger.watch_phase_block("가-", &ids, "revision", copies, Some(&mut labels)).unwrap();
+            assert_eq!(token, expected);
+            assert_eq!(labels.len(), ids.len());
+            assert_eq!(labels.repeat(copies), expanded);
+            assert_eq!(counts["offered"], width * copies);
+            assert_eq!(counts["missing"], width * copies);
+        }
+    }
 }
