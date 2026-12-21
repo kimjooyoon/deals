@@ -2480,21 +2480,57 @@ impl Ledger {
         digits: usize,
         numbers: std::iter::StepBy<std::ops::Range<u32>>,
     ) -> bool {
+        self.phase_positions(marker, prefix, digits, numbers, |_| false) == Some(true)
+    }
+
+    pub fn phase_range_changes(
+        &self,
+        marker: &PhaseMarker,
+        prefix: &str,
+        digits: usize,
+        numbers: std::iter::StepBy<std::ops::Range<u32>>,
+    ) -> Option<Vec<usize>> {
+        let mut positions = Vec::new();
+        self.phase_positions(marker, prefix, digits, numbers, |i| {
+            positions.push(i);
+            true
+        })?;
+        positions.sort_unstable();
+        positions.dedup();
+        Some(positions)
+    }
+
+    fn phase_positions(
+        &self,
+        marker: &PhaseMarker,
+        prefix: &str,
+        digits: usize,
+        numbers: std::iter::StepBy<std::ops::Range<u32>>,
+        visit: impl FnMut(usize) -> bool,
+    ) -> Option<bool> {
         let sessions = self.sessions.lock().unwrap();
-        let Some(history) = &sessions.history else { return false };
+        let history = sessions.history.as_ref()?;
         if !std::sync::Arc::ptr_eq(&history.epoch, &marker.0) {
-            return false;
+            return None;
         }
-        let n = history.sequence - marker.1;
+        let n = history.sequence.checked_sub(marker.1)?;
         if n > history.ids.len() as u64 {
-            return false;
+            return None;
         }
         if n == 0 {
-            return true;
+            return Some(true);
         }
         let count = numbers.len();
-        let Some(range) = WatchRange::numbered(prefix, digits, numbers) else { return false };
-        !history.ids.iter().rev().take(n as usize).any(|id| range.position(id).is_some_and(|i| i < count))
+        let range = WatchRange::numbered(prefix, digits, numbers)?;
+        Some(
+            history
+                .ids
+                .iter()
+                .rev()
+                .take(n as usize)
+                .filter_map(|id| range.position(id).filter(|&i| i < count))
+                .all(visit),
+        )
     }
 
     fn record_phase(&mut self, id: &str, phase: Phase, doubted: bool) {
@@ -7813,4 +7849,22 @@ fn phase_markers_respect_width_stride_and_history_loss() {
     drop((old, recent, next, marker));
     l.record_phase("other", Phase::Paid, false);
     assert!(l.sessions.lock().unwrap().history.is_none());
+}
+
+#[test]
+fn phase_positions_are_unique_sorted_and_bounded_by_history() {
+    let mut ledger = Ledger::default();
+    let marker = ledger.phase_marker();
+    let changes = |l: &Ledger| l.phase_range_changes(&marker, "한", 3, (998..1005).step_by(2));
+    assert_eq!(changes(&ledger), Some(vec![]));
+    assert_eq!(changes(&Ledger::default()), None);
+    for id in ["한1000", "한1004", "한998", "한1004", "한999", "한01000", "한1006", "한996", "a1002"] {
+        ledger.record_phase(id, Phase::Paid, false);
+    }
+    for _ in 9..256 {
+        ledger.record_phase("한1000", Phase::Paid, false);
+    }
+    assert_eq!(changes(&ledger), Some(vec![0, 1, 3]));
+    ledger.record_phase("x", Phase::Paid, false);
+    assert_eq!(changes(&ledger), None);
 }
