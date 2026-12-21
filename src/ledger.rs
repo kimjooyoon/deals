@@ -657,11 +657,62 @@ struct TrackedClaims {
 // Zero means unedited. A nonzero code selects the original phase and maker,
 // including the distinct case of an absent claim. Only allocate after 64 runs.
 struct ScatteredClaims {
-    codes: Box<[u8]>,
+    codes: ClaimCodes,
     priors: Vec<Option<(Phase, Name)>>,
 }
 
+// For one prior state, grow a power-of-two bitmap to cover the
+// highest edit. On the first different prior switch to one byte per position.
+enum ClaimCodes {
+    Single(Vec<u64>),
+    Mixed(Box<[u8]>),
+}
+
+fn marked(words: &[u64]) -> impl Iterator<Item = usize> + '_ {
+    words.iter().enumerate().flat_map(|(i, &word)| {
+        let mut bits = word;
+        std::iter::from_fn(move || {
+            if bits == 0 {
+                return None;
+            }
+            let offset = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            Some(i * 64 + offset)
+        })
+    })
+}
+
 impl ScatteredClaims {
+    fn contains(&self, i: usize) -> bool {
+        match &self.codes {
+            ClaimCodes::Single(words) => words.get(i / 64).is_some_and(|w| w & (1 << (i % 64)) != 0),
+            ClaimCodes::Mixed(bytes) => bytes[i] != 0,
+        }
+    }
+
+    fn mark(&mut self, count: usize, range: std::ops::Range<usize>, code: u8) {
+        if let ClaimCodes::Single(words) = &mut self.codes {
+            if code == 1 {
+                let len = range.end.div_ceil(64);
+                if words.len() < len {
+                    words.resize(len.next_power_of_two(), 0);
+                }
+                for i in range {
+                    words[i / 64] |= 1 << (i % 64);
+                }
+                return;
+            }
+            let mut bytes = vec![0; count].into_boxed_slice();
+            for i in marked(words) {
+                bytes[i] = 1;
+            }
+            self.codes = ClaimCodes::Mixed(bytes);
+        }
+        if let ClaimCodes::Mixed(bytes) = &mut self.codes {
+            bytes[range].fill(code);
+        }
+    }
+
     fn code(&mut self, prior: Option<(Phase, Name)>) -> Option<u8> {
         if let Some(i) = self.priors.iter().position(|p| *p == prior) {
             return Some((i + 1) as u8);
@@ -674,10 +725,10 @@ impl ScatteredClaims {
     }
 
     fn from_runs(count: usize, runs: Vec<ClaimRun>) -> Self {
-        let mut edits = Self { codes: vec![0; count].into_boxed_slice(), priors: Vec::new() };
+        let mut edits = Self { codes: ClaimCodes::Single(Vec::new()), priors: Vec::new() };
         for run in runs {
             let code = edits.code(run.prior).expect("at most 64 original runs");
-            edits.codes[run.start as usize..run.end as usize].fill(code);
+            edits.mark(count, run.start as usize..run.end as usize, code);
         }
         edits
     }
@@ -776,9 +827,18 @@ impl Ledger {
             }
         }
         if let Some(edits) = scattered {
-            for (i, &code) in edits.codes.iter().enumerate() {
-                if code != 0 {
-                    emit(i as u32, &edits.priors[usize::from(code) - 1])?;
+            match &edits.codes {
+                ClaimCodes::Single(words) => {
+                    for i in marked(words) {
+                        emit(i as u32, &edits.priors[0])?;
+                    }
+                }
+                ClaimCodes::Mixed(bytes) => {
+                    for (i, &code) in bytes.iter().enumerate() {
+                        if code != 0 {
+                            emit(i as u32, &edits.priors[usize::from(code) - 1])?;
+                        }
+                    }
                 }
             }
         }
@@ -793,12 +853,12 @@ impl Ledger {
             let original =
                 || target.map(|by| (Phase::Offered, by)).or_else(|| self.open.view(id).map(|c| (c.phase, c.by.into())));
             if let Some(edits) = &mut tracked.scattered {
-                if edits.codes[i] == 0 {
+                if !edits.contains(i) {
                     let Some(code) = edits.code(original()) else {
                         *slot = None;
                         break;
                     };
-                    edits.codes[i] = code;
+                    edits.mark(tracked.count, i..i + 1, code);
                 }
                 continue;
             }
@@ -826,7 +886,7 @@ impl Ledger {
                     *slot = None;
                     break;
                 };
-                edits.codes[i as usize] = code;
+                edits.mark(tracked.count, i as usize..i as usize + 1, code);
                 tracked.scattered = Some(Box::new(edits));
             } else {
                 runs.insert(at, ClaimRun { start: i, end: i + 1, prior });
@@ -7815,7 +7875,7 @@ fn scattered_claim_edits_keep_first_state_and_release_storage_after_streaming() 
         let tracked = guard.as_ref().unwrap();
         assert!(tracked.runs.is_empty());
         let edits = tracked.scattered.as_ref().unwrap();
-        assert_eq!(edits.codes.len(), 32768);
+        assert!(matches!(&edits.codes, ClaimCodes::Mixed(bytes) if bytes.len() == 32768));
         assert_eq!(edits.priors.len(), 4);
     }
     let mut expected = [0, 1, 2].into_iter().chain((4..32768).step_by(2)).chain([32767]);
@@ -7862,5 +7922,42 @@ fn scattered_claim_edits_bound_positions_and_original_states_before_visiting() {
         let active = count == 32768 && makers == 64;
         assert_eq!(result.is_some(), active);
         assert_eq!(visited, if active { 65 } else { 0 });
+    }
+}
+
+#[test]
+fn scattered_claim_bitmap_grows_then_promotes_without_losing_first_edits() {
+    for promote in [false, true] {
+        let mut ledger = Ledger::default();
+        let mut marker = ledger.track_claims("x", 1, (0..32768).step_by(1)).unwrap();
+        let mut expected = BTreeMap::new();
+        for i in (0..=128).step_by(2).chain([63, 127, 255, 256, 16385, 32766, 0, 63]) {
+            let id: Name = format!("x{i}").as_str().into();
+            ledger.track_edits(std::iter::once((&id, None)));
+            expected.insert(i, None);
+            if i == 128 || i == 32766 {
+                let guard = ledger.tracked.lock().unwrap();
+                let edits = guard.as_ref().unwrap().scattered.as_ref().unwrap();
+                let ClaimCodes::Single(words) = &edits.codes else { panic!() };
+                let bytes = words.capacity() * size_of::<u64>();
+                eprintln!("last={i} bitmap_bytes={bytes}");
+                assert!(bytes <= if i == 128 { 32 } else { 4096 });
+            }
+        }
+        if promote {
+            for i in [63, 32765, 256, 129, 32766] {
+                let id: Name = format!("x{i}").as_str().into();
+                ledger.track_edits(std::iter::once((&id, Some("m".into()))));
+                expected.entry(i).or_insert(Some((Phase::Offered, "m")));
+            }
+        }
+        let mut expected = expected.into_iter();
+        ledger
+            .visit_claim_changes(&mut marker, |number, _, prior| {
+                assert_eq!(expected.next(), Some((number, prior)));
+                Some(())
+            })
+            .unwrap();
+        assert_eq!(expected.next(), None);
     }
 }
