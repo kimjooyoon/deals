@@ -2228,7 +2228,7 @@ pub struct Ledger {
     ids: ListIds,
     changed: HashMap<Name, Vec<Name>>,
     rebuild: bool,
-    over: Log<Claim>,
+    over: Log<Receipt>,
     purchases: Map<Purchases>,
     sources: lines::Table,
     source_rows: lines::Array<u32>,
@@ -3140,11 +3140,11 @@ struct Payment {
     payer: Name,
     reward: Purse,
     bond: Purse,
-    archive: lines::Prepared<Claim>,
+    archive: lines::Prepared<Receipt>,
 }
 
 impl Payment {
-    fn new(claim: Claim, archive: lines::Prepared<Claim>) -> Self {
+    fn new(claim: Claim, archive: lines::Prepared<Receipt>) -> Self {
         debug_assert_eq!(claim.phase, Phase::Paid);
         debug_assert_eq!(claim.amount, claim.reward.sum());
         debug_assert_eq!(claim.stake, Purse::default());
@@ -3154,7 +3154,7 @@ impl Payment {
 
 enum Ending {
     Pay(Payment),
-    Other(Box<Claim>, Option<lines::Prepared<Claim>>),
+    Other(Box<Claim>, Option<lines::Prepared<Receipt>>),
 }
 
 #[derive(Default)]
@@ -3180,11 +3180,80 @@ impl<N> Claim<N> {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+struct Receipt<N = Name> {
+    phase: Phase,
+    is_doubted: bool,
+    by: N,
+    payer: N,
+    amount: u64,
+    paid_free: u32,
+    offered: u64,
+    since: u64,
+    details: Option<ReceiptDetails<N>>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct ReceiptDetails<N> {
+    disputed_by: N,
+    judged_by: N,
+    proof: N,
+    content: Option<u64>,
+}
+
+impl From<Claim> for Receipt {
+    fn from(c: Claim) -> Self {
+        let details = if c.disputed_by.is_empty() && c.judged_by.is_empty() && c.proof.is_empty() && c.content.is_none()
+        {
+            None
+        } else {
+            Some(ReceiptDetails {
+                disputed_by: c.disputed_by,
+                judged_by: c.judged_by,
+                proof: c.proof,
+                content: c.content,
+            })
+        };
+        Self {
+            phase: c.phase,
+            is_doubted: c.is_doubted,
+            by: c.by,
+            payer: c.payer,
+            amount: c.amount,
+            paid_free: c.paid_free,
+            offered: c.offered,
+            since: c.since,
+            details,
+        }
+    }
+}
+
+impl<N: Default> From<Receipt<N>> for Claim<N> {
+    fn from(r: Receipt<N>) -> Self {
+        let ReceiptDetails { disputed_by, judged_by, proof, content } = r.details.unwrap_or_default();
+        Self {
+            phase: r.phase,
+            is_doubted: r.is_doubted,
+            by: r.by,
+            payer: r.payer,
+            amount: r.amount,
+            paid_free: r.paid_free,
+            offered: r.offered,
+            since: r.since,
+            disputed_by,
+            judged_by,
+            proof,
+            content,
+            ..Self::default()
+        }
+    }
+}
+
 impl Claim {
     fn archive(
         &mut self,
-        prepare: impl FnOnce(&Self) -> Result<lines::Prepared<Self>, String>,
-    ) -> Result<Option<lines::Prepared<Self>>, String> {
+        prepare: impl FnOnce(&Receipt) -> Result<lines::Prepared<Receipt>, String>,
+    ) -> Result<Option<lines::Prepared<Receipt>>, String> {
         if !self.phase.is_over() {
             return Ok(None);
         }
@@ -3195,8 +3264,9 @@ impl Claim {
                 u32::try_from(self.reward.split_fee().1.free).map_err(|_| "Reward exceeds receipt limit")?;
         }
         let held = (self.reward, self.bond, self.stake);
-        (self.reward, self.bond, self.stake) = Default::default();
-        let record = prepare(self);
+        let receipt = Receipt::from(std::mem::take(self));
+        let record = prepare(&receipt);
+        *self = receipt.into();
         (self.reward, self.bond, self.stake) = held;
         record.map(Some)
     }
@@ -3242,14 +3312,15 @@ impl Ledger {
     }
 
     fn find_into(&self, id: &str, buffer: &mut Name) -> Option<Claim> {
-        self.open.rows.get(id).map(|c| self.open.expand_into(c.0, buffer)).or_else(|| self.over.get(id))
+        self.open.rows.get(id).map(|c| self.open.expand_into(c.0, buffer)).or_else(|| self.over.get(id).map(Into::into))
     }
 
-    fn views<'a, T: Deserialize<'a>>(
+    fn views<'a, R: Deserialize<'a> + Into<T>, T>(
         &'a self,
         mut active: impl FnMut(&str) -> Option<T>,
     ) -> impl FnMut(&str) -> Option<T> {
-        let mut archive = self.over.views::<T>();
+        let mut read = self.over.views::<R>();
+        let mut archive = move |id: &str| read(id).map(Into::into);
         let mut closed = false;
         move |id| {
             let first = if closed { archive(id) } else { active(id) };
@@ -3262,12 +3333,14 @@ impl Ledger {
     }
 
     pub fn claim_views<'a>(&'a self) -> impl FnMut(&str) -> Option<Claim<&'a str>> {
-        self.views(self.open.views())
+        self.views::<Receipt<&str>, _>(self.open.views())
     }
 
     fn phase_views(&self) -> impl FnMut(&str) -> WatchedPhase {
         let mut active = self.open.rows.views(OpenRow::borrowed);
-        self.views(move |id| active(id).expect("same claim layout").map(|OpenRow(c)| (c.phase, c.is_doubted)))
+        self.views::<(Phase, bool), _>(move |id| {
+            active(id).expect("same claim layout").map(|OpenRow(c)| (c.phase, c.is_doubted))
+        })
     }
 
     pub fn phase_labels(&self) -> impl FnMut(&str) -> Option<&'static str> {
@@ -3287,9 +3360,9 @@ impl Ledger {
         let mut found = None;
         self.sources.find(key, |slot| {
             let row = self.source_rows[slot as usize];
-            if let Some((id, claim)) = self.over.entry_view::<Claim<&str>>(row)
+            if let Some((id, claim)) = self.over.entry_view::<Receipt<&str>>(row)
                 && claim.by == maker
-                && claim.proof == proof
+                && claim.details.as_ref().map_or("", |d| d.proof) == proof
             {
                 found = Some((slot as usize, id));
             }
@@ -3670,11 +3743,15 @@ impl Ledger {
     }
 
     pub fn claims(&self) -> BTreeMap<String, Claim> {
-        self.over.all().chain(self.open.from("").map(|(id, claim)| (id.to_string(), claim))).collect()
+        self.over
+            .all()
+            .map(|(id, r)| (id, r.into()))
+            .chain(self.open.from("").map(|(id, claim)| (id.to_string(), claim)))
+            .collect()
     }
 
     pub fn bought(&self, payer: &str) -> impl Iterator<Item = (String, Claim)> {
-        self.over.of(0, payer)
+        self.over.of(0, payer).map(|(id, r)| (id, r.into()))
     }
 
     fn purchase_totals(&self, payer: &str) -> Purchases {
@@ -3693,7 +3770,7 @@ impl Ledger {
     }
 
     pub fn ordered<'a>(&'a self, maker: &str, product: &str) -> impl Iterator<Item = (String, Claim)> + use<'a> {
-        self.over.of(2, &name!("{maker} {product}"))
+        self.over.of(2, &name!("{maker} {product}")).map(|(id, r)| (id, r.into()))
     }
 
     pub fn failed(&self, maker: &str, product: &str) -> u64 {
@@ -3713,7 +3790,7 @@ impl Ledger {
             move |id: &str| id.strip_prefix(start).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'));
         let open = self.open.from(start).take_while(move |(id, _)| id.starts_with(start));
         let open = open.map(|(id, claim)| (id.to_string(), claim));
-        open.chain(self.over.of(1, first(start))).filter(move |(id, _)| is_called(id))
+        open.chain(self.over.of(1, first(start)).map(|(id, r)| (id, r.into()))).filter(move |(id, _)| is_called(id))
     }
 
     pub fn due<N>(claim: &Claim<N>) -> u64 {
@@ -4389,11 +4466,11 @@ impl Ledger {
         name!("{maker} {product}")
     }
 
-    fn record_purchases(&mut self, payer: Name, prior: Prior<Claim>, mut totals: Purchases) {
+    fn record_purchases(&mut self, payer: Name, prior: Prior<Receipt>, mut totals: Purchases) {
         self.mark_activity(&payer);
         match prior {
             Prior::Empty if totals.jobs < 2 => return,
-            Prior::One(first) => totals.record(&first),
+            Prior::One(first) => totals.record(&first.into()),
             _ => {}
         }
         if totals.jobs > 0 {
@@ -4406,7 +4483,7 @@ impl Ledger {
         }
     }
 
-    fn apply(&mut self, mut change: Change, archive: Option<lines::Prepared<Claim>>) {
+    fn apply(&mut self, mut change: Change, archive: Option<lines::Prepared<Receipt>>) {
         if let Some((place, part)) = change.issued {
             add(&mut self.state.issued, part);
             self.put(&place, &mut None, |purse| add(purse, part));
@@ -4839,10 +4916,56 @@ fn archive_fault() -> Result<(), String> {
 }
 
 #[test]
+fn archived_receipts_restore_claims_and_preserve_live_escrow() {
+    let mut ledger = Ledger::default();
+    for phase in Phase::ALL.into_iter().filter(|p| p.is_over()) {
+        for bits in 0..32 {
+            let mut claim = Claim {
+                by: "판매자".into(),
+                payer: "구매자".into(),
+                phase,
+                amount: 500,
+                offered: 128,
+                since: 100000,
+                is_doubted: bits & 16 != 0,
+                reward: Purse { free: 400, earned: 100 },
+                bond: Purse { free: 1, earned: 2 },
+                stake: Purse { free: 3, earned: 4 },
+                disputed_by: if bits & 1 != 0 { "disputer" } else { "" }.into(),
+                judged_by: if bits & 2 != 0 { "judge" } else { "" }.into(),
+                proof: if bits & 4 != 0 { "증빙" } else { "" }.into(),
+                content: (bits & 8 != 0).then_some(0),
+                ..Claim::default()
+            };
+            let mut expected = claim.clone();
+            if phase == Phase::Paid {
+                expected.paid_free = expected.reward.split_fee().1.free as u32;
+            }
+            assert!(claim.archive(|_| Err("prepare".into())).is_err());
+            assert_eq!(claim, expected);
+            let prepared = claim
+                .archive(|r| {
+                    assert_eq!(r.details.is_some(), bits & 15 != 0);
+                    Log::prepare(r)
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(claim, expected);
+            let id = format!("{phase:?}-{bits}");
+            ledger.over.commit(&id, ["payer", "job", "product"], prepared);
+            (expected.reward, expected.bond, expected.stake) = Default::default();
+            assert_eq!(ledger.find(&id), Some(expected.clone()));
+            assert_eq!(ledger.claim_views()(&id), Some(expected.borrowed()));
+            assert_eq!(ledger.phase_views()(&id), Some((phase, expected.is_doubted)));
+        }
+    }
+}
+
+#[test]
 fn a_matching_table_hash_alone_cannot_select_another_source() {
     let mut ledger = Ledger::default();
     let claim = Claim { by: "maker".into(), proof: "proof".into(), ..Claim::default() };
-    ledger.over.push("job", ["", "", ""], &claim).unwrap();
+    ledger.over.push("job", ["", "", ""], &claim.into()).unwrap();
     ledger.sources.push("same bucket");
     ledger.source_rows.push(0);
     assert!(ledger.source_slot("same bucket", "maker", "proof").is_some());
