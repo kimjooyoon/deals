@@ -2983,7 +2983,7 @@ impl Ledger {
     pub fn exact_rewards(&self, who: &str, cost: u64, limit: usize) -> impl ExactSizeIterator<Item = u64> + use<> {
         // Only amounts can be computed out of index order. Probe enough rows to
         // bound the cost of switching even when matches cluster at the end.
-        let probe = (self.open.rows.scan_bound() / 8).max(256);
+        let probe = (self.open.rows.scan_bound() / 32).max(256);
         let best = match self.select_values(who, cost, limit, true, probe, |_, _, _, _| ()) {
             Some((_, best)) => best,
             None => self.scan_rewards(who, cost, limit),
@@ -2996,16 +2996,36 @@ impl Ledger {
         let mut best = std::collections::BinaryHeap::new();
         let mut floor = cost;
         let mut sources = self.paid_sources(who);
-        for c in self.open.values() {
-            if c.phase != Phase::Offered
-                || c.payer == who
-                || (!c.by.is_empty() && c.by != who)
-                || !c.proof.starts_with("sha256-")
-            {
+        let mut matches = |proof| str::starts_with(proof, "sha256-") && sources.lookup(proof).is_some();
+        // Codes are local to one snapshot. Dense scans need just one bit per
+        // repeated proof for this maker, without retaining expanded strings.
+        let slots = self.open.proofs.len();
+        let eligible = if self.open.rows.scan_bound() >= 4 * slots {
+            let mut eligible = vec![0u8; slots.div_ceil(8)];
+            for i in 0..slots {
+                if self.open.counts[i] != 0 && matches(self.open.proof_at(i)) {
+                    eligible[i / 8] |= 1 << (i % 8);
+                }
+            }
+            eligible
+        } else {
+            Vec::new()
+        };
+        for row in self.open.rows.value_views(OpenRow::borrowed) {
+            let c = row.expect("same claim layout").0;
+            if c.phase != Phase::Offered || c.payer == who || (!c.by.is_empty() && c.by != who) {
                 continue;
             }
             let earned = c.reward.split_fee().1.earned;
-            if earned <= floor || sources.lookup(c.proof).is_none() {
+            if earned <= floor {
+                continue;
+            }
+            let paid = match OpenClaims::code(c.proof) {
+                Some(i) if !eligible.is_empty() => eligible[i / 8] & (1 << (i % 8)) != 0,
+                Some(i) => matches(self.open.proof_at(i)),
+                None => matches(c.proof),
+            };
+            if !paid {
                 continue;
             }
             if best.len() < limit {
@@ -3102,7 +3122,7 @@ impl Ledger {
             }
             // Keep a continuous miss run for later seeks. Otherwise switch only
             // while the price index is far from filling the requested prefix.
-            if scanned == probe && best.len() <= limit / 4 && heap.is_empty() && range.count < probe {
+            if scanned == probe && best.len() <= limit / 5 && heap.is_empty() && range.count < probe {
                 return None;
             }
             let earned = c.reward.split_fee().1.earned;
@@ -5685,6 +5705,53 @@ fn ranked_proofs_match_a_full_sort_before_and_after_displacements() {
             assert_eq!(orders.collect::<Vec<_>>(), expected);
         }
     }
+}
+
+#[test]
+fn exact_scan_bits_follow_each_maker_across_slot_reuse_and_density_changes() {
+    use lines::Document;
+    let mut ledger = Ledger::default();
+    ledger.add(0, "deposit p 10000000").unwrap();
+    let proof = |i: usize| format!("sha256-{}", check::hash(&[i as u8]));
+    let compare = |ledger: &Ledger| {
+        for maker in ["m", "n", "none"] {
+            for (cost, limit) in [(0, 512), (0, 1), (19, 31), (200, 10)] {
+                let expected: Vec<_> = ledger.ranked_exact(maker, cost, limit).1.map(|job| job.2).collect();
+                let actual = ledger.scan_rewards(maker, cost, limit);
+                assert!(actual.into_iter().map(|(std::cmp::Reverse(n), ())| n).eq(expected));
+            }
+        }
+    };
+    for i in [0, 7, 8, 63, 64, 93, 94, 103, 104, 128] {
+        let maker = if i % 2 == 0 { "m" } else { "n" };
+        ledger.add(0, &format!("offer s{i} p 10 {}", proof(i))).unwrap();
+        ledger.add(0, &format!("prove s{i} {maker} {i:02x}")).unwrap();
+    }
+    for j in 0..6 {
+        for i in 0..129 {
+            ledger.add(0, &format!("offer j{i}.{j} p {} {}", 20 + i, proof(i))).unwrap();
+        }
+        if j == 1 || j == 5 {
+            ledger.settle();
+            assert_eq!(ledger.open.proofs.len(), 129);
+            compare(&ledger);
+            drop(ledger.parts());
+        }
+    }
+    let old = ledger.open.rows.get("j128.5").unwrap().0.proof;
+    for j in 0..6 {
+        ledger.add(0, &format!("cancel j128.{j} p")).unwrap();
+    }
+    for j in 0..3 {
+        ledger.add(0, &format!("offer new{j} p 250 {}", proof(200))).unwrap();
+    }
+    ledger.settle();
+    assert_eq!(ledger.open.proofs.len(), 129);
+    compare(&ledger);
+    assert_eq!(ledger.open.rows.get("new2").unwrap().0.proof, old);
+    ledger.add(0, "prove new1 n c8").unwrap();
+    ledger.settle();
+    compare(&ledger);
 }
 
 #[test]
