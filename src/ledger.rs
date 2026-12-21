@@ -651,6 +651,36 @@ struct TrackedClaims {
     range: WatchRange,
     count: usize,
     runs: Vec<ClaimRun>,
+    scattered: Option<Box<ScatteredClaims>>,
+}
+
+// Zero means unedited. A nonzero code selects the original phase and maker,
+// including the distinct case of an absent claim. Only allocate after 64 runs.
+struct ScatteredClaims {
+    codes: Box<[u8]>,
+    priors: Vec<Option<(Phase, Name)>>,
+}
+
+impl ScatteredClaims {
+    fn code(&mut self, prior: Option<(Phase, Name)>) -> Option<u8> {
+        if let Some(i) = self.priors.iter().position(|p| *p == prior) {
+            return Some((i + 1) as u8);
+        }
+        if self.priors.len() == 64 {
+            return None;
+        }
+        self.priors.push(prior);
+        Some(self.priors.len() as u8)
+    }
+
+    fn from_runs(count: usize, runs: Vec<ClaimRun>) -> Self {
+        let mut edits = Self { codes: vec![0; count].into_boxed_slice(), priors: Vec::new() };
+        for run in runs {
+            let code = edits.code(run.prior).expect("at most 64 original runs");
+            edits.codes[run.start as usize..run.end as usize].fill(code);
+        }
+        edits
+    }
 }
 
 // Half-open positions in the watched progression, sorted and disjoint.
@@ -672,13 +702,18 @@ impl Ledger {
         let count = numbers.len();
         let range = WatchRange::numbered(prefix, digits, numbers)?;
         let marker = ClaimMarker(std::sync::Arc::new(()));
-        *self.tracked.lock().unwrap() =
-            Some(Box::new(TrackedClaims { marker: ClaimMarker(marker.0.clone()), range, count, runs: Vec::new() }));
+        *self.tracked.lock().unwrap() = Some(Box::new(TrackedClaims {
+            marker: ClaimMarker(marker.0.clone()),
+            range,
+            count,
+            runs: Vec::new(),
+            scattered: None,
+        }));
         Some(marker)
     }
 
     /// Drain each edited ID's original phase and maker (None for a new ID).
-    /// Large maps still expire at 1/16 of the tracked count (64 to 1024 IDs).
+    /// Maps expire beyond 64 runs or 1/16 of the tracked count (64 to 1024 IDs).
     /// Use visit_claim_changes to stream dense runs without this allocation.
     pub fn claim_changes(&self, marker: &mut ClaimMarker) -> Option<BTreeMap<Name, Option<(Phase, Name)>>> {
         let mut changes = BTreeMap::new();
@@ -689,8 +724,9 @@ impl Ledger {
         Some(changes)
     }
 
-    /// Stream up to 64 runs in numeric order with one ID buffer. On None discard
-    /// partial results and rescan. No ledger lock is held during callbacks.
+    /// Stream edits in numeric order with one ID buffer. Beyond 64 runs, ranges
+    /// of up to 32768 positions can retain up to 64 distinct original states.
+    /// On None discard partial results and rescan. Callbacks run without a lock.
     pub fn visit_claim_changes(
         &self,
         marker: &mut ClaimMarker,
@@ -711,12 +747,13 @@ impl Ledger {
         if !std::sync::Arc::ptr_eq(&tracked.marker.0, &marker.0) {
             return None;
         }
-        if tracked.runs.is_empty() {
+        if tracked.runs.is_empty() && tracked.scattered.is_none() {
             return Some(());
         }
         if collect
-            && tracked.runs.iter().map(|r| (r.end - r.start) as usize).sum::<usize>()
-                > (tracked.count / 16).clamp(64, 1024)
+            && (tracked.scattered.is_some()
+                || tracked.runs.iter().map(|r| (r.end - r.start) as usize).sum::<usize>()
+                    > (tracked.count / 16).clamp(64, 1024))
         {
             *slot = None;
             return None;
@@ -725,14 +762,24 @@ impl Ledger {
         let (mut id, first, step, digits) = (stem.to_string(), *first, *step, *digits);
         let prefix = id.len();
         let runs = std::mem::take(&mut tracked.runs);
+        let scattered = tracked.scattered.take();
         drop(slot);
+        let mut emit = |i: u32, prior: &Option<(Phase, Name)>| {
+            let number = (first + step * i as i64) as u32;
+            id.truncate(prefix);
+            write!(id, "{number:0digits$}").ok()?;
+            visit(number, &id, prior.as_ref().map(|(phase, by)| (*phase, by.as_str())))
+        };
         for run in runs {
-            let prior = run.prior.as_ref().map(|(phase, by)| (*phase, by.as_str()));
             for i in run.start..run.end {
-                let number = (first + step * i as i64) as u32;
-                id.truncate(prefix);
-                write!(id, "{number:0digits$}").ok()?;
-                visit(number, &id, prior)?;
+                emit(i, &run.prior)?;
+            }
+        }
+        if let Some(edits) = scattered {
+            for (i, &code) in edits.codes.iter().enumerate() {
+                if code != 0 {
+                    emit(i as u32, &edits.priors[usize::from(code) - 1])?;
+                }
             }
         }
         Some(())
@@ -743,6 +790,18 @@ impl Ledger {
         let Some(tracked) = slot else { return };
         for (id, target) in ids {
             let Some(i) = tracked.range.position(id).filter(|&i| i < tracked.count) else { continue };
+            let original =
+                || target.map(|by| (Phase::Offered, by)).or_else(|| self.open.view(id).map(|c| (c.phase, c.by.into())));
+            if let Some(edits) = &mut tracked.scattered {
+                if edits.codes[i] == 0 {
+                    let Some(code) = edits.code(original()) else {
+                        *slot = None;
+                        break;
+                    };
+                    edits.codes[i] = code;
+                }
+                continue;
+            }
             // Positions are strictly below the length of a half-open u32 range.
             let i = i as u32;
             let runs = &mut tracked.runs;
@@ -750,8 +809,7 @@ impl Ledger {
             if runs.get(at).is_some_and(|r| r.start <= i) {
                 continue;
             }
-            let prior =
-                target.map(|by| (Phase::Offered, by)).or_else(|| self.open.view(id).map(|c| (c.phase, c.by.into())));
+            let prior = original();
             let left = at > 0 && runs[at - 1].end == i && runs[at - 1].prior == prior;
             let right = runs.get(at).is_some_and(|r| r.start == i + 1 && r.prior == prior);
             if left {
@@ -759,8 +817,17 @@ impl Ledger {
             } else if right {
                 runs[at].start = i;
             } else if runs.len() == 64 {
-                *slot = None;
-                break;
+                if tracked.count > 32768 {
+                    *slot = None;
+                    break;
+                }
+                let mut edits = ScatteredClaims::from_runs(tracked.count, std::mem::take(runs));
+                let Some(code) = edits.code(prior) else {
+                    *slot = None;
+                    break;
+                };
+                edits.codes[i as usize] = code;
+                tracked.scattered = Some(Box::new(edits));
             } else {
                 runs.insert(at, ClaimRun { start: i, end: i + 1, prior });
             }
@@ -7728,4 +7795,72 @@ fn paid_sources_keep_hits_and_misses_local_to_one_maker_and_snapshot() {
     let mut fresh = ledger.paid_sources("m");
     assert_eq!(fresh.lookup(&proofs[0]).unwrap(), "new0");
     assert_eq!(fresh.lookup(&proofs[6]).unwrap(), "new6");
+}
+
+#[test]
+fn scattered_claim_edits_keep_first_state_and_release_storage_after_streaming() {
+    let mut ledger = Ledger::default();
+    let start = u32::MAX - 65536;
+    let mut marker = ledger.track_claims("주문", 11, (start..u32::MAX).step_by(2)).unwrap();
+    let name = |i: u32| -> Name { format!("주문{:011}", start + 2 * i).as_str().into() };
+    // Include a multi-position run before spilling and repeat edits on both sides.
+    for i in [0, 1, 2].into_iter().chain((4..32768).step_by(2).rev()) {
+        let target = (i > 2).then(|| if i % 4 == 0 { "a".into() } else { "b".into() });
+        ledger.track_edits(std::iter::once((&name(i), target)));
+        ledger.track_edits(std::iter::once((&name(i), Some("other".into()))));
+    }
+    ledger.track_edits(std::iter::once((&name(32767), Some("last".into()))));
+    {
+        let guard = ledger.tracked.lock().unwrap();
+        let tracked = guard.as_ref().unwrap();
+        assert!(tracked.runs.is_empty());
+        let edits = tracked.scattered.as_ref().unwrap();
+        assert_eq!(edits.codes.len(), 32768);
+        assert_eq!(edits.priors.len(), 4);
+    }
+    let mut expected = [0, 1, 2].into_iter().chain((4..32768).step_by(2)).chain([32767]);
+    ledger
+        .visit_claim_changes(&mut marker, |number, id, prior| {
+            assert!(ledger.tracked.try_lock().is_ok());
+            let i = expected.next().unwrap();
+            assert_eq!(number, start + 2 * i);
+            assert_eq!(id, name(i).as_str());
+            let maker = if i == 32767 {
+                "last"
+            } else if i % 4 == 0 {
+                "a"
+            } else {
+                "b"
+            };
+            assert_eq!(prior, (i > 2).then_some((Phase::Offered, maker)));
+            Some(())
+        })
+        .unwrap();
+    assert!(expected.next().is_none());
+    assert!(ledger.tracked.lock().unwrap().as_ref().unwrap().scattered.is_none());
+    ledger.track_edits(std::iter::once((&name(0), Some("fresh".into()))));
+    assert_eq!(ledger.claim_changes(&mut marker).unwrap()[&name(0)], Some((Phase::Offered, "fresh".into())));
+}
+
+#[test]
+fn scattered_claim_edits_bound_positions_and_original_states_before_visiting() {
+    for (count, makers) in [(32768, 64), (32768, 65), (32769, 1)] {
+        let mut ledger = Ledger::default();
+        let mut marker = ledger.track_claims("x", 1, (0..count).step_by(1)).unwrap();
+        for i in 0..65 {
+            let id: Name = format!("x{}", i * 2).as_str().into();
+            let maker: Name = format!("m{}", i % makers).as_str().into();
+            ledger.track_edits(std::iter::once((&id, Some(maker))));
+        }
+        let mut visited = 0;
+        let result = ledger.visit_claim_changes(&mut marker, |number, _, prior| {
+            assert_eq!(number, visited * 2);
+            assert_eq!(prior.unwrap().1, format!("m{}", visited % makers));
+            visited += 1;
+            Some(())
+        });
+        let active = count == 32768 && makers == 64;
+        assert_eq!(result.is_some(), active);
+        assert_eq!(visited, if active { 65 } else { 0 });
+    }
 }
