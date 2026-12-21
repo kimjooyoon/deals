@@ -3999,11 +3999,18 @@ impl lines::Document for Ledger {
     fn prepare_append<'a>(&mut self, statements: impl Iterator<Item = &'a str>) {
         let (mut payments, mut key_bytes) = (0, 0usize);
         for statement in statements {
-            let mut words = statement.split_whitespace();
-            if !matches!(words.next(), Some("reuse" | "prove")) {
-                return;
-            }
-            key_bytes = key_bytes.saturating_add(words.next().map_or(0, str::len));
+            // The canonical form has single spaces. Only the size hint uses
+            // this shortcut. Validation still parses every field in add.
+            let width = if let Some(("reuse" | "prove", rest)) = statement.split_once(' ') {
+                rest.split_once(' ').map_or(rest.len(), |(key, _)| key.len())
+            } else {
+                let mut words = statement.split_whitespace();
+                if !matches!(words.next(), Some("reuse" | "prove")) {
+                    return;
+                }
+                words.next().map_or(0, str::len)
+            };
+            key_bytes = key_bytes.saturating_add(width);
             payments += 1;
         }
         // Lines already applied one statement. Include a full 1024-order arrival page.
