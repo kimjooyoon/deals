@@ -3143,6 +3143,7 @@ enum Ending {
 #[derive(Default)]
 struct Change {
     issued: Option<(Place, Purse)>,
+    remaining: Option<(Name, Purse)>,
     moves: Vec<(Place, Place, Purse)>,
     claim: Option<(Name, Claim)>,
     proof_target: Option<Name>,
@@ -3706,11 +3707,13 @@ impl Ledger {
             if claim.phase == wanted { Ok(claim) } else { Err(format!("{id} is {:?}, not {wanted:?}", claim.phase)) }
         };
         let person = |who: &str| Place::Person(who.into());
-        let spend = |who: &str, amount: u64| {
-            let mut purse = self.purse(&person(who));
+        let debit = |who: &str, amount: u64| {
+            let mut purse = self.people.get(who).unwrap_or_default();
             let has = purse.sum();
-            purse.take(amount).ok_or_else(|| format!("{who} has only {has}"))
+            let paid = purse.take(amount).ok_or_else(|| format!("{who} has only {has}"))?;
+            Ok::<_, String>((paid, purse))
         };
+        let spend = |who: &str, amount| debit(who, amount).map(|(paid, _)| paid);
         let new = |payer: &str, by: &str, amount: u64| {
             let (payer, by, offered, since) = (payer.into(), by.into(), self.day, self.day);
             Claim { payer, by, amount, offered, since, ..Claim::default() }
@@ -3767,9 +3770,9 @@ impl Ledger {
                 if self.has(id) {
                     return Err(format!("there is a claim {id} already"));
                 }
-                let reward = spend(payer, more_than_fee(n)?)?;
-                change.moves = vec![(person(payer), Place::Reward(id.into()), reward)];
-                let mut claim = new(payer, by, reward.sum());
+                let (reward, remaining) = debit(payer, more_than_fee(n)?)?;
+                change.remaining = Some((payer.into(), remaining));
+                let mut claim = Claim { reward, ..new(payer, by, reward.sum()) };
                 if !proof.is_empty() {
                     buffer.clear();
                     buffer.push_str(proof);
@@ -3802,8 +3805,9 @@ impl Ledger {
                     return Err(format!("{id} needs no claim: prove it"));
                 }
                 let bond = bond(claim.amount);
-                let bond = spend(who, bond).map_err(|e| format!("{e}, and the bond is {bond}"))?;
-                change.moves = vec![(person(who), Place::Bond(id.into()), bond)];
+                let (bond, remaining) = debit(who, bond).map_err(|e| format!("{e}, and the bond is {bond}"))?;
+                change.remaining = Some((who.into(), remaining));
+                claim.bond = bond;
                 (claim.by, claim.phase, claim.since) = (who.into(), Phase::Open, self.day);
                 change.brings = content.first().map(|content| check::bytes(content)).transpose()?.is_some();
                 change.claim = Some((id.into(), claim));
@@ -4356,6 +4360,14 @@ impl Ledger {
         if let Some((place, part)) = change.issued {
             add(&mut self.state.issued, part);
             self.put(&place, &mut None, |purse| add(purse, part));
+        }
+        if let Some((who, remaining)) = change.remaining {
+            self.mark_activity(&who);
+            if remaining.sum() == 0 {
+                self.people.remove_owned(who);
+            } else {
+                self.people.insert(who, remaining);
+            }
         }
         for (from, to, part) in change.moves {
             let rest =

@@ -2492,3 +2492,33 @@ fn batch_rule_warning_checks_the_entire_program_before_testing_a_dot() {
         assert!(crate::rules_accept_dot(rules).is_err());
     }
 }
+
+#[test]
+fn escrow_commits_mixed_balances_only_after_validation() {
+    for saved in [false, true] {
+        let mut l = run("grant p 3\ndeposit p 9\ngrant m 11\ndeposit m 29");
+        if saved {
+            drop(l.parts());
+        }
+        let (watch, _) = l.watch_activity(&["p", "m"], "start");
+        let start = all(l.places());
+        l.check("offer job p 10 m").unwrap();
+        assert_eq!(all(l.places()), start);
+        add(&mut l, "offer job p 10 m").unwrap();
+        assert_eq!(has(&l, "p"), (0, 2));
+        assert_eq!(l.find("job").unwrap().reward, Purse { free: 3, earned: 7 });
+        if saved {
+            drop(l.parts());
+        }
+        let pending = all(l.places());
+        assert!(add(&mut l, "claim job m zz").is_err());
+        l.check("claim job m").unwrap();
+        assert_eq!(all(l.places()), pending);
+        assert_eq!(l.find("job").unwrap().phase, Phase::Offered);
+        add(&mut l, "claim job m").unwrap();
+        assert_eq!(has(&l, "m"), (0, 0));
+        assert_eq!(l.find("job").unwrap().bond, Purse { free: 11, earned: 29 });
+        assert_eq!(l.activity_changes(&watch, "escrow").unwrap().1, vec![(0, l.activity("p")), (1, l.activity("m"))]);
+        assert_eq!(l.places().map(|(_, p)| p.sum()).sum::<u64>(), 1052);
+    }
+}
