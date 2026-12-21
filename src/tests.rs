@@ -589,6 +589,40 @@ const FACTORS: &str = r#"(memory (export "memory") 1)
                     (i64.const 1000036000099)))))"#;
 
 #[test]
+fn ranked_proof_views_keep_eligibility_ties_and_text_kinds() {
+    let (check, module) = program(FACTORS);
+    let words = "starts 안녕".as_bytes();
+    let text = format!("check-{}", sha(words));
+    let digest = format!("sha256-{}", sha(b"x"));
+    let mut state = run(&format!("{check}\ncheck {}\ndeposit p 100000\ndeposit m 10000", hex(words)));
+    for proof in [&module, &text, &digest, &format!("check-{}", sha(b"missing"))] {
+        assert_eq!(state.has_text_rules(proof), state.rules(proof).is_some());
+    }
+    assert!(state.has_text_rules(&text));
+    let compare = |state: &Ledger| {
+        for who in ["p", "m", "other"] {
+            let expected: Vec<_> = state
+                .offers(who, true, u64::MAX)
+                .map(|(id, c)| (id.to_string(), c.amount, c.proof.to_string()))
+                .collect();
+            let actual: Vec<_> =
+                state.ranked_proof_offers(who).map(|(id, c)| (id.into_owned(), c.amount, c.proof.to_owned())).collect();
+            assert_eq!(actual, expected);
+        }
+    };
+    for i in 0..132 {
+        let (payer, maker) = [("p", ""), ("p", " m"), ("p", " other"), ("m", "")][i % 4];
+        let price = [79, 80, 81][i % 3];
+        let proof = [&module, &text, &digest][i % 3];
+        add(&mut state, &format!("offer job{i:03} {payer} {price}{maker} {proof}")).unwrap();
+    }
+    compare(&state);
+    add(&mut state, "cancel job000 p").unwrap();
+    add(&mut state, &format!("prove job001 m {}", hex("안녕하세요".as_bytes()))).unwrap();
+    compare(&state);
+}
+
+#[test]
 fn a_program_can_judge_what_nobody_knew_before() {
     let (check, name) = program(FACTORS);
     let start = format!("{check}\ndeposit ann 100\noffer o ann 20 bob {name}");

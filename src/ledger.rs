@@ -3635,6 +3635,16 @@ impl Ledger {
         })
     }
 
+    /// Borrow the same proof offers as offers(who, true, u64::MAX), assigned first on ties.
+    pub fn ranked_proof_offers<'a>(
+        &'a self,
+        who: &'a str,
+    ) -> impl Iterator<Item = (std::borrow::Cow<'a, str>, Claim<&'a str>)> + 'a {
+        merge(self.proof_offers(who, true, u64::MAX), self.proof_offers(who, false, u64::MAX), |a, b| {
+            a.1.amount >= b.1.amount
+        })
+    }
+
     fn dense_market(&self, who: &str, public: bool, assigned: bool) -> bool {
         let bound = self.open.rows.scan_bound().div_ceil(4);
         let open = if public { self.lists.prefix_len("p ", bound) } else { 0 };
@@ -4096,6 +4106,12 @@ impl Ledger {
         let line = self.text.as_ref().ok_or("no document")?.line(at).map_err(|e| e.to_string())?;
         let digits = events::words_in(&EVENTS, &line, &mut [""; 6])?.get(3).copied().unwrap_or_default();
         Ok(String::from_utf8(check::bytes(digits)?).unwrap_or_else(|_| digits.to_owned()))
+    }
+
+    /// Only registered checks are considered. Validation excludes NUL from
+    /// text rules and requires the WebAssembly magic (starting with NUL) for modules.
+    pub fn has_text_rules(&self, proof: &str) -> bool {
+        proof.strip_prefix("check-").and_then(|hash| self.checks.get(hash)).is_some_and(|hex| !hex.starts_with("00"))
     }
 
     /// The rules in words that `check-HASH` stands for, if it isn't another program.
