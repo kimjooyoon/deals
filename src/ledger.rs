@@ -763,6 +763,14 @@ impl Ledger {
         Some(marker)
     }
 
+    /// Stop recording edits only if this cursor still owns the tracked range.
+    pub fn release_claims(&self, marker: ClaimMarker) {
+        let mut slot = self.tracked.lock().unwrap();
+        if slot.as_ref().is_some_and(|t| std::sync::Arc::ptr_eq(&t.marker.0, &marker.0)) {
+            *slot = None;
+        }
+    }
+
     /// Drain each edited ID's original phase and maker (None for a new ID).
     /// Maps expire beyond 64 runs or 1/16 of the tracked count (64 to 1024 IDs).
     /// Use visit_claim_changes to stream dense runs without this allocation.
@@ -7960,4 +7968,23 @@ fn scattered_claim_bitmap_grows_then_promotes_without_losing_first_edits() {
             .unwrap();
         assert_eq!(expected.next(), None);
     }
+}
+
+#[test]
+fn releasing_a_claim_range_cannot_cancel_its_replacement() {
+    let mut ledger = Ledger::default();
+    let start = |l: &Ledger| l.track_claims("x", 1, (0..32768).step_by(1)).unwrap();
+    let old = start(&ledger);
+    let mut active = start(&ledger);
+    ledger.track_edits(std::iter::once((&"x1".into(), None)));
+    ledger.release_claims(old);
+    assert_eq!(ledger.claim_changes(&mut active).unwrap().len(), 1);
+    for i in 0..65 {
+        let id: Name = format!("x{}", i * 2).as_str().into();
+        ledger.track_edits(std::iter::once((&id, None)));
+    }
+    assert!(ledger.tracked.lock().unwrap().as_ref().unwrap().scattered.is_some());
+    ledger.release_claims(active);
+    ledger.track_edits(std::iter::once((&"x2".into(), None)));
+    assert!(ledger.tracked.lock().unwrap().is_none());
 }
