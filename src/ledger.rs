@@ -66,6 +66,22 @@ pub enum Phase {
 }
 
 impl Phase {
+    const ALL: [Self; 9] = [
+        Self::Offered,
+        Self::Cancelled,
+        Self::Ignored,
+        Self::Open,
+        Self::Disputed,
+        Self::Paid,
+        Self::Refuted,
+        Self::Lapsed,
+        Self::Given,
+    ];
+
+    fn bucket(self, doubted: bool) -> usize {
+        if self == Self::Disputed && doubted { Self::ALL.len() } else { self as usize }
+    }
+
     pub fn is_over(self) -> bool {
         !matches!(self, Phase::Offered | Phase::Open | Phase::Disputed)
     }
@@ -3099,6 +3115,7 @@ impl<'a> PaidSources<'a> {
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct State {
+    phase_totals: [u64; Phase::ALL.len() + 1],
     pub day: u64,
     pub ended: u64,
     pub lapsed: u64,
@@ -3638,6 +3655,18 @@ impl Ledger {
         let own = self.index(&format!("{target} {who}"), &dear(assigned));
         let all = self.index(kind, &dear(public)).filter(move |(.., c)| c.payer != who);
         merge(own, all, |a, b| a.2.amount >= b.2.amount).map(|(_, id, claim)| (id, claim))
+    }
+
+    pub fn phase_totals(&self) -> BTreeMap<&'static str, u64> {
+        Phase::ALL
+            .into_iter()
+            .map(|p| (p, false))
+            .chain([(Phase::Disputed, true)])
+            .filter_map(|(phase, doubted)| {
+                let n = self.state.phase_totals[phase.bucket(doubted)];
+                (n != 0).then(|| (phase.label(doubted), n))
+            })
+            .collect()
     }
 
     pub fn claims(&self) -> BTreeMap<String, Claim> {
@@ -4266,6 +4295,9 @@ impl lines::Document for Ledger {
             && ended.iter().all(|(_, end)| matches!(end, Ending::Pay(_)))
             && (!self.rebuild || self.open.rows.prefix_len("", ended.len() * 16 + 1) <= ended.len() * 16)
             && self.lists.prefix_len("", ended.len() * 32 + 1) <= ended.len() * 32;
+        if already_removed {
+            self.state.phase_totals[Phase::Open as usize] -= ended.len() as u64;
+        }
         let limit = ended.len() + ended.len() / 8;
         let open = already_removed.then(|| self.open.rows.prefix_len("", limit + 1));
         if open == Some(ended.len()) {
@@ -4343,6 +4375,7 @@ impl Ledger {
         let (fee, mut credit) = reward.split_fee();
         add(&mut credit, bond);
         add(&mut self.state.fees, fee);
+        self.state.phase_totals[Phase::Paid as usize] += 1;
         self.record_phase(id, Phase::Paid, false);
         credit
     }
@@ -4426,6 +4459,7 @@ impl Ledger {
                 self.pay(id, Payment::new(claim, archive.unwrap()), None);
                 return;
             }
+            self.state.phase_totals[phase.bucket(claim.is_doubted)] += 1;
             self.record_phase(&id, phase, claim.is_doubted);
             if phase == Phase::Offered {
                 self.demand_changed(&id, &claim, true);
@@ -4475,6 +4509,9 @@ impl Ledger {
         self.open
             .rows
             .update(id.clone(), |there| before = std::mem::replace(there, next.map(OpenRow)).map(|row| row.0));
+        if let Some(old) = &before {
+            self.state.phase_totals[old.phase.bucket(old.is_doubted)] -= 1;
+        }
         if let Some(old) = before.as_ref().filter(|c| c.phase == Phase::Offered) {
             self.demand_changed(&id, old, false);
             self.exact_offer_changed(old, false);
@@ -4855,6 +4892,8 @@ fn deadlines_alone_allow_bulk_indexing_but_a_settled_payer_keeps_incremental_upd
         assert_eq!(before.len(), 5);
         assert_eq!(before["x1023"], Some((Phase::Open, "bob".into())));
         assert_eq!(ledger.find("x1023").unwrap().phase, Phase::Paid);
+        assert_eq!(ledger.phase_totals()["paid"], 1025);
+        assert_eq!(ledger.phase_totals().values().sum::<u64>(), 1025 + u64::from(settled));
     }
 }
 

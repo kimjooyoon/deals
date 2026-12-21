@@ -91,6 +91,11 @@ fn no_order_of_events_makes_tokens_or_pays_early() {
             };
             let in_time = today < started[c as usize] + WINDOW;
             let (places, claims) = (all(ledger.places()), ledger.claims());
+            let mut totals = std::collections::BTreeMap::new();
+            for c in claims.values() {
+                *totals.entry(c.phase_name()).or_insert(0u64) += 1;
+            }
+            assert_eq!(ledger.phase_totals(), totals, "before {line}");
             let expected = places.iter().fold((0, 0), |(people, held), (place, purse)| match place {
                 Place::Person(_) => (people + purse.sum(), held),
                 Place::Reward(_) | Place::Bond(_) | Place::Stake(_) => (people, held + purse.sum()),
@@ -110,6 +115,7 @@ fn no_order_of_events_makes_tokens_or_pays_early() {
                 assert_eq!(*rows, payers.map(|p| ledger.activity(p)), "{line}");
             }
             if refused {
+                assert_eq!(ledger.phase_totals(), totals, "after {line}");
                 assert_eq!(ledger.audited_balances(), expected);
                 assert!(all(ledger.places()) == places && ledger.claims() == claims, "{line}");
                 continue;
