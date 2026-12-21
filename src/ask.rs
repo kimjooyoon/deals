@@ -47,11 +47,18 @@ pub const TOOL: Tool<Ledger> = Tool {
     ],
 };
 
-fn show(purse: Purse) -> Value {
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum ShownPurse {
+    Earned(u64),
+    Split { earned: Option<u64>, free: u64 },
+}
+
+fn show(purse: Purse) -> Option<ShownPurse> {
     match purse {
-        Purse { free: 0, earned: 0 } => Value::Null,
-        Purse { free: 0, earned } => earned.into(),
-        Purse { free, earned } => json!({"free": free, "earned": (earned > 0).then_some(earned)}),
+        Purse { free: 0, earned: 0 } => None,
+        Purse { free: 0, earned } => Some(ShownPurse::Earned(earned)),
+        Purse { free, earned } => Some(ShownPurse::Split { earned: (earned > 0).then_some(earned), free }),
     }
 }
 
@@ -78,19 +85,41 @@ impl Phase {
     }
 }
 
-fn show_claim(id: &str, claim: &Claim) -> Value {
-    json!({
-        "claim": id, "by": claim.by, "payer": claim.payer, "phase": claim.phase_name(),
-        "due_on_day": matches!(claim.phase, Phase::Open | Phase::Disputed).then(|| Ledger::due(claim)),
-        "amount": (claim.phase == Phase::Given).then_some(claim.amount),
-        "reward": show(claim.reward), "bond": show(claim.bond),
-        "stake": show(claim.stake),
-    })
+#[derive(serde::Serialize)]
+struct ClaimAnswer<'a> {
+    amount: Option<u64>,
+    bond: Option<ShownPurse>,
+    by: &'a str,
+    claim: &'a str,
+    due_on_day: Option<u64>,
+    payer: &'a str,
+    phase: &'static str,
+    reward: Option<ShownPurse>,
+    stake: Option<ShownPurse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    today: Option<u64>,
+}
+
+impl<N: AsRef<str>> Claim<N> {
+    pub fn answer<'a>(&'a self, id: &'a str, today: Option<u64>) -> impl serde::Serialize + 'a {
+        ClaimAnswer {
+            amount: (self.phase == Phase::Given).then_some(self.amount),
+            bond: show(self.bond),
+            by: self.by.as_ref(),
+            claim: id,
+            due_on_day: matches!(self.phase, Phase::Open | Phase::Disputed).then(|| Ledger::due(self)),
+            payer: self.payer.as_ref(),
+            phase: self.phase_name(),
+            reward: show(self.reward),
+            stake: show(self.stake),
+            today,
+        }
+    }
 }
 
 fn list(ledger: &Ledger, question: &str, list: &str, from: &str) -> Value {
     let mut rest = ledger.list(list, from);
-    let shown: Vec<Value> = rest.by_ref().take(SHOWN).map(|(_, id, claim)| show_claim(&id, &claim)).collect();
+    let shown: Vec<Value> = rest.by_ref().take(SHOWN).map(|(_, id, claim)| json!(claim.answer(&id, None))).collect();
     let more = rest.next().map(|(place, ..)| json!({"more": format!("{question} {place}")}));
     shown.into_iter().chain(more).collect()
 }
@@ -106,8 +135,7 @@ fn balance(ledger: &Ledger, argument: &str) -> Result<Value, String> {
 impl Ledger {
     pub fn inspect(&self, id: &str) -> Result<(Claim, Value), String> {
         let claim = self.find(id).ok_or_else(|| format!("there is no claim {id}"))?;
-        let mut shown = show_claim(id, &claim);
-        shown["today"] = self.day.into();
+        let shown = json!(claim.answer(id, Some(self.day)));
         Ok((claim, shown))
     }
 }

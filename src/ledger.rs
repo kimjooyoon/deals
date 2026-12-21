@@ -3670,7 +3670,7 @@ impl Ledger {
         open.chain(self.over.of(1, first(start))).filter(move |(id, _)| is_called(id))
     }
 
-    pub fn due(claim: &Claim) -> u64 {
+    pub fn due<N>(claim: &Claim<N>) -> u64 {
         claim.since + if claim.phase == Phase::Disputed && !claim.is_doubted { JUDGE_WINDOW } else { WINDOW }
     }
 

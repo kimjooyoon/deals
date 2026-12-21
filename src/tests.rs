@@ -2522,3 +2522,16 @@ fn escrow_commits_mixed_balances_only_after_validation() {
         assert_eq!(l.places().map(|(_, p)| p.sum()).sum::<u64>(), 1052);
     }
 }
+
+#[test]
+fn claim_answers_preserve_purse_shapes_and_list_fields() {
+    let l = run("grant p 3\ndeposit p 7\ngrant m 40\noffer a p 10 m\nclaim a m");
+    let expected = json!({"amount":null,"bond":{"earned":null,"free":40},"by":"m","claim":"a",
+        "due_on_day":WINDOW,"payer":"p","phase":"open","reward":{"earned":7,"free":3},"stake":null});
+    assert_eq!(ask(&l, "balance", "p")["held"][0], expected);
+    let mut detail = expected;
+    detail["today"] = json!(0);
+    assert_eq!(ask(&l, "claim", "a"), detail);
+    let mut read = l.claim_views();
+    assert_eq!(json!(read("a").unwrap().answer("a", Some(0))), detail);
+}
