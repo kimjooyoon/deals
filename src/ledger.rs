@@ -4004,9 +4004,9 @@ impl lines::Document for Ledger {
         if payments < 1023 || self.rebuild {
             return;
         }
-        // Every successful proof closes one distinct offer. Only rebuild if at most
-        // one survivor per eight payments remains. A failed append discards this state.
-        let limit = payments + payments / 8;
+        // Each remaining proof closes one offer. Allow one survivor per original
+        // statement, including the first. Failed appends discard this state.
+        let limit = payments * 2 + 1;
         if self.open.rows.prefix_len("", limit + 1) > limit {
             return;
         }
@@ -4171,7 +4171,7 @@ impl lines::Document for Ledger {
             && ended.iter().all(|(_, end)| matches!(end, Ending::Pay(_)))
             && (!self.rebuild || self.open.rows.prefix_len("", ended.len() * 16 + 1) <= ended.len() * 16)
             && self.lists.prefix_len("", ended.len() * 32 + 1) <= ended.len() * 32;
-        // As with proof batches, rebuild when at most one survivor remains
+        // For scheduled payments, rebuild when at most one survivor remains
         // per eight payments. Count only far enough to decide both cases.
         let limit = ended.len() + ended.len() / 8;
         let open = already_removed.then(|| self.open.rows.prefix_len("", limit + 1));
@@ -5248,15 +5248,19 @@ fn reuse_keeps_source_identity_across_hits_evictions_and_replacement_proofs() {
 }
 
 #[test]
-fn dense_proof_batches_rebuild_only_near_exhaustion_and_keep_deadlines() {
+fn dense_proof_batches_rebuild_at_half_and_keep_deadlines() {
     use lines::Document;
     let hash = format!("sha256-{}", check::hash(b"x"));
     for (n, left, due, expected) in [
         (1022, 0, false, false),
         (1023, 0, false, true),
         (1023, 127, false, true),
-        (1023, 128, false, false),
-        (1024, 129, false, false),
+        (1023, 128, false, true),
+        (1023, 1024, false, true),
+        (1023, 1025, false, false),
+        (1024, 1025, true, true),
+        (1024, 1026, true, false),
+        (1024, 129, false, true),
         (1024, 128, true, true),
         (1024, 10, false, true),
         (1024, 0, false, true),
