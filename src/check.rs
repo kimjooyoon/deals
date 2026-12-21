@@ -1,15 +1,3 @@
-//! Programs that decide instead of a judge whether some content is what was wanted.
-//!
-//! Such a program is a WebAssembly module that exports `memory` and `check(start: i32, length: i32) -> i32`, and gives 1
-//! for content that is right. The content is put behind the memory that the module starts with. It sees
-//! nothing but the content. It has no floating point numbers, and what it may compute is counted in steps, not
-//! in time, so it decides the same on every computer.
-//!
-//! If the content is code, the program can try it: it may import `run(i64) -> i64` from `content`, which calls the `run`
-//! that the content exports, a module of its own. The two share their steps, and nothing else. Everybody can read the
-//! program, so one that tries only a few numbers gets code that knows just these. It should take them from the bytes
-//! of the content, which whoever writes the code can't choose freely.
-
 use std::fmt::Display;
 
 use sha2::{Digest, Sha256};
@@ -20,12 +8,10 @@ use crate::rules::{CHECK_PAGES, CHECK_STEPS, PROOF_BYTES};
 
 const PAGE: usize = 1 << 16;
 
-/// Is this rules in words (see `rule.rs`), and no module?
 pub fn rules(program: &[u8]) -> Option<&str> {
     if program.starts_with(b"\0asm") { None } else { std::str::from_utf8(program).ok() }
 }
 
-/// Can this check anything?
 pub fn valid(program: &[u8]) -> Result<(), String> {
     match rules(program) {
         Some(rules) => rule::check(rules),
@@ -35,13 +21,11 @@ pub fn valid(program: &[u8]) -> Result<(), String> {
 
 pub fn accepts(program: &[u8], content: &[u8]) -> Result<bool, String> {
     match rules(program) {
-        // (all of it is text, or it can't be what the rules mean)
         Some(rules) => std::str::from_utf8(content).map_or(Ok(false), |content| rule::accept(rules, content)),
         None => run(program, Some(content)),
     }
 }
 
-/// The bytes that hexadecimal digits stand for.
 pub fn bytes(hex: &str) -> Result<Vec<u8>, String> {
     if hex.len() > 2 * PROOF_BYTES as usize {
         return Err(format!("this has more than {PROOF_BYTES} bytes"));
@@ -80,8 +64,6 @@ fn wrong(error: impl Display) -> String {
     format!("the check fails: {error}")
 }
 
-/// Starts a program and asks it about this content, or says why it can't check anything. Without content it only starts,
-/// and code to try does nothing.
 fn run(program: &[u8], content: Option<&[u8]>) -> Result<bool, String> {
     let mut config = Config::default();
     config.consume_fuel(true).floats(false);

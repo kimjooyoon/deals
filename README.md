@@ -3,5 +3,5 @@
 # deals
 
 ```json
-{"execution":"none","graph":"spec/graph.json","in":"all prerequisite IDs","list":"cargo formal graph --list","order":"dependencies first","out":"result types","roots":["ledger","offer","claim","prove","reuse","dispute","usage"],"select":"cargo formal graph ID..."}
+{"_links":{"entry":{"argv":["cargo","formal"],"href":"formal:graph"}}}
 ```

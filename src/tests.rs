@@ -1,5 +1,3 @@
-//! Attacks on the ledger.
-
 use lines::dice::rounds;
 use lines::{Document, Store, Text, Value, json};
 
@@ -15,7 +13,6 @@ fn ledger() -> Ledger {
     Ledger::new(Text::Memory(String::new()))
 }
 
-/// Adds a line as a store does it before a question.
 fn add(ledger: &mut Ledger, line: &str) -> Result<(), String> {
     ledger.add(0, line)?;
     ledger.settle();
@@ -57,13 +54,11 @@ fn no_order_of_events_makes_tokens_or_pays_early() {
         let [mut proved, mut paid, mut refuted, mut lapsed, mut ended] = [0; 5];
         let mut ledger = ledger();
         _ = ["judge u3", "judge u4"].map(|line| add(&mut ledger, line).unwrap());
-        // The day on which each claim was last made or cleared, kept apart from the ledger's own.
         let (mut started, mut today) = ([0; 200], 0);
         let payers = ["u0", "u1", "u2", "u3", "u4", "u0"];
         let mut baseline = (round % 64 == 0).then(|| ledger.watch_activity(&payers, "start"));
         for step in 0..120 {
             let (a, b, n) = (dice.roll(5), dice.roll(5), 1 + dice.roll(60));
-            // (names are used once, so later claims need new ones)
             let c = ledger.claims().len() as u64 + 1 - dice.roll(4).min(ledger.claims().len() as u64);
             let line = match dice.roll(if round % 2 == 0 { 17 } else { 20 }) {
                 0 => format!("grant u{a} {}", n * 5),
@@ -77,12 +72,10 @@ fn no_order_of_events_makes_tokens_or_pays_early() {
                 9 => format!("refute c{c} u{a}"),
                 10 | 11 => "day".into(),
                 17 => format!("offer c{c} u{b} {} sha256-{}", 1 + n / 4, sha(format!("{c}").as_bytes())),
-                // (often of another claim, or of the next one)
                 18 | 19 => format!("prove c{c} u{a} {}", hex(format!("{}", c + dice.roll(3) / 2).as_bytes())),
                 12 if dice.roll(4) == 0 => "season".into(),
                 13 if dice.roll(4) == 0 => format!("cancel c{c} u{b}"),
                 16 => format!("accept c{c} u{b}"),
-                // (also events that nobody thought of when this was written)
                 14 | 15 => {
                     let rolled = [dice.roll(5), dice.roll(5), c, 1 + dice.roll(60)];
                     let mut people = rolled[..2].iter().cycle();
@@ -117,7 +110,6 @@ fn no_order_of_events_makes_tokens_or_pays_early() {
                 assert_eq!(*rows, payers.map(|p| ledger.activity(p)), "{line}");
             }
             if refused {
-                // What is refused changes nothing.
                 assert_eq!(ledger.audited_balances(), expected);
                 assert!(all(ledger.places()) == places && ledger.claims() == claims, "{line}");
                 continue;
@@ -129,7 +121,6 @@ fn no_order_of_events_makes_tokens_or_pays_early() {
                 }
                 "day" => {
                     today += 1;
-                    // All that is due ends on the day, and nothing before.
                     for (id, claim) in ledger.claims() {
                         let (before, time) = (claims[&id].phase, today - started[id[1..].parse::<usize>().unwrap()]);
                         let is_over = match before {
@@ -163,7 +154,6 @@ fn no_order_of_events_makes_tokens_or_pays_early() {
                     let has_part =
                         |judge: &str| [&before.by, &before.payer, &before.disputed_by].iter().any(|p| **p == judge);
                     let is_alone = ["u3", "u4"].iter().all(|judge| *judge == who || has_part(judge));
-                    // (rolled events can name other judges)
                     let agrees = before.is_doubted && before.judged_by != who;
                     assert!(now.phase == Phase::Disputed || agrees || is_alone, "{line}");
                     started[c as usize] = today;
@@ -175,7 +165,6 @@ fn no_order_of_events_makes_tokens_or_pays_early() {
                 }
                 _ => {}
             }
-            // Free tokens and the others add up apart, so none of one kind turned into the other.
             let sum = |part: fn(&Purse) -> u64| ledger.places().map(|(_, purse)| part(&purse)).sum::<u64>();
             assert_eq!(sum(|p| p.free), ledger.issued.free, "{line}");
             assert_eq!(sum(|p| p.earned), ledger.issued.earned, "{line}");
@@ -195,7 +184,6 @@ fn no_order_of_events_makes_tokens_or_pays_early() {
                     json!({"payer":who,"day":today,"paid_jobs":expected.0,"gross_rewards":expected.1,"last_paid_day":expected.2}),
                     "{line}"
                 );
-                // (after one event or after many, as a store does it)
                 if dice.roll(4) == 0 {
                     ledger.settle();
                     lists_are_right(&ledger, &line);
@@ -221,7 +209,6 @@ fn free_tokens_cant_be_cashed_out() {
     let mut ledger = run("grant ann 1000\npay ann bob 1000\npay bob ann 900\npay ann bob 855");
     refused(&ledger, "withdraw ann 1");
     refused(&ledger, "withdraw bob 1");
-    // Neither through a claim, whoever wins it.
     let days = "day\n".repeat(WINDOW as usize);
     for end in [days, "dispute c dan\nrefute c carl".into()] {
         ledger = run(&format!("grant ann 1000\ngrant bob 1000\noffer c bob 100\nclaim c ann\n{end}"));
@@ -239,11 +226,9 @@ fn free_tokens_cant_be_saved_from_the_end_of_the_season() {
 
 #[test]
 fn no_way_around_the_fee() {
-    // In small parts.
     let parts = run(&format!("deposit ann 1900\n{}", "pay ann bob 19\n".repeat(100)));
     assert!(has(&parts, "bob").1 <= 1900 - fee(1900));
     refused(&parts, "pay ann bob 1");
-    // As a claim, paid or refuted.
     let days = "day\n".repeat(WINDOW as usize);
     let paid = run(&format!("deposit ann 400\ndeposit bob 100\noffer c bob 100\nclaim c ann\n{days}"));
     assert_eq!((has(&paid, "ann"), has(&paid, "bob")), ((0, 495), (0, 0)));
@@ -290,7 +275,6 @@ fn nobody_is_made_to_pay() {
     refused(&ledger, "claim c ann");
 }
 
-/// Eve has a friend who judges. Alone he can't take the bond of somebody who did the work, nor say the same thing twice.
 #[test]
 fn it_takes_two_judges_to_take_a_bond() {
     let one = "deposit ann 400\ndeposit eve 200\noffer c eve 100 ann\nclaim c ann\ndispute c eve\n";
@@ -313,13 +297,11 @@ fn it_takes_two_judges_to_take_a_bond() {
             .all(|(_, why)| why.contains("before day 7") && why.ends_with("; carl found it wrong"))
     );
     assert!(crate::todo(&doubted, "carl").next().is_none());
-    // Who found it right can't do so again at once.
     let cleared = run(&format!("deposit eve 100\n{two}clear c jo\ndispute c eve"));
     refused(&cleared, "clear c jo");
     assert!(cleared.check("clear c carl").is_ok());
 }
 
-/// Nobody knows who was right, so all get their own back. But nobody has to work for such a payer again.
 #[test]
 fn who_leaves_disputes_undecided_can_be_refused() {
     let start = "deposit ann 900\ndeposit eve 500\ndeposit bob 900\noffer c eve 100 ann\nclaim c ann\n";
@@ -344,8 +326,6 @@ fn who_leaves_disputes_undecided_can_be_refused() {
     }
 }
 
-/// A friend of the maker could object first, so that the payer can't, and one of the payer so that nothing is paid. A
-/// rival could have both blamed. So without a judge it is as if a stranger had said nothing, but only once.
 #[test]
 fn what_a_stranger_disputes_harms_nobody_without_a_judge() {
     let start = "deposit ann 900\ndeposit eve 500\ndeposit dan 500\noffer c eve 100 ann\nclaim c ann\n";
@@ -365,12 +345,10 @@ fn what_a_stranger_disputes_harms_nobody_without_a_judge() {
     let mut own = open;
     add(&mut own, "dispute c eve").unwrap();
     assert_eq!(own.undecided("eve"), 1);
-    // Also after a judge was there for another dispute.
     let cleared = format!("{start}dispute c dan\nclear c carl\ndispute c dan\n{}", days(JUDGE_WINDOW));
     refused(&run(&cleared), "dispute c dan");
 }
 
-/// Who disputes what they don't pay for could put a payment off for weeks, and get all back in the end.
 #[test]
 fn who_pays_can_accept_whatever_others_say() {
     let start = "deposit ann 900\ndeposit eve 500\ndeposit dan 500\noffer c eve 100 ann\nclaim c ann\n";
@@ -384,13 +362,11 @@ fn who_pays_can_accept_whatever_others_say() {
         _ = ["accept c eve", "dispute c eve", "refute c carl"].map(|line| refused(&paid, line));
         _ = ["accept c ann", "accept c dan", "accept d eve"].map(|line| refused(&run(before), line));
     }
-    // What a judge finds wrong, or the payer disputed, can't save a bond any more.
     refused(&run(&format!("{start}judge jo\ndispute c dan\nrefute c jo")), "accept c eve");
     refused(&run(&format!("{start}dispute c eve")), "accept c eve");
     refused(&run("deposit eve 500\noffer c eve 100 ann"), "accept c eve");
 }
 
-/// A rival can order more than somebody has bonds for. That is no reason to complain of them.
 #[test]
 fn who_lacks_the_bond_sends_an_offer_back() {
     let start = "deposit ann 500\ndeposit bob 500\noffer c bob 100 ann\noffer d bob 100 ann\n";
@@ -418,7 +394,6 @@ fn a_dispute_costs_the_one_who_is_wrong() {
     assert_eq!(has(&run(&format!("{disputed}\nrefute c carl")), "dan"), (0, 1000));
     let cleared = run(&format!("{disputed}\nclear c carl"));
     assert_eq!((has(&cleared, "dan"), has(&cleared, "ann")), ((0, 900), (0, 100 + 95)));
-    // So payment can't be put off for nothing, again and again.
     let again = run(&format!("{disputed}{}", "\nclear c carl\ndispute c dan".repeat(9)));
     assert_eq!(has(&again, "dan"), (0, 0));
     refused(&run(&format!("{disputed}{}\nclear c carl", "\nclear c carl\ndispute c dan".repeat(9))), "dispute c dan");
@@ -442,7 +417,6 @@ fn an_offer_can_be_for_one_only() {
     add(&mut ledger, "claim c ann").unwrap();
 }
 
-/// What came of the orders of a product, the last one first.
 fn ended(ledger: &Ledger, maker: &str, product: &str) -> Vec<(String, String, u64)> {
     ledger.ordered(maker, product).map(|(id, claim)| (id, format!("{:?}", claim.phase), claim.amount)).collect()
 }
@@ -485,7 +459,6 @@ fn everyone_signs_what_is_theirs() {
         assert!(eve.add(line).unwrap_err().contains("has to sign this") || line.starts_with("withdraw"), "{line}");
     }
     eve.add("pay eve bob 20").unwrap();
-    // Eve copies the line by which she was paid.
     let text = std::fs::read_to_string(&file).unwrap();
     let paid = text.lines().find(|line| line.starts_with("pay ann")).unwrap();
     std::fs::write(&file, format!("{text}{paid}\n")).unwrap();
@@ -544,7 +517,6 @@ fn who_lets_an_offer_wait_is_remembered() {
 
 #[test]
 fn what_can_be_proved_needs_no_bond_no_judge_and_no_wait() {
-    // (the example of the standard, FIPS 180: the hash of "abc")
     let abc = "sha256-ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
     let offered = run(&format!("deposit ann 100\noffer o ann 20 bob {abc}\noffer p ann 20 {abc}"));
     for wrong in ["prove o bob 616264", "prove o bob 6162", "prove o bob 61626", "prove o bob xx", "prove o bob abc"] {
@@ -569,13 +541,11 @@ fn what_can_be_proved_needs_no_bond_no_judge_and_no_wait() {
     refused(&ended, "prove o bob 616263");
 }
 
-/// A program for `check`, in hexadecimal digits, and its name.
 fn program(body: &str) -> (String, String) {
     let module = wat::parse_str(format!("(module {body})")).unwrap();
     (format!("check {}", hex(&module)), format!("check-{}", sha(&module)))
 }
 
-/// Wants two numbers of 8 bytes, both larger than 1, whose product is 1000036000099.
 const FACTORS: &str = r#"(memory (export "memory") 1)
     (func (export "check") (param $at i32) (param $length i32) (result i32)
         (if (i32.ne (local.get $length) (i32.const 16)) (then (return (i32.const 0))))
@@ -644,7 +614,6 @@ fn a_program_can_do_nothing_but_judge() {
     let memory = r#"(memory (export "memory") 1)"#;
     let check = |body: &str| format!(r#"(func (export "check") (param i32 i32) (result i32) {body})"#);
     let yes = check("(i32.const 1)");
-    // These can't be added at all.
     for body in [
         yes.clone(),
         memory.into(),
@@ -663,7 +632,6 @@ fn a_program_can_do_nothing_but_judge() {
     for wrong in ["check", "check 00", "check xx", "check 0061736d01000000"] {
         refused(&ledger(), wrong);
     }
-    // These can, and accept nothing.
     let time = std::time::Instant::now();
     for body in [
         "(loop (br 0)) (i32.const 1)",
@@ -682,7 +650,6 @@ fn a_program_can_do_nothing_but_judge() {
         assert_eq!(has(&offered, "bob"), (0, 0));
     }
     assert!(time.elapsed().as_secs() < 5, "{:?}", time.elapsed());
-    // What one program writes isn't there for the next one.
     let once = "(if (i32.load (i32.const 0)) (then (return (i32.const 0)))) (i32.store (i32.const 0) (i32.const 1)) (i32.const 1)";
     let (program, name) = program(&format!("{memory} {}", check(once)));
     run(&format!(
@@ -690,7 +657,6 @@ fn a_program_can_do_nothing_but_judge() {
     ));
 }
 
-/// Wants code for the whole part of a square root, and tries it with 50 numbers that it takes from the bytes of the code.
 const ROOT: &str = r#"(import "content" "run" (func $run (param i64) (result i64)))
     (memory (export "memory") 1)
     (func (export "check") (param $at i32) (param $length i32) (result i32)
@@ -715,7 +681,6 @@ const ROOT: &str = r#"(import "content" "run" (func $run (param i64) (result i64
             (br_if $try (local.get $i)))
         (i32.const 1))"#;
 
-/// Bit by bit, from the highest one.
 const RIGHT: &str = r#"(func (export "run") (param $x i64) (result i64) (local $bit i64) (local $root i64)
     (local.set $bit (i64.const 524288))
     (loop $next
@@ -736,7 +701,6 @@ fn code_is_paid_for_if_it_works() {
     let run_ = |body: &str| format!(r#"(func (export "run") (param i64) (result i64) {body})"#);
     let wrongs = [
         run_("(i64.const 1000)"),
-        // One too many, and one that forgets the lowest bit.
         RIGHT
             .replace("(local.get $root))\"", "")
             .replace("    (local.get $root))", "    (i64.add (local.get $root) (i64.const 1)))"),
@@ -747,7 +711,6 @@ fn code_is_paid_for_if_it_works() {
         run_("(loop (br 0)) (i64.const 1)"),
         run_("unreachable"),
         run_("(call 0 (local.get 0))"),
-        // It gets nothing from outside, and not the program that tries it.
         format!(r#"(import "content" "run" (func (param i64) (result i64))) {}"#, run_("(local.get 0)")),
         format!(r#"(import "check" "memory" (memory 1)) {}"#, run_("(i64.load (i32.const 0))")),
         r#"(func (export "run") (param i32) (result i32) (local.get 0))"#.into(),
@@ -769,11 +732,9 @@ fn code_is_paid_for_if_it_works() {
         assert!(offered.attempt(id, content).is_err(), "{wrong}");
     }
     assert_eq!(has(&run(&format!("{start}\nprove o bob {right}")), "bob"), (0, 19));
-    // Code may have a memory and a table of its own.
     assert_eq!(offered.attempt("o", &code(&format!("(memory 1) (table 9 funcref) {RIGHT}"))), Ok(true));
 }
 
-/// Who claims something that people judge can give it with the claim, for them to see.
 #[test]
 fn a_claim_can_bring_the_work() {
     let mut ledger = run(&format!(
@@ -817,7 +778,6 @@ fn what_is_over_is_known_for_ever() {
         let ledger = first.read().unwrap();
         (ledger.claims(), ledger.places().collect::<Vec<_>>())
     };
-    // (the second one starts from what the first one saved)
     let mut again = store();
     let ledger = again.read().unwrap();
     assert!(
@@ -838,7 +798,6 @@ fn what_is_over_is_known_for_ever() {
     std::fs::remove_dir_all(folder).unwrap();
 }
 
-/// Mal makes many small offers, with names that come first.
 #[test]
 fn many_offers_hide_nothing() {
     let mut ledger = Ledger::default();
@@ -850,7 +809,6 @@ fn many_offers_hide_nothing() {
     assert!(crate::todo(&ledger, "bob").next().is_none(), "bob can't pay a bond");
     add(&mut ledger, "deposit bob 1000").unwrap();
     assert_eq!(crate::todo(&ledger, "bob").next().unwrap().0, "claim z bob");
-    // (each answer says how to go on, and all of them together have each offer once)
     for (first, count) in [("offers", 121), ("balance mal", 120)] {
         let (mut question, mut seen) = (first.to_string(), Vec::new());
         loop {
@@ -868,7 +826,6 @@ fn many_offers_hide_nothing() {
     }
 }
 
-/// Each list has what somebody finds who looks at all claims.
 fn lists_are_right(ledger: &Ledger, line: &str) {
     let claims = ledger.claims();
     let same = |list: &str, wanted: &dyn Fn(&crate::Claim) -> bool| {
@@ -921,7 +878,6 @@ fn offers_are_seen_by_who_can_take_them() {
     );
 }
 
-/// What can be done and isn't said would wait for ever: nobody but `todo` tells an agent of it.
 #[test]
 fn nothing_that_can_be_done_is_left_out() {
     let (mut dice, mut seen) = (lines::dice::Dice(5), std::collections::BTreeSet::new());
@@ -946,7 +902,6 @@ fn nothing_that_can_be_done_is_left_out() {
             for (id, claim) in ledger.claims() {
                 let (is_payer, waited) = (claim.payer == who, ledger.day - claim.since);
                 let is_late = waited >= if claim.by.is_empty() { WINDOW } else { 1 };
-                // Left out on purpose: to give up an offer that isn't old, and what is about others and pays nothing.
                 for (event, is_wanted) in [
                     (format!("claim {id} {who}"), true),
                     (format!("clear {id} {who}"), true),
@@ -1013,7 +968,6 @@ fn rules_in_words_judge_text() {
             Err(error) => assert!(error.contains("isn't a rule") && !is_right, "{rules}: {error}"),
         }
     }
-    // A rule stands in the answers that others read, where a second line could tell them to pay somebody.
     for wrong in [
         "",
         ";",
@@ -1036,7 +990,6 @@ fn rules_in_words_judge_text() {
     }
 }
 
-/// The longest rules about the longest content.
 #[test]
 fn answers_leave_out_what_is_not_there() {
     let ledger = run("deposit ann 50\noffer a ann 20\nday");
@@ -1076,7 +1029,6 @@ fn rules_are_fast() {
     assert!(time.elapsed().as_secs() < 5, "{:?}", time.elapsed());
 }
 
-/// Mal offers a lot of free tokens just before they end. Whoever took that would work for nothing.
 #[test]
 fn an_offer_ends_with_the_tokens_that_it_promised() {
     let abc = format!("sha256-{}", sha(b"abc"));
@@ -1102,12 +1054,10 @@ fn an_offer_ends_with_the_tokens_that_it_promised() {
     refused(&after, "claim all bob");
     refused(&after, "prove part bob 616263");
     assert_eq!((has(&after, "mal"), has(&after, "ann")), ((0, 10), (0, 70)), "what is left goes back");
-    // What somebody has claimed already goes on.
     let claimed = run(&format!("{start}\nclaim all bob\nseason"));
     assert_eq!(claimed.claims()["all"].phase, Phase::Open);
 }
 
-/// The same pay for both answers, so that no judge leans to one of them, and all of it from the loser.
 #[test]
 fn a_judge_is_paid_the_same_whoever_is_right() {
     let people = ["mal", "bob", "eve"].map(|who| format!("deposit {who} 10000\n")).concat();
@@ -1128,14 +1078,12 @@ fn a_judge_is_paid_the_same_whoever_is_right() {
             "the winners"
         );
     }
-    // Free tokens can end before there is a judgement.
     let ended = run(
         "grant eve 100\ndeposit mal 20\ndeposit bob 80\njudge judy\noffer w mal 20\nclaim w bob\ndispute w eve\nseason\nclear w judy",
     );
     assert_eq!((has(&ended, "judy"), has(&ended, "bob")), ((0, 0), (0, 0)));
 }
 
-/// Bob should know before he works that Mal could dispute it and nobody would decide.
 #[test]
 fn who_could_work_for_nothing_is_told() {
     let start = "deposit mal 100\ndeposit bob 500\noffer w mal 20\n";
@@ -1149,7 +1097,6 @@ fn who_could_work_for_nothing_is_told() {
     }
 }
 
-/// Who got no answer sends a payment again.
 #[test]
 fn what_has_a_name_happens_once() {
     let mut ledger = run("deposit ann 100 in-1\npay ann bob 40 rent\nwithdraw bob 10 out-1");
@@ -1165,19 +1112,16 @@ fn what_has_a_name_happens_once() {
     }
     let claim = |id| ask(&ledger, "claim", id);
     assert_eq!((claim("rent")["amount"].clone(), claim("rent")["phase"].clone()), (40.into(), "given".into()));
-    // Nobody can take it for an offer, or the other way round.
     refused(&ledger, "offer rent ann 5");
     refused(&ledger, "claim rent bob");
     refused(&ledger, "dispute rent ann");
     add(&mut ledger, "offer work ann 5").unwrap();
     refused(&ledger, "pay ann bob 5 work");
-    // Without a name each is another one.
     _ = ["pay ann bob 10", "pay ann bob 10"].map(|line| add(&mut ledger, line).unwrap());
     assert_eq!((has(&ledger, "ann"), has(&ledger, "bob")), ((0, 35), (0, 46)));
     assert!(ended(&ledger, "bob", "").is_empty(), "it says nothing about any work");
 }
 
-/// Whoever pays a wrong name never sees the tokens again.
 #[test]
 fn a_new_name_can_look_like_another() {
     let people = ["bob", "charlie", "u1", "u21", "ann", "worker-a"].map(|who| format!("deposit {who} 100\n")).concat();
@@ -1582,7 +1526,6 @@ fn rebuilding_lists_keeps_deadlines_live_before_and_after_a_snapshot() {
     for line in ["claim j0 bob", "claim j1 bob", "dispute j1 dan", "cancel j2 payer"] {
         put(&mut batch, &mut each, line);
     }
-    // Store may compact maps before the first query. The day still needs the due index.
     drop(batch.parts());
     for _ in 0..WINDOW {
         put(&mut batch, &mut each, "day");
@@ -2452,7 +2395,6 @@ fn payment_runs_match_individual_credits_across_history_and_product_boundaries()
         }
         l.add(0, "offer keep p 23").unwrap();
     }
-    // Pending list edits force the second ledger through individual removals.
     batch.settle();
     let ids = ["k0000", "k0013.a", "k0026.nested.a", "k0000", "keep"];
     let a = batch.watch_phases(&ids, "before").0;

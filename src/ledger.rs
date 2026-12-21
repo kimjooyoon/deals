@@ -1,10 +1,3 @@
-//! The Deals Language: one event on a line, in the order in which they happened. [`EVENTS`] lists them.
-//!
-//! In a document with keys, people sign what they do themselves, judges sign what they decide, and
-//! the admin signs the rest.
-//!
-//! Every event only moves tokens from one place to another, so that none appear or vanish.
-
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, RandomState};
 
@@ -15,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use crate::check;
 use crate::rules::{BOND_MULTIPLE, FEE_PERCENT, JUDGE_WINDOW, WINDOW};
 
-/// A profitable exact-proof match with its position in the unfiltered scan.
 pub struct ExactMatch {
     pub source: Name,
     pub id: Name,
@@ -24,7 +16,6 @@ pub struct ExactMatch {
     pub scanned: usize,
 }
 
-/// Free tokens, and the others.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Purse {
     pub free: u64,
@@ -36,13 +27,11 @@ impl Purse {
         self.free + self.earned
     }
 
-    /// Actual fee and amount received, including the free part of each.
     pub fn split_fee(mut self) -> (Purse, Purse) {
         let charge = self.take(fee(self.sum())).unwrap_or_default();
         (charge, self)
     }
 
-    /// Takes tokens out, free ones first.
     fn take(&mut self, amount: u64) -> Option<Purse> {
         let free = amount.min(self.free);
         let part = Purse { free, earned: amount - free };
@@ -51,15 +40,11 @@ impl Purse {
     }
 }
 
-/// Where tokens can be.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Place {
     Person(Name),
-    /// What the payer of this claim has set aside for it.
     Reward(Name),
-    /// What the claimant loses if the claim is refuted.
     Bond(Name),
-    /// What the one who disputes this claim loses if a judge clears it.
     Stake(Name),
     Fees,
     Expired,
@@ -71,14 +56,12 @@ pub enum Phase {
     #[default]
     Offered,
     Cancelled,
-    /// Cancelled, because the only one who could claim it let days pass.
     Ignored,
     Open,
     Disputed,
     Paid,
     Refuted,
     Lapsed,
-    /// Nobody claimed it: tokens that were only handed over, under a name. It says nothing about any work.
     Given,
 }
 
@@ -90,30 +73,20 @@ impl Phase {
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Claim<N = Name> {
-    /// As long as it is only offered: the only one who can claim it, if that isn't anybody.
     pub by: N,
     pub payer: N,
-    /// The reward that was offered, or once it is paid, what was left of it.
     pub amount: u64,
-    /// Free units received from the reward after fees, at payment time. Never a holding.
     pub paid_free: u32,
     pub disputed_by: N,
-    /// The last judge who said something of it, and whether they found it wrong and another one still has to agree.
     pub judged_by: N,
     pub is_doubted: bool,
-    /// What is set aside for it now, by the payer, by the claimant, and by the one who disputes it.
     pub reward: Purse,
     pub bond: Purse,
     pub stake: Purse,
-    /// What tells whether the right content came, if the ledger can see that by itself: `sha256-HASH`, the hash of the
-    /// content, or `check-HASH`, that of a program.
     pub proof: N,
     pub phase: Phase,
-    /// Where the line starts that gave the content, if there is one.
     pub content: Option<u64>,
-    /// The day on which it was offered.
     pub offered: u64,
-    /// The day on which its window started, or that of the judges, or on which it ended.
     pub since: u64,
 }
 
@@ -162,7 +135,6 @@ impl Purchases {
     }
 }
 
-/// Paid jobs, gross rewards, last payment day, free and earned funds.
 pub type Activity = (u64, u64, Option<u64>, u64, u64);
 
 struct ActivityWatch {
@@ -199,14 +171,12 @@ impl ActivityWatch {
 }
 
 impl Ledger {
-    /// Load the same paid totals as usage without constructing an intermediate JSON object.
     pub fn activity(&self, payer: &str) -> Activity {
         let totals = self.purchase_totals(payer);
         let purse = self.people.get(payer).unwrap_or_default();
         (totals.jobs, totals.gross, totals.last, purse.free, purse.earned)
     }
 
-    /// One transient baseline. Preserve duplicate positions while reading each payer only once.
     pub fn watch_activity(&self, payers: &[&str], revision: &str) -> (String, Vec<Activity>) {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
@@ -217,14 +187,12 @@ impl Ledger {
             hash.update((payer.len() as u64).to_le_bytes());
             hash.update(payer);
         }
-        // Only the first repeating block needs an index. Keep the token bound to the full input.
         let len = payers.len();
         let width = watch_period(payers);
         let block = &payers[..width];
         let order = watch_order(block);
         let position = |i: usize| if order.is_empty() { i } else { order[i] };
         let mut rows = vec![Activity::default(); len];
-        // Size both buffers by distinct payers, including non-periodic duplicates.
         let (mut count, mut bytes) = (0, 0);
         for i in 0..width {
             let payer = block[position(i)];
@@ -272,7 +240,6 @@ impl Ledger {
         self.sessions.get_mut().unwrap().push(who, WatchEdit::Activity);
     }
 
-    /// Consume only net changes. A failed poll must not drain pending updates.
     pub fn activity_changes(&self, token: &str, revision: &str) -> Option<(String, Vec<(usize, Activity)>)> {
         let mut guard = self.activity_watch.lock().unwrap();
         let watch = guard.as_mut().filter(|w| w.token == token)?;
@@ -298,9 +265,6 @@ impl Ledger {
     }
 }
 
-/// Net changes in the first repeating block, in increasing position order.
-/// Add k * width for each k in 0..copies. Optional counts cover the full list
-/// at the same cursor, even when no positions changed.
 pub struct PhaseDelta {
     pub watch: String,
     pub changes: BTreeMap<&'static str, Vec<usize>>,
@@ -309,30 +273,18 @@ pub struct PhaseDelta {
     pub copies: usize,
 }
 
-/// Changed job IDs, once per job. Counts still include repeated positions.
 pub struct PhaseIdDelta<T = Vec<String>> {
     pub watch: String,
     pub changes: BTreeMap<&'static str, T>,
     pub counts: Option<BTreeMap<&'static str, usize>>,
 }
 
-/// IDs of one changed phase, independent of the original input list.
 pub enum PhaseIds {
-    Names {
-        prefix: String,
-        tails: Vec<String>,
-    },
-    /// Append first + rank * step with at least first.len() digits to prefix.
-    Numbers {
-        prefix: String,
-        first: String,
-        step: i64,
-        ranks: Vec<usize>,
-    },
+    Names { prefix: String, tails: Vec<String> },
+    Numbers { prefix: String, first: String, step: i64, ranks: Vec<usize> },
 }
 
 impl PhaseDelta {
-    /// Materialize all positions in input order for flat consumers.
     pub fn expand(&mut self) {
         if self.copies <= 1 {
             return;
@@ -352,10 +304,7 @@ impl PhaseDelta {
     }
 }
 
-/// One transient subscription. Neither the IDs nor the cursor enter snapshots.
 struct PhaseWatch {
-    // Only an initial token can match a fresh registration. The revision
-    // length fixes the boundary before the first length-prefixed ID.
     initial_revision_len: Option<usize>,
     counts: BTreeMap<&'static str, usize>,
     token: String,
@@ -363,7 +312,6 @@ struct PhaseWatch {
     names: String,
     slots: Vec<WatchSlot>,
     range: Option<Box<WatchPages>>,
-    /// Original input positions by ID. Empty means the positions are already consecutive.
     order: Vec<usize>,
     width: usize,
     copies: usize,
@@ -390,20 +338,15 @@ type WatchedPhase = Option<(Phase, bool)>;
 enum WatchPage {
     Same(WatchedPhase),
     Pair { states: [WatchedPhase; 2], bits: [u64; 2] },
-    // The second bit plane lives in the range, shared by all three-state pages.
     Three { states: [WatchedPhase; 3], low: [u64; 2] },
     Four { states: [WatchedPhase; 4], codes: Box<[u64; 4]> },
     Mixed(Box<[WatchedPhase; WATCH_PAGE]>),
-    // Four pending entries fit alongside the saved page pointer without
-    // increasing the size of the page table on 64-bit targets.
     Few { original: Box<WatchPage>, edits: [(u8, (Phase, bool)); 4], count: u8 },
     UniformEdit(WatchState),
     Dirty(Box<[WatchState; WATCH_PAGE]>),
 }
 
 impl WatchPage {
-    // Only allocate the upper plane when a third state appears. Sparse edits
-    // can instead use one private four-entry palette until a dense rebuild.
     fn push(&mut self, i: usize, state: WatchedPhase, high: &mut Vec<[u64; 2]>, shared_pages: Option<usize>) {
         let page = i / WATCH_PAGE;
         let i = i % WATCH_PAGE;
@@ -535,8 +478,6 @@ impl WatchPage {
     }
 }
 
-// A validated decimal progression is its own ID-to-position index.
-// The original input still determines the token and repeat period.
 struct WatchRange {
     stem: String,
     suffix: String,
@@ -548,14 +489,10 @@ struct WatchRange {
 
 enum DecimalIndex {
     Direct,
-    // Numeric rank to original input position.
     Permutation(Box<[u16]>),
-    // Strictly increasing, so each number also determines its original position.
     Sparse(Box<[u32]>),
 }
 
-// Decimal progressions already identify the input position. For packed
-// literals the page position is the rank among the live, sorted names.
 enum WatchKeys {
     Decimal(WatchRange),
     Literal(WatchNames),
@@ -567,7 +504,6 @@ struct WatchNames {
     stride: usize,
     ends: Vec<u32>,
     positions: Vec<u16>,
-    // Exclusive position boundaries, allocated only when IDs repeat.
     through: Vec<u16>,
 }
 
@@ -586,7 +522,6 @@ impl WatchNames {
             if head == 0 && tail == 0 {
                 break;
             }
-            // Compare bytes; cut only where every ID has a UTF-8 boundary.
             if !id.as_bytes().starts_with(&first.as_bytes()[..head]) {
                 head = first.bytes().zip(id.bytes()).take_while(|(a, b)| a == b).count().min(head);
             }
@@ -636,14 +571,12 @@ impl WatchNames {
 struct WatchPages {
     keys: WatchKeys,
     len: usize,
-    // A lone changed page can sit anywhere before a full table is needed.
     offset: usize,
     base: WatchedPhase,
     pages: Vec<WatchPage>,
     high: Vec<[u64; 2]>,
 }
 
-/// Cursor for one numeric range. Reloading the document or replacing the range expires it.
 pub struct ClaimMarker(std::sync::Arc<()>);
 
 struct TrackedClaims {
@@ -654,15 +587,11 @@ struct TrackedClaims {
     scattered: Option<Box<ScatteredClaims>>,
 }
 
-// Zero means unedited. A nonzero code selects the original phase and maker,
-// including the distinct case of an absent claim. Only allocate after 64 runs.
 struct ScatteredClaims {
     codes: ClaimCodes,
     priors: Vec<Option<(Phase, Name)>>,
 }
 
-// For one prior state, grow a power-of-two bitmap to cover the
-// highest edit. On the first different prior switch to one byte per position.
 enum ClaimCodes {
     Single(Vec<u64>),
     Mixed(Box<[u8]>),
@@ -734,7 +663,6 @@ impl ScatteredClaims {
     }
 }
 
-// Half-open positions in the watched progression, sorted and disjoint.
 struct ClaimRun {
     start: u32,
     end: u32,
@@ -742,8 +670,6 @@ struct ClaimRun {
 }
 
 impl Ledger {
-    /// Track first edits since the last poll without retaining unchanged claims.
-    /// Independent of the phase watch. Only active or absent claims can change.
     pub fn track_claims(
         &self,
         prefix: &str,
@@ -763,7 +689,6 @@ impl Ledger {
         Some(marker)
     }
 
-    /// Stop recording edits only if this cursor still owns the tracked range.
     pub fn release_claims(&self, marker: ClaimMarker) {
         let mut slot = self.tracked.lock().unwrap();
         if slot.as_ref().is_some_and(|t| std::sync::Arc::ptr_eq(&t.marker.0, &marker.0)) {
@@ -771,9 +696,6 @@ impl Ledger {
         }
     }
 
-    /// Drain each edited ID's original phase and maker (None for a new ID).
-    /// Maps expire beyond 64 runs or 1/16 of the tracked count (64 to 1024 IDs).
-    /// Use visit_claim_changes to stream dense runs without this allocation.
     pub fn claim_changes(&self, marker: &mut ClaimMarker) -> Option<BTreeMap<Name, Option<(Phase, Name)>>> {
         let mut changes = BTreeMap::new();
         self.drain_claim_changes(marker, true, |_, id, prior| {
@@ -783,9 +705,6 @@ impl Ledger {
         Some(changes)
     }
 
-    /// Stream edits in numeric order with one ID buffer. Beyond 64 runs, ranges
-    /// of up to 32768 positions can retain up to 64 distinct original states.
-    /// On None discard partial results and rescan. Callbacks run without a lock.
     pub fn visit_claim_changes(
         &self,
         marker: &mut ClaimMarker,
@@ -870,7 +789,6 @@ impl Ledger {
                 }
                 continue;
             }
-            // Positions are strictly below the length of a half-open u32 range.
             let i = i as u32;
             let runs = &mut tracked.runs;
             let at = runs.partition_point(|r| r.end <= i);
@@ -923,7 +841,6 @@ impl WatchRange {
             DecimalIndex::Sparse(values) => return (values[i] - values[0]) as usize,
             DecimalIndex::Permutation(positions) => positions,
         };
-        // Share the temporary inverse across phases of one permuted watch.
         if inverse.is_empty() {
             inverse.resize(positions.len(), 0);
             for (rank, &position) in positions.iter().enumerate() {
@@ -937,7 +854,6 @@ impl WatchRange {
         if ids.len() < WATCH_PAGE {
             return None;
         }
-        // Allow a literal trailer after the last decimal component.
         let numbered = ids[0].trim_end_matches(|ch: char| !ch.is_ascii_digit());
         if numbered.is_empty() {
             return None;
@@ -956,7 +872,6 @@ impl WatchRange {
         if ids.iter().enumerate().all(|(i, id)| range.position(id) == Some(i)) {
             return Some(range);
         }
-        // Bound allocation by input size even when suffixes are very far apart.
         if ids.len() > u16::MAX as usize {
             return None;
         }
@@ -994,7 +909,6 @@ impl WatchRange {
     fn number(&self, id: &str) -> Option<i64> {
         let digits = id.strip_prefix(&self.stem)?;
         let digits = if self.suffix.is_empty() { digits } else { digits.strip_suffix(&self.suffix)? };
-        // No signs, shortened padding, or alternate spellings of the same number.
         if digits.len() < self.digits
             || (digits.len() > self.digits && digits.starts_with('0'))
             || !digits.as_bytes().first()?.is_ascii_digit()
@@ -1026,7 +940,6 @@ impl WatchPages {
         Self { keys, len, offset: 0, base: None, pages: Vec::new(), high: Vec::new() }
     }
 
-    // An entirely uniform watch needs no page table.
     fn ensure_page(&mut self, i: usize, width: usize, sparse: bool) {
         let index = i / WATCH_PAGE;
         if self.pages.is_empty() && sparse {
@@ -1076,8 +989,6 @@ fn watch_index<'a>(id: &str, mut hi: usize, name: impl Fn(usize) -> &'a str) -> 
     None
 }
 
-// Any exact repetition count divides the input length. Test its prime factors
-// by comparing the sequence with a shifted copy, without allocating a prefix table.
 fn watch_period(ids: &[&str]) -> usize {
     let mut width = ids.len();
     let mut remaining = width;
@@ -1103,13 +1014,10 @@ fn watch_period(ids: &[&str]) -> usize {
 }
 
 fn watch_order(ids: &[&str]) -> Vec<usize> {
-    // Length first keeps sequential numeric IDs sorted across digit boundaries.
     if ids.is_sorted_by(|a, b| watch_key(a) <= watch_key(b)) {
         return Vec::new();
     }
     let mut order: Vec<_> = (0..ids.len()).collect();
-    // For fixed-width keys, sort the leading bytes and index in one machine word.
-    // Ties still require the full ID, including any partial UTF-8 character.
     #[cfg(target_pointer_width = "64")]
     if ids.len() <= u32::MAX as usize
         && ids[0].len() >= 4
@@ -1175,7 +1083,6 @@ impl PhaseWatch {
             && stem.strip_prefix(&self.prefix) == Some(seq.stem.as_str())
         {
             let start = i64::from(first) - seq.first;
-            // Intersect the half-open ID interval with this watch's stride.
             let bound = |delta: i64| (delta.max(0) as u64).div_ceil(seq.step as u64) as usize;
             let mut i = bound(start);
             let end = bound(start + i64::from(count)).min(range.len);
@@ -1202,7 +1109,6 @@ impl PhaseWatch {
             }
             return;
         }
-        // For short or irregular subscriptions scan the smaller side.
         let width = self.range.as_ref().map_or(self.slots.len(), |r| r.len);
         if width < usize::from(count) {
             let mut key = self.prefix.clone();
@@ -1232,7 +1138,6 @@ impl PhaseWatch {
         if let Some(range) = &mut self.range {
             range.ensure_page(i, range.len, true);
             let page = &mut range.pages[i / WATCH_PAGE - range.offset];
-            // Queue a page once even when all its rows change before the poll.
             if page.record(i % WATCH_PAGE, phase, doubted, range.high.get(i / WATCH_PAGE)) {
                 self.pending.push(i / WATCH_PAGE);
             }
@@ -1247,12 +1152,10 @@ impl PhaseWatch {
 }
 
 impl Ledger {
-    /// Replace the watch with a baseline for this ordered list at the current revision.
     pub fn watch_phases(&self, ids: &[&str], revision: &str) -> (String, Vec<Option<&'static str>>) {
         self.watch_prefixed_phases("", ids, revision)
     }
 
-    /// Watch literal prefix + suffix pairs. Store only suffixes but bind the token to full IDs.
     pub fn watch_prefixed_phases(
         &self,
         prefix: &str,
@@ -1267,7 +1170,6 @@ impl Ledger {
         (token, phases)
     }
 
-    /// Count every input position, including repeated IDs and missing claims.
     pub fn watch_phase_counts(
         &self,
         prefix: &str,
@@ -1277,8 +1179,6 @@ impl Ledger {
         self.register_phases(prefix, ids, revision, 1, None)
     }
 
-    /// Watch a repeated ordered block without materializing its expanded IDs.
-    /// Invalid requests leave the cursor and optional phase output unchanged.
     pub fn watch_repeated_phases(
         &self,
         prefix: &str,
@@ -1300,9 +1200,6 @@ impl Ledger {
         Some(self.register_phases(prefix, ids, revision, repeat, phases))
     }
 
-    /// Watch prefix + zero-padded decimal numbers without expanding the ID list.
-    /// Emit one label per number in the first block only. Counts, token and
-    /// change positions cover every copy. Invalid ranges leave the watch intact.
     pub fn watch_numbered_phases(
         &self,
         prefix: &str,
@@ -1317,8 +1214,6 @@ impl Ledger {
         self.watch_decimal(prefix, seq, width, revision, repeat, emit)
     }
 
-    /// Watch strictly increasing numbers with arbitrary gaps. Keep four bytes per
-    /// number, or just a stride when the numbers form an arithmetic progression.
     pub fn watch_sparse_phases(
         &self,
         prefix: &str,
@@ -1419,7 +1314,6 @@ impl Ledger {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
         hash.update(revision);
-        // Bind every position, including the original order within each copy.
         for _ in 0..repeat {
             for id in ids {
                 hash.update(((prefix.len() + id.len()) as u64).to_le_bytes());
@@ -1475,7 +1369,6 @@ impl Ledger {
         let mut range = WatchRange::detect(ids).map(|seq| WatchPages::new(WatchKeys::Decimal(seq), width));
         let mut active = false;
         let mut order = if range.is_some() { Vec::new() } else { watch_order(ids) };
-        // Bound the compact rank and byte offsets even for direct library callers.
         let literal = range.is_none()
             && (WATCH_PAGE..=u16::MAX as usize).contains(&width)
             && ids.iter().all(|id| id.len() <= u16::MAX as usize);
@@ -1515,7 +1408,6 @@ impl Ledger {
                 active |= live;
                 range.push(read, width, last);
             } else if live {
-                // Compact in place. Writes never reach unread positions.
                 if through != read {
                     if order.is_empty() {
                         order.extend(0..ids.len());
@@ -1578,20 +1470,16 @@ impl Ledger {
         })
     }
 
-    /// Consume net changes only when the caller still has the matching baseline.
     pub fn phase_changes(&self, token: &str, revision: &str) -> Option<(String, BTreeMap<&'static str, Vec<usize>>)> {
         let mut delta = self.phase_delta(token, revision, false)?;
         delta.expand();
         Some((delta.watch, delta.changes))
     }
 
-    /// Advance once under the watch lock. Sort only the first block.
     pub fn phase_delta(&self, token: &str, revision: &str, with_counts: bool) -> Option<PhaseDelta> {
         self.read_phase_delta(token, revision, with_counts, false)
     }
 
-    /// Return only the first position of each changed ID. Consumers must apply
-    /// the phase to all occurrences of that ID. Counts still cover every copy.
     pub fn distinct_phase_delta(&self, token: &str, revision: &str, with_counts: bool) -> Option<PhaseDelta> {
         self.read_phase_delta(token, revision, with_counts, true)
     }
@@ -1603,7 +1491,6 @@ impl Ledger {
         watch.advance(revision, |label, order, range, _| {
             let positions = changes.entry(label).or_default();
             if distinct {
-                // Equal names are not necessarily in input order after sorting.
                 positions.push(match order {
                     WatchOrder::Wide([]) | WatchOrder::Packed([]) => range.start,
                     WatchOrder::Wide(order) => *order[range].iter().min().unwrap(),
@@ -1629,15 +1516,12 @@ impl Ledger {
         })
     }
 
-    /// Advance the same watch and resolve only changed slots, without expanding
-    /// duplicate input positions or storing an extra copy of the original IDs.
     pub fn phase_id_delta(&self, token: &str, revision: &str, with_counts: bool) -> Option<PhaseIdDelta> {
         self.collect_phase_ids(token, revision, with_counts, |watch, indices, inverse| {
             watch.sorted_ids(indices, inverse, &watch.prefix)
         })
     }
 
-    /// Preserve numeric ranks and shared prefixes so large polls need not allocate full IDs.
     pub fn packed_phase_ids(&self, token: &str, revision: &str, with_counts: bool) -> Option<PhaseIdDelta<PhaseIds>> {
         self.collect_phase_ids(token, revision, with_counts, |watch, mut indices, inverse| {
             if let Some(WatchKeys::Decimal(seq)) = watch.range.as_ref().map(|r| &r.keys)
@@ -1677,13 +1561,10 @@ impl Ledger {
         Some(PhaseIdDelta { watch: watch.token.clone(), changes, counts: with_counts.then(|| watch.counts.clone()) })
     }
 
-    /// Inspect all serialized sessions at one ledger head. None means no
-    /// phase watch. Reading an alert never advances a watch or its token.
     pub fn phase_alerts(&self) -> [Option<bool>; 256] {
         self.inspect_watches(&self.watch, |w| w.phases.as_deref(), PhaseWatch::has_changes)
     }
 
-    /// Compare only marked payers, using the same totals as activity_changes.
     pub fn activity_alerts(&self) -> [Option<bool>; 256] {
         self.inspect_watches(
             &self.activity_watch,
@@ -1692,8 +1573,6 @@ impl Ledger {
         )
     }
 
-    /// Per slot, signal net additions and removals independently. A missing
-    /// or overflowed offer stream has no cursor and needs a new baseline.
     pub fn offer_alerts(&self) -> [Option<(bool, bool)>; 256] {
         self.inspect_watches(
             &self.offers_since,
@@ -1720,7 +1599,6 @@ impl Ledger {
         alerts
     }
 
-    /// Consume the same net changes without allocating or sorting position lists.
     pub fn phase_counts(&self, token: &str, revision: &str) -> Option<(String, BTreeMap<&'static str, usize>)> {
         let mut guard = self.watch.lock().unwrap();
         let watch = guard.as_mut().filter(|watch| watch.token == token)?;
@@ -1811,8 +1689,6 @@ impl PhaseWatch {
                     WatchOrder::Wide(&self.order)
                 };
                 let n = range.len() * self.copies;
-                // A decimal page has one distinct ID per position. Counts-only
-                // callers can discard this loop and update both totals once.
                 if paged && literal.is_none() && range.len() > 1 {
                     for i in range {
                         emit(label, WatchOrder::Wide(&[]), i..i + 1, i);
@@ -1901,9 +1777,6 @@ impl PhaseWatch {
     }
 }
 
-// The last field of every secondary key is the ID. Odd tags identify
-// sorted disjoint prefixes. Even tags keep all other IDs in the gaps,
-// including names that arrive after the snapshot was built.
 #[derive(Default, Serialize, Deserialize)]
 struct Dictionary {
     prefixes: Vec<Name>,
@@ -1913,8 +1786,6 @@ struct Dictionary {
 #[derive(Default)]
 struct ListIds {
     dictionary: Whole<Dictionary>,
-    // The dictionary stays immutable until the next bulk rebuild. Entries
-    // never move when open claims are inserted, archived or repacked.
     ranges: lines::Array<[u32; 2]>,
     bytes: lines::Array<u8>,
 }
@@ -1928,8 +1799,6 @@ impl ListIds {
             ids.dictionary.prefixes.push(prefix.into());
             return (ids, false);
         }
-        // Four hits out of 1024 bound the dictionary to 256 prefixes. Only
-        // compression depends on the sample, never lookup correctness.
         let keys = open.sample_keys(1024);
         for group in keys.chunk_by(|a, b| a.as_bytes().get(..MIN) == b.as_bytes().get(..MIN)) {
             if group.len() < 4 || group[0].len() < MIN {
@@ -1942,9 +1811,6 @@ impl ListIds {
                 ids.dictionary.prefixes.push(first[..len].into());
             }
         }
-        // Prefer shared prefixes. Long unrelated IDs would otherwise be
-        // repeated in every index. Four ordered digits hold 24 bits,
-        // including the gap bit. Offsets must also fit in 32 bits.
         let ranks = ids.dictionary.prefixes.is_empty()
             && (1024..1 << 23).contains(&count)
             && count <= u32::MAX as usize / events::LONG_NAME
@@ -1952,10 +1818,6 @@ impl ListIds {
         if ranks {
             ids.ranges = Vec::with_capacity(count).into();
         } else if ids.dictionary.prefixes.is_empty() && count >= 16384 {
-            // At most 512 disjoint groups. A missed group uses a literal gap
-            // code, so only split a short shared prefix with broad coverage.
-            // A few unrelated IDs can erase the common prefix. Try whole
-            // UTF-8 prefixes from longest to shortest on the bounded sample.
             for width in (4..=MIN.max(prefix.len() + 3)).rev() {
                 let mut hits = 0;
                 for group in keys.chunk_by(|a, b| a.get(..width) == b.get(..width)) {
@@ -1982,9 +1844,6 @@ impl ListIds {
         self.ranges.is_empty() && self.dictionary.prefixes.is_empty()
     }
 
-    // Six bits per ASCII digit, excluding the space that separates fields.
-    // Odd codes point into the dictionary. An even code followed by the
-    // literal ID sorts new arrivals just before the next dictionary key.
     fn code(rank: usize) -> Name {
         let digits = [18, 12, 6, 0].map(|shift| b'!' + ((rank >> shift) & 63) as u8);
         std::str::from_utf8(&digits).unwrap().into()
@@ -2058,7 +1917,6 @@ impl ListIds {
         if self.plain() {
             return;
         }
-        // Partial cursors can stop before the ID, including inside a price.
         let fields = match key.split(' ').next().unwrap() {
             "m" | "f" | "v" | "in" => 3,
             _ => 2,
@@ -2071,8 +1929,6 @@ impl ListIds {
     }
 }
 
-// Private snapshot layout only. Archive rows and public Claim values keep
-// their original encoding. Pending rows and borrowed reads use the same fields.
 #[derive(Clone)]
 struct OpenRow<N = Name>(Claim<N>);
 
@@ -2131,28 +1987,19 @@ impl OpenRow {
     }
 }
 
-/// Only open rows use short proof codes. Archive entries, events and public
-/// views always carry the complete proof. A code stays fixed while any live row uses it.
 #[derive(Default)]
 struct OpenClaims {
     rows: Map<OpenRow>,
-    // Local scratch for reading or expanding one coded offer. Never part of a snapshot.
     proof_buffer: Name,
-    // Count coded rows only. Literal rows with identical proofs need no slot.
-    // One length byte and up to 71 ASCII bytes. Map slots on demand and
-    // keep changing reference counts off the immutable proof pages.
     proofs: lines::Array<[[u8; 8]; 9]>,
     counts: lines::Array<u64>,
     vacant: Vec<usize>,
-    // Hints are local to one reader. A collision can only admit a literal early.
     recent: HashSet<u64>,
     tags: HashMap<u64, usize>,
     hash: RandomState,
 }
 
 impl OpenClaims {
-    // Validated proofs are either empty or a scheme and 64 hex digits.
-    // Use every printable non-space ASCII byte. Codes stay internal to open rows.
     const RADIX: usize = (b'~' - b'!' + 1) as usize;
     const SLOTS: usize = Self::RADIX * Self::RADIX;
 
@@ -2166,8 +2013,6 @@ impl OpenClaims {
             return c;
         }
         debug_assert!(c.proof.len() > 2);
-        // The lookup index and free stack are local. A reopened reader may
-        // already have removed rows before its first insertion.
         if self.tags.is_empty() && self.vacant.is_empty() {
             for i in 0..self.proofs.len() {
                 if self.counts[i] == 0 {
@@ -2179,7 +2024,6 @@ impl OpenClaims {
         }
         let tag = self.hash.hash_one(c.proof.as_str());
         let slot = if let Some(&slot) = self.tags.get(&tag) {
-            // A tag never establishes proof identity.
             if self.proof_at(slot) != c.proof.as_str() {
                 return c;
             }
@@ -2190,7 +2034,6 @@ impl OpenClaims {
             }
             if !self.recent.remove(&tag) {
                 if self.recent.len() == Self::SLOTS {
-                    // Keep half the hints so a cycle just above capacity can still enter.
                     let mut keep = false;
                     self.recent.retain(|_| {
                         keep = !keep;
@@ -2235,8 +2078,6 @@ impl OpenClaims {
         Some(self.proof_at(Self::code(proof)?))
     }
 
-    // Only offered rows can carry proofs. Deadline batches remove only
-    // manually claimed jobs, never coded offers.
     fn release(&mut self, c: &Claim) {
         if let Some(slot) = Self::code(&c.proof) {
             let count = &mut self.counts[slot];
@@ -2289,7 +2130,6 @@ impl OpenClaims {
     }
 
     fn scan_borrower<'a>(&'a self) -> impl Fn(Claim<&'a str>) -> Claim<&'a str> {
-        // Repeated proof slots need UTF-8 validation only once per dense scan.
         let slots = if self.rows.scan_bound() >= 4 * self.proofs.len() {
             (0..self.proofs.len()).map(|i| self.proof_at(i)).collect::<Vec<_>>()
         } else {
@@ -2311,9 +2151,7 @@ impl OpenClaims {
 
 #[derive(Default)]
 pub struct Ledger {
-    // An independent count of actual balances, valid only until the next edit or snapshot load.
     audited: std::sync::OnceLock<(u64, u64)>,
-    // Immutable paid results only. Keep this local to the ledger and out of snapshots.
     recent_sources: std::sync::Mutex<Vec<Origin>>,
     demand_changes: VecDeque<DemandRun>,
     demand_ids: VecDeque<Name>,
@@ -2328,38 +2166,26 @@ pub struct Ledger {
     offers_since: std::sync::Mutex<Option<Box<OfferWatch>>>,
     text: Option<Text>,
     state: Whole<State>,
-    /// The tokens that people have.
     people: Map<Purse>,
     undecided: Map<u64>,
     lost: Map<u64>,
-    /// The claims that aren't over.
     open: OpenClaims,
-    /// In which lists those are, see [`Claim::lists`], and when they are due.
     lists: Map<()>,
     ids: ListIds,
-    /// The claims that changed since the lists were right, with the places in them that they had then. Most claims are
-    /// over before anybody asks for a list.
     changed: HashMap<Name, Vec<Name>>,
-    /// During a large initial load only deadlines must stay current until settlement.
     rebuild: bool,
-    /// The claims that are over, by their payers, and by what their names start with.
     over: Log<Claim>,
-    /// Positive totals for payers with at least two archived claims. A single record is its own summary.
     purchases: Map<Purchases>,
-    /// Latest original paid delivery per maker and proof. References never replace originals.
     sources: lines::Table,
     source_rows: lines::Array<u32>,
 }
 
-/// Session-local identity for one maker's text demand. Excluded proof orders
-/// only affect the number scanned and skipped. Never use as a payment revision.
 #[derive(Clone, Debug)]
 pub struct DemandMarker(std::sync::Arc<str>, isize, u64);
 
 const DEMAND_HISTORY: usize = 256;
 const DEMAND_IDS: usize = 64;
 
-/// A text or program offer entering or leaving one maker's demand scan.
 pub struct DemandChange {
     pub proof: Name,
     pub payer: Name,
@@ -2387,7 +2213,6 @@ impl DemandRun {
 }
 
 impl DemandMarker {
-    /// Net change to both counters, or None when a full scan is needed.
     pub fn skipped_since(&self, previous: &Self) -> Option<isize> {
         if self.2 != previous.2 || !std::sync::Arc::ptr_eq(&self.0, &previous.0) {
             return None;
@@ -2396,14 +2221,11 @@ impl DemandMarker {
     }
 }
 
-/// In-memory identity for one maker's exact reward inputs. Never a ledger revision or payment authority.
 #[derive(Clone, Debug)]
 pub struct ExactMarker(std::sync::Arc<str>, u64);
 
 const EXACT_HISTORY: usize = 512;
 
-/// One market offer entering or leaving the maker's exact reward ranking.
-/// The amount is earned after fees, or zero when no matching source exists.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ExactChange {
     Added(u32),
@@ -2423,8 +2245,6 @@ struct Origin {
     at: u64,
 }
 
-// One consecutive run of rejected orders. Bounds remain valid when the endpoint
-// orders disappear. This hint belongs to one ledger and is never persisted.
 struct Skipped {
     exact: bool,
     who: Name,
@@ -2471,8 +2291,6 @@ enum WatchEdit {
     Offer(bool),
 }
 
-// Only combine fixed-width decimal tails with exactly the same stem.
-// Nine digits keep both the parsed number and exclusive end within u32.
 fn numbered_tail(id: &str) -> Option<(&str, u32)> {
     let stem = id.trim_end_matches(|c: char| c.is_ascii_digit());
     let digits = &id[stem.len()..];
@@ -2504,8 +2322,6 @@ impl Watches {
 }
 
 impl WatchSessions {
-    // Only parked sets consume the journal. A set starts at the tail on each
-    // switch because it received edits directly while it was selected.
     fn park(
         &mut self,
         phases: Option<Box<PhaseWatch>>,
@@ -2534,8 +2350,6 @@ impl WatchSessions {
     }
 
     fn push(&mut self, id: &str, edit: WatchEdit) {
-        // Interest is conservative until the next flush. False positives
-        // only append an extra edit, never suppress a newly parked watch.
         let needed = match edit {
             WatchEdit::Phase(..) => self.phases,
             WatchEdit::Activity => self.activity,
@@ -2544,8 +2358,6 @@ impl WatchSessions {
         if !needed || self.others.is_empty() {
             return;
         }
-        // A newly parked cursor points past the old tail. Only extend a
-        // run when every parked set still has that tail to consume.
         if self.unread == self.others.len()
             && let WatchEdit::Phase(phase, doubt, _) = edit
             && let Some((start, WatchEdit::Phase(p, d, count))) = self.edits.last_mut()
@@ -2569,8 +2381,6 @@ impl WatchSessions {
         }
     }
 
-    // Bound retained IDs even if a subscriber never polls again. Apply
-    // every pending edit before recycling the log, including offer exits.
     fn flush(&mut self) {
         self.phases = false;
         self.activity = false;
@@ -2589,8 +2399,6 @@ impl WatchSessions {
 }
 
 impl Ledger {
-    /// Select a watch set for a serialized local dispatcher. The caller must
-    /// serialize selection and polling. All sets observe every ledger edit.
     pub fn select_watches(&self, slot: u8, reset: bool) {
         let mut sessions = self.sessions.lock().unwrap();
         let current = sessions.current;
@@ -2625,7 +2433,6 @@ struct OfferWatch {
 }
 
 impl Ledger {
-    /// A switch of maker or a new ledger always starts a fresh ranking.
     pub fn demand_marker(&self, who: &str) -> DemandMarker {
         let mut slot = self.demand_marker.lock().unwrap();
         if let Some(current) = slot.as_ref()
@@ -2636,7 +2443,6 @@ impl Ledger {
         slot.insert(DemandMarker(who.into(), 0, 0)).clone()
     }
 
-    /// Changes between two reads on this ledger. A gap, reload or expiry requires a full scan.
     pub fn demand_changes_since(
         &self,
         previous: &DemandMarker,
@@ -2646,8 +2452,6 @@ impl Ledger {
         Some((delta, runs.flat_map(|(change, n)| std::iter::repeat_n(change, n as usize))))
     }
 
-    /// The last 64 demand edits retain IDs independently of compressed totals.
-    /// Never return a partial suffix if the caller missed an earlier edit.
     pub fn demand_edits_since(
         &self,
         previous: &DemandMarker,
@@ -2659,8 +2463,6 @@ impl Ledger {
         Some(self.demand_ids.range(start..).map(Name::as_str).zip(changes))
     }
 
-    /// Consecutive equal changes with their multiplicity. A marker can be
-    /// inside the oldest requested run, so replay only its unread suffix.
     pub fn demand_runs_since(
         &self,
         previous: &DemandMarker,
@@ -2675,8 +2477,6 @@ impl Ledger {
         Some((delta, runs))
     }
 
-    /// For additive demand totals only. Within a same-direction alternating
-    /// block, apply each distinct per-order fee and payout once per occurrence.
     pub fn demand_totals_since(
         &self,
         previous: &DemandMarker,
@@ -2722,7 +2522,6 @@ impl Ledger {
         if claim.proof.is_empty() || (!claim.by.is_empty() && claim.by.as_str() != who) {
             return;
         }
-        // Resolve a coded offer before its slot is released.
         let proof = self.open.lookup(&claim.proof).unwrap_or(&claim.proof);
         if claim.payer.as_str() == who || !proof.starts_with("check-") {
             if let Some(next) = current.1.checked_add(if added { 1 } else { -1 }) {
@@ -2757,8 +2556,6 @@ impl Ledger {
             last.count += 1;
             return;
         }
-        // Only fold A,B,A after seeing the third order. Opposite directions
-        // must stay in order for the removal of a payer's final offer.
         let len = history.len();
         if len >= 2
             && history[len - 1].count == 1
@@ -2791,8 +2588,6 @@ impl Ledger {
         });
     }
 
-    /// Equal markers imply identical eligible exact offers and earnings for this maker.
-    /// Switching makers or reopening the ledger conservatively invalidates the prior marker.
     pub fn exact_marker(&self, who: &str) -> ExactMarker {
         let mut marker = self.exact_marker.lock().unwrap();
         if let Some(current) = marker.as_ref()
@@ -2803,8 +2598,6 @@ impl Ledger {
         marker.insert(ExactMarker(who.into(), 0)).clone()
     }
 
-    /// Positive exact payouts added since a market query. A removal, a maker or
-    /// source change, or a gap beyond the bounded history requires a fresh search.
     pub fn exact_additions_since(&self, previous: &ExactMarker) -> Option<impl Iterator<Item = u64> + '_> {
         let changes = self.exact_changes_since(previous)?;
         if changes.clone().any(|c| matches!(c, ExactChange::Removed(_))) {
@@ -2816,8 +2609,6 @@ impl Ledger {
         }))
     }
 
-    /// Ordered market changes for a single maker. Never apply these to a fixed subset.
-    /// Rebuild on a gap, a maker switch, or a new paid original.
     pub fn exact_changes_since(
         &self,
         previous: &ExactMarker,
@@ -2835,7 +2626,6 @@ impl Ledger {
     fn exact_offer_changed(&mut self, claim: &Claim, added: bool) {
         let marker = self.exact_marker.get_mut().unwrap();
         let Some(current) = marker else { return };
-        // Removal sees the stored code before its slot is released.
         let proof = self.open.lookup(&claim.proof).unwrap_or(&claim.proof);
         if !proof.starts_with("sha256-")
             || claim.payer.as_str() == current.0.as_ref()
@@ -2847,7 +2637,6 @@ impl Ledger {
             *marker = None;
             return;
         }
-        // Each generation starts at zero. Only its own tail can be read.
         current.1 += 1;
         let maker = current.0.clone();
         let earned = claim.reward.split_fee().1.earned;
@@ -2859,8 +2648,6 @@ impl Ledger {
         self.exact_changes.push_back(if added { ExactChange::Added(payout) } else { ExactChange::Removed(payout) });
     }
 
-    /// Start with None, then drain net offer membership changes since the last poll.
-    /// A missing or overflowing session requires a new baseline at the current revision.
     pub fn offer_changes(&self, since: Option<&str>, current: &str) -> Option<(BTreeSet<Name>, BTreeSet<Name>)> {
         let mut guard = self.offers_since.lock().unwrap();
         if let Some(expected) = since {
@@ -2883,7 +2670,6 @@ impl Ledger {
 
     fn edit_offers(slot: &mut Option<Box<OfferWatch>>, id: &Name, added: bool) {
         let Some(watch) = slot else { return };
-        // An offer ID is never reused. An arrival followed by an exit cancels out.
         if !added && watch.added.remove(id) {
             return;
         }
@@ -2896,7 +2682,6 @@ impl Ledger {
         }
     }
 
-    // A new order in the skipped range can invalidate it, or simply add one miss.
     fn inserted_offer(&mut self, id: &str, c: &Claim) {
         let Some(range) = self.skipped.get_mut().unwrap().as_ref() else { return };
         if !range.contains(id, c) {
@@ -2912,10 +2697,6 @@ impl Ledger {
         range.count += 1;
     }
 
-    /// Search offered proofs in payout order, returning the logical scan count and
-    /// (original, target, earned after fees, assigned) for the best profitable orders.
-    /// Equal payouts keep candidate order. Reuse only a range proven irrelevant
-    /// for this maker and cost, even when other transactions have been appended.
     pub fn ranked_reuse(
         &self,
         who: &str,
@@ -2925,7 +2706,6 @@ impl Ledger {
         self.select_reuse(who, cost, limit, false)
     }
 
-    /// Like ranked_reuse, restricted to offers specifying the exact content hash.
     pub fn ranked_exact(
         &self,
         who: &str,
@@ -2935,8 +2715,6 @@ impl Ledger {
         self.select_reuse(who, cost, limit, true)
     }
 
-    /// Like ranked_exact, with gross amounts and one-based scan positions.
-    /// Positions include skipped candidates and need not increase in payout order.
     pub fn exact_matches(
         &self,
         who: &str,
@@ -2979,10 +2757,7 @@ impl Ledger {
         )
     }
 
-    /// The same descending rewards as ranked_exact, without keeping names in the ranking.
     pub fn exact_rewards(&self, who: &str, cost: u64, limit: usize) -> impl ExactSizeIterator<Item = u64> + use<> {
-        // Only amounts can be computed out of index order. Probe enough rows to
-        // bound the cost of switching even when matches cluster at the end.
         let probe = (self.open.rows.scan_bound() / 32).max(256);
         let best = match self.select_values(who, cost, limit, true, probe, |_, _, _, _| ()) {
             Some((_, best)) => best,
@@ -2997,8 +2772,6 @@ impl Ledger {
         let mut floor = cost;
         let mut sources = self.paid_sources(who);
         let mut matches = |proof| str::starts_with(proof, "sha256-") && sources.lookup(proof).is_some();
-        // Codes are local to one snapshot. Dense scans need just one bit per
-        // repeated proof for this maker, without retaining expanded strings.
         let slots = self.open.proofs.len();
         let eligible = if self.open.rows.scan_bound() >= 4 * slots {
             let mut eligible = vec![0u8; slots.div_ceil(8)];
@@ -3068,19 +2841,14 @@ impl Ledger {
                     costs: 0..u64::MAX,
                 })
             });
-        // The index already orders fully earned rewards. Heapify the same buffer
-        // only when a later order actually displaces one of the first matches.
         let mut best = Vec::new();
         let mut heap = BinaryHeap::new();
         let mut lowest = u64::MAX;
         let mut floor = cost;
-        // Two alternating proofs are common in multi-source batches. Scope misses to this query.
         let mut sources = self.paid_sources(who);
         let mut scanned = 0;
         let mut seek = range.count > 0;
         let mut record = !seek;
-        // Both lists share the same order-preserving ID dictionary. Merge their borrowed
-        // keys before expanding IDs, and keep only the endpoints of a skipped run.
         let assigned = format!("verify {who}");
         let keys = |from: &str| merge(self.list_keys(&assigned, from), self.list_keys("proof", from), |a, b| a <= b);
         let mut candidates = keys("");
@@ -3104,12 +2872,8 @@ impl Ledger {
             };
             if seek && (price, id) >= range.first.split_once(' ').unwrap() {
                 seek = false;
-                // A newly filled heap can stop inside the run. In that case read
-                // it normally so the logical scan count stays exact.
                 if floor < range.costs.end {
                     scanned += range.count;
-                    // NUL is the smallest suffix, so even longer IDs with the
-                    // same prefix are included in the next seek.
                     candidates = keys(&name!("{}\0", range.through));
                     continue;
                 }
@@ -3120,8 +2884,6 @@ impl Ledger {
             if upper <= floor {
                 break;
             }
-            // Keep a continuous miss run for later seeks. Otherwise switch only
-            // while the price index is far from filling the requested prefix.
             if scanned == probe && best.len() <= limit / 5 && heap.is_empty() && range.count < probe {
                 return None;
             }
@@ -3159,7 +2921,6 @@ impl Ledger {
                 if heap.is_empty() {
                     heap = BinaryHeap::from(std::mem::take(&mut best));
                 }
-                // The strict earned floor excludes ties, preserving earlier matches.
                 *heap.peek_mut().unwrap() = order;
                 let (Reverse(minimum), ..) = heap.peek().unwrap();
                 floor = *minimum;
@@ -3172,7 +2933,6 @@ impl Ledger {
         if !heap.is_empty() {
             best = heap.into_vec();
         }
-        // Detailed results break ties by scan index. Equal amounts alone are interchangeable.
         best.sort_unstable();
         Some((scanned, best))
     }
@@ -3180,8 +2940,6 @@ impl Ledger {
 
 type Selection<T> = (usize, Vec<(std::cmp::Reverse<u64>, T)>);
 
-/// Source lookups for one maker on one immutable ledger. Both hits and
-/// misses expire with this scan. Keep a single index key buffer on eviction.
 pub struct PaidSources<'a> {
     ledger: &'a Ledger,
     maker: &'a str,
@@ -3190,7 +2948,6 @@ pub struct PaidSources<'a> {
 }
 
 impl<'a> PaidSources<'a> {
-    /// Look up a proof borrowed from the same snapshot, without reading content.
     pub fn lookup(&mut self, proof: &'a str) -> Option<&Name> {
         if let Some(index) = self.recent.iter().position(|item| item.as_ref().is_some_and(|(key, _)| *key == proof)) {
             if index > 0 {
@@ -3212,20 +2969,16 @@ impl<'a> PaidSources<'a> {
     }
 }
 
-/// What follows from the events.
 #[derive(Default, Serialize, Deserialize)]
 pub struct State {
     pub day: u64,
-    /// How many disputes ended, and how many of those without a decision.
     pub ended: u64,
     pub lapsed: u64,
-    /// All tokens that ever came in.
     pub issued: Purse,
     pub fees: Purse,
     pub expired: Purse,
     pub withdrawn: Purse,
     pub judges: BTreeSet<String>,
-    /// The programs that can check content, in hexadecimal digits, by their hashes.
     pub checks: BTreeMap<String, String>,
 }
 
@@ -3237,7 +2990,6 @@ impl std::ops::Deref for Ledger {
     }
 }
 
-/// The archive already holds the complete receipt. Only these fields are needed to post a payment.
 struct Payment {
     by: Name,
     payer: Name,
@@ -3260,25 +3012,20 @@ enum Ending {
     Other(Box<Claim>, Option<lines::Prepared<Claim>>),
 }
 
-/// What an event does.
 #[derive(Default)]
 struct Change {
     issued: Option<(Place, Purse)>,
     moves: Vec<(Place, Place, Purse)>,
     claim: Option<(Name, Claim)>,
-    /// Original maker restriction of a proof offer, already read during validation.
     proof_target: Option<Name>,
-    /// Does this line hold the content?
     brings: bool,
     judge: Option<String>,
-    /// The hash of a program, and the program.
     check: Option<(String, String)>,
     day: bool,
     expires_rewards: bool,
 }
 
 impl<N> Claim<N> {
-    /// Net reward paid to the maker. Bond returns and dispute proceeds are separate.
     pub fn payout(&self) -> Option<Purse> {
         (self.phase == Phase::Paid).then(|| {
             let free = u64::from(self.paid_free);
@@ -3288,7 +3035,6 @@ impl<N> Claim<N> {
 }
 
 impl Claim {
-    /// Finished claims have released every holding. Encode their final state before moving any tokens.
     fn archive(
         &mut self,
         prepare: impl FnOnce(&Self) -> Result<lines::Prepared<Self>, String>,
@@ -3299,7 +3045,6 @@ impl Claim {
         #[cfg(test)]
         archive_fault()?;
         if self.phase == Phase::Paid {
-            // Individual offers are capped at one billion units.
             self.paid_free =
                 u32::try_from(self.reward.split_fee().1.free).map_err(|_| "Reward exceeds receipt limit")?;
         }
@@ -3342,7 +3087,6 @@ impl Ledger {
         }
     }
 
-    /// Borrow an unsettled claim without copying names or reading the archive.
     pub fn active_claim(&self, id: &str) -> Option<Claim<&str>> {
         self.open.view(id)
     }
@@ -3355,8 +3099,6 @@ impl Ledger {
         self.open.rows.get(id).map(|c| self.open.expand_into(c.0, buffer)).or_else(|| self.over.get(id))
     }
 
-    /// Read active and archived claims without copying names or proofs.
-    /// Prefer the last successful store for runs of offers or receipts.
     pub fn claim_views<'a>(&'a self) -> impl FnMut(&str) -> Option<Claim<&'a str>> {
         let mut active = self.open.views();
         let mut archive = self.over.views::<Claim<&str>>();
@@ -3370,17 +3112,14 @@ impl Ledger {
         }
     }
 
-    /// Reuse recent proof lookups for the duration of a maker's scan.
     pub fn paid_sources<'a>(&'a self, maker: &'a str) -> PaidSources<'a> {
         PaidSources { ledger: self, maker, recent: Default::default(), key: String::new() }
     }
 
-    /// Look up one public result without reading the content or walking the archive.
     pub fn paid_source(&self, maker: &str, proof: &str) -> Option<Name> {
         self.source_slot(&name!("{maker} {proof}"), maker, proof).map(|(_, id)| id.into())
     }
 
-    // The table stores only a short hash. Always check both fields against the archived claim.
     fn source_slot(&self, key: &str, maker: &str, proof: &str) -> Option<(usize, &str)> {
         let mut found = None;
         self.sources.find(key, |slot| {
@@ -3400,14 +3139,10 @@ impl Ledger {
         self.open.rows.has(id) || self.over.has(id)
     }
 
-    /// Has this one tokens here, or are they a judge?
     pub fn knows(&self, who: &str) -> bool {
         self.judges.contains(who) || self.purse(&Place::Person(who.into())).sum() > 0
     }
 
-    /// Who is known here by a name that this one can be mistaken for: two letters in another order, signs that
-    /// look alike, or in a longer name one letter too many, too few, or another one. Numbers tell people apart, and so do
-    /// letters that stand alone, as in `worker-b`.
     pub fn like(&self, who: &str) -> Option<String> {
         if who.len() > events::NAME {
             return None;
@@ -3457,7 +3192,6 @@ impl Ledger {
         })
     }
 
-    /// Where tokens are.
     pub fn places(&self) -> impl Iterator<Item = (Place, Purse)> {
         let held = self.open.rows.from("").flat_map(|(id, claim)| claim.0.places(id));
         let people = self.people.from("").map(|(who, purse)| (Place::Person(who.into()), purse));
@@ -3465,7 +3199,6 @@ impl Ledger {
         people.chain(others).chain(held).filter(|(_, purse)| purse.sum() > 0)
     }
 
-    /// The claims in a list, from a place in it on, each with its place.
     pub fn list<'a>(&'a self, list: &str, from: &str) -> impl Iterator<Item = (Name, Name, Claim)> + use<'a> {
         let checked = list.strip_prefix("for ").map(|who| self.index(&format!("verify {who}"), from));
         merge(self.index(list, from), checked.into_iter().flatten(), |a, b| a.0 <= b.0)
@@ -3478,13 +3211,10 @@ impl Ledger {
         })
     }
 
-    /// Inclusive cursors and IDs in reward order, without loading claim bodies.
     pub fn offer_ids<'a>(&'a self, from: &str) -> impl Iterator<Item = (Name, Name)> + use<'a> {
         self.positions("offers", from)
     }
 
-    /// Pack one page without allocating a cursor or a full name per order.
-    /// The next cursor includes the first omitted order, in public decimal form.
     pub fn offer_page(&self, from: &str, limit: usize, max_bytes: usize) -> (String, Option<Name>) {
         let mut ids = String::new();
         for (i, key) in self.list_keys("offers", &packed_price(from)).enumerate() {
@@ -3531,7 +3261,6 @@ impl Ledger {
         let priced =
             matches!(list, "offers" | "work" | "proof" | "for" | "verify") || matches!(owner, Some("for" | "verify"));
         let mine = list == "mine" || owner == Some("mine");
-        // Unscoped lists include the owner before the rank in their public cursors.
         let encode = |cursor: &str| -> Name {
             if priced {
                 packed_price(cursor)
@@ -3568,14 +3297,10 @@ impl Ledger {
         })
     }
 
-    /// The offers that somebody can take, the best paid ones first: those for them alone, and those for all that pay no
-    /// more than this.
     pub fn offers(&self, who: &str, proof: bool, most: u64) -> impl Iterator<Item = (Name, Claim)> {
         self.ranked(who, proof, most, u64::MAX)
     }
 
-    /// Public and assigned proof jobs in a single cursor order, including the maker's own public
-    /// requests so a caller can bound the scan even when all entries are ineligible.
     pub fn proof_candidates<'a>(
         &'a self,
         who: &str,
@@ -3585,9 +3310,6 @@ impl Ledger {
         merge(assigned, self.index("proof", from), |a, b| a.0 <= b.0)
     }
 
-    /// All public proof IDs and those assigned to this maker, including own
-    /// requests. Return None instead of a partial set when the lists are stale
-    /// or reach the exclusive bound. The caller still checks claim eligibility.
     pub fn proof_ids_below<'a>(
         &'a self,
         who: &str,
@@ -3604,7 +3326,6 @@ impl Ledger {
         Some(self.list_keys("proof", "").chain(assigned).map(|key| self.ids.decode(key.rsplit(' ').next().unwrap())))
     }
 
-    /// The same inclusive pages as proof_candidates, borrowing the claim fields.
     pub fn proof_views<'a>(
         &'a self,
         who: &str,
@@ -3618,8 +3339,6 @@ impl Ledger {
         })
     }
 
-    /// One side of proof_views, in the same order, excluding own requests and
-    /// rewards above most. No public cursor is constructed for skipped rows.
     pub fn proof_ids<'a>(
         &'a self,
         who: &'a str,
@@ -3629,7 +3348,6 @@ impl Ledger {
         self.proof_rewards(who, assigned, most).map(|(id, proof, _)| (id, proof))
     }
 
-    /// Same order and eligibility as proof_ids. Return the reward from the same borrowed row.
     pub fn proof_rewards<'a>(
         &'a self,
         who: &'a str,
@@ -3639,7 +3357,6 @@ impl Ledger {
         self.proof_offers(who, assigned, most).map(|(id, c)| (id, c.proof, c.reward))
     }
 
-    /// Borrow payer and reward together without looking up each selected ID again.
     pub fn proof_offers<'a>(
         &'a self,
         who: &'a str,
@@ -3655,7 +3372,6 @@ impl Ledger {
         })
     }
 
-    /// Borrow the same proof offers as offers(who, true, u64::MAX), assigned first on ties.
     pub fn ranked_proof_offers<'a>(
         &'a self,
         who: &'a str,
@@ -3671,8 +3387,6 @@ impl Ledger {
         open == bound || (assigned && self.lists.prefix_len(&format!("v {who} "), bound - open) == bound - open)
     }
 
-    /// Unordered alternative to proof_offers for ranking a full group.
-    /// A known match count can rule out a dense scan even in a busy market.
     pub fn dense_offers<'a>(
         &'a self,
         who: &'a str,
@@ -3692,8 +3406,6 @@ impl Ledger {
         })
     }
 
-    /// Full demand scan without cursors. The flag says whether all orders
-    /// of a payer are contiguous. No other ordering is promised.
     pub fn demand_views<'a>(&'a self, who: &'a str) -> (bool, impl Iterator<Item = Claim<&'a str>> + 'a) {
         let payer_keys = self.payer_keys(who);
         let grouped = payer_keys.is_some();
@@ -3704,8 +3416,6 @@ impl Ledger {
             Box::new(all)
         } else {
             let assigned = format!("verify {who}");
-            // A sequential scan avoids decoding IDs and probing the open map
-            // once per order. Only use it when at least a quarter are relevant.
             if self.dense_market(who, true, true) {
                 jobs = Box::new(self.open.values().filter(eligible));
                 return (false, jobs);
@@ -3730,8 +3440,6 @@ impl Ledger {
         (grouped, jobs)
     }
 
-    /// For a full scan, group candidates by payer when most outstanding jobs are relevant.
-    /// Inspect index keys only, stopping early on sparse markets. Otherwise use proof_candidates.
     pub fn payer_proofs<'a>(&'a self, who: &'a str) -> Option<impl Iterator<Item = Claim> + 'a> {
         Some(self.payer_keys(who)?.filter_map(move |key| {
             let c = self.open.get(&self.ids.decode(key.rsplit(' ').next()?))?;
@@ -3742,12 +3450,10 @@ impl Ledger {
     fn payer_keys<'a>(&'a self, who: &str) -> Option<impl Iterator<Item = &'a str> + use<'a>> {
         let assigned = format!("v {who} ");
         let count = |limit| self.lists.prefix_len("p ", limit) + self.lists.prefix_len(&assigned, limit);
-        // Avoid touching the payer index for a small candidate set, even on a large market.
         if count(128) < 128 {
             return None;
         }
         let mine = || self.lists.from("m ").take_while(|(k, ())| k.starts_with("m "));
-        // A small payer map costs less than visiting claims in payer order. Sample only keys.
         let mut previous = "";
         let mut distinct = 0;
         for (key, ()) in mine().take(128) {
@@ -3768,8 +3474,6 @@ impl Ledger {
         Some(mine().map(|(key, ())| key))
     }
 
-    /// Available jobs, highest reward first. Prefer proof jobs on ties, then assignments within each kind.
-    /// Each judged job must fit the current balance individually.
     pub fn work(&self, who: &str) -> impl Iterator<Item = (Name, Claim)> {
         let most = self.purse(&Place::Person(who.into())).sum() / bond(1);
         let checked = self.offers(who, true, u64::MAX);
@@ -3790,17 +3494,14 @@ impl Ledger {
         merge(own, all, |a, b| a.2.amount >= b.2.amount).map(|(_, id, claim)| (id, claim))
     }
 
-    /// All claims that there ever were. For one of them, or those of somebody, there are faster ways.
     pub fn claims(&self) -> BTreeMap<String, Claim> {
         self.over.all().chain(self.open.from("").map(|(id, claim)| (id.to_string(), claim))).collect()
     }
 
-    /// What somebody paid for, or wanted to, and that is over: the last one first.
     pub fn bought(&self, payer: &str) -> impl Iterator<Item = (String, Claim)> {
         self.over.of(0, payer)
     }
 
-    /// Read at most one archived claim, even after restarting.
     fn purchase_totals(&self, payer: &str) -> Purchases {
         self.purchases.get(payer).unwrap_or_else(|| {
             let mut totals = Purchases::default();
@@ -3816,28 +3517,22 @@ impl Ledger {
         lines::json!({"payer":payer,"day":self.day,"paid_jobs":totals.jobs,"gross_rewards":totals.gross,"last_paid_day":totals.last})
     }
 
-    /// What was ordered of this product from this maker and was paid, found wrong or not taken, by anybody: the last one first. An order is called
-    /// `NEED.PRODUCT`.
     pub fn ordered<'a>(&'a self, maker: &str, product: &str) -> impl Iterator<Item = (String, Claim)> + use<'a> {
         self.over.of(2, &name!("{maker} {product}"))
     }
 
-    /// How many of those were found wrong, or not taken for days.
     pub fn failed(&self, maker: &str, product: &str) -> u64 {
         self.lost.get(&name!("{maker} {product}")).unwrap_or(0)
     }
 
-    /// How many things that somebody bought were disputed without a decision, so that they paid nothing.
     pub fn undecided(&self, payer: &str) -> u64 {
         self.undecided.get(payer).unwrap_or(0)
     }
 
-    /// How many claims of somebody were found wrong, whatever the thing was called.
     pub fn lost(&self, maker: &str) -> u64 {
         self.lost.get(maker).unwrap_or(0)
     }
 
-    /// The claims that are called `START` or `START.ANYTHING`, also those that are over.
     pub fn called(&self, start: &str) -> impl Iterator<Item = (String, Claim)> {
         let is_called =
             move |id: &str| id.strip_prefix(start).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'));
@@ -3846,12 +3541,10 @@ impl Ledger {
         open.chain(self.over.of(1, first(start))).filter(move |(id, _)| is_called(id))
     }
 
-    /// The first day on which an open claim can be settled, or a disputed one lapses.
     pub fn due(claim: &Claim) -> u64 {
         claim.since + if claim.phase == Phase::Disputed && !claim.is_doubted { JUDGE_WINDOW } else { WINDOW }
     }
 
-    /// Changes what is in a place, which may be held by the claim that an event is about.
     fn put(&mut self, place: &Place, about: &mut Option<(Name, Claim)>, change: impl Fn(&mut Purse)) {
         match place {
             Place::Person(who) => {
@@ -3874,7 +3567,6 @@ impl Ledger {
         }
     }
 
-    /// What the event on this line does, if it can happen now.
     fn change(&self, line: &str, buffer: &mut Name) -> Result<Change, String> {
         let mut fields = [""; 6];
         let words = events::words_in(&EVENTS, line, &mut fields)?;
@@ -3895,7 +3587,6 @@ impl Ledger {
             let (payer, by, offered, since) = (payer.into(), by.into(), self.day, self.day);
             Claim { payer, by, amount, offered, since, ..Claim::default() }
         };
-        // Who got no answer sends it again, and it must not happen twice.
         let given = |name: &[&str], payer: &str, by: &str, amount: u64| {
             let Some(name) = name.first() else { return Ok(None) };
             let same = |c: &Claim| c.phase == Phase::Given && (&*c.payer, &*c.by, c.amount) == (payer, by, amount);
@@ -3960,8 +3651,6 @@ impl Ledger {
             }
             ["cancel", id, who] => {
                 let mut claim = existing(id, Phase::Offered)?;
-                // Else a rival could order more than the maker has bonds for, and complain of what they didn't take. Nor has
-                // anybody to work for who may take the work and not pay.
                 let may_refuse = claim.proof.is_empty()
                     && (spend(&claim.by, bond(claim.amount)).is_err() || self.undecided(&claim.payer) > 0);
                 if who != claim.payer && !(who == claim.by && may_refuse) {
@@ -3997,7 +3686,6 @@ impl Ledger {
                     return Err(format!("{id} isn't for {who} to prove"));
                 }
                 if event == "reuse" {
-                    // A paid proof is immutable. Copy its original offset, even across many reuses.
                     let mut recent = self.recent_sources.lock().unwrap();
                     let cached = recent.iter().find(|s| s.id == content && s.maker == who && s.proof == claim.proof);
                     claim.content = Some(if let Some(source) = cached {
@@ -4063,7 +3751,6 @@ impl Ledger {
                         change.moves = hand_over(Place::Stake(id.into()), &claim.by, claim.stake).into();
                         pay_judge(&mut change.moves, who, claim.amount);
                     }
-                    // One judge who is wrong one time in three would make it pay to dispute work that was done.
                     _ if has_others && !claim.is_doubted => {
                         (claim.judged_by, claim.is_doubted, claim.since) = (who.into(), true, self.day);
                     }
@@ -4083,14 +3770,12 @@ impl Ledger {
                         "{who} can't accept {id}: only who pays for it can, unless they or a judge object"
                     ));
                 }
-                // (who objected may have meant it well)
                 let back = (Place::Stake(id.into()), Place::Person(claim.disputed_by.clone()), claim.stake);
                 change = Self::end(id, Claim { phase: Phase::Open, ..claim }.ending(self.day));
                 change.moves.extend(is_objected.then_some(back));
             }
             ["day"] => change.day = true,
             ["season"] => {
-                // Nothing can expire again until the next grant.
                 if self.issued.free == self.expired.free {
                     return Ok(change);
                 }
@@ -4104,7 +3789,6 @@ impl Ledger {
         Ok(change)
     }
 
-    /// The same word, if it can tell what is right.
     pub fn proof<'a>(&self, word: &'a str) -> Result<&'a str, String> {
         let is_hex = |c: u8| c.is_ascii_digit() || (b'a'..=b'f').contains(&c);
         match word.split_once('-') {
@@ -4117,7 +3801,6 @@ impl Ledger {
         }
     }
 
-    /// The content that came for an offer, if it is text, or else its digits.
     pub fn content(&self, id: &str) -> Result<String, String> {
         let at = self
             .find(id)
@@ -4128,20 +3811,15 @@ impl Ledger {
         Ok(String::from_utf8(check::bytes(digits)?).unwrap_or_else(|_| digits.to_owned()))
     }
 
-    /// Only registered checks are considered. Validation excludes NUL from
-    /// text rules and requires the WebAssembly magic (starting with NUL) for modules.
     pub fn has_text_rules(&self, proof: &str) -> bool {
         proof.strip_prefix("check-").and_then(|hash| self.checks.get(hash)).is_some_and(|hex| !hex.starts_with("00"))
     }
 
-    /// The rules in words that `check-HASH` stands for, if it isn't another program.
     pub fn rules(&self, proof: &str) -> Option<String> {
         let program = check::bytes(self.checks.get(proof.strip_prefix("check-")?)?).ok()?;
         check::rules(&program).map(str::to_string)
     }
 
-    /// Compare one draft with registered text rules and content digests. Never execute a program
-    /// during discovery. None means that only an explicit attempt can resolve this proof.
     pub fn draft<'a>(&'a self, text: &'a str) -> Result<impl FnMut(&str) -> Option<bool> + 'a, String> {
         let max = crate::rules::PROOF_BYTES;
         if text.len() as u64 > max {
@@ -4153,7 +3831,6 @@ impl Ledger {
             if let Some(hash) = proof.strip_prefix("sha256-") {
                 return Some(hash == digest.get_or_insert_with(|| check::hash(text.as_bytes())).as_str());
             }
-            // Many offers share the same rule. Own its name only on the first lookup.
             if let Some(result) = checks.get(proof) {
                 return *result;
             }
@@ -4163,7 +3840,6 @@ impl Ledger {
         })
     }
 
-    /// Whether this content, in hexadecimal digits, is what an offer wants.
     pub fn attempt(&self, id: &str, content: &str) -> Result<bool, String> {
         let claim = self.find(id).ok_or(format!("there is no claim {id}"))?;
         if claim.proof.is_empty() {
@@ -4182,7 +3858,6 @@ impl Ledger {
         }
     }
 
-    /// What happens to a claim on the day when it is due, or to an offer that can't pay what it promised any more.
     fn end(id: &str, claim: Claim) -> Change {
         let moves = match claim.phase {
             Phase::Cancelled => vec![(Place::Reward(id.into()), Place::Person(claim.payer.clone()), claim.reward)],
@@ -4194,20 +3869,15 @@ impl Ledger {
                 .zip(claim.people())
                 .map(|((place, part), who)| (place, Place::Person(who.clone()), part))
                 .collect(),
-            Phase::Paid => Vec::new(), // pay credits the maker once, including any bond.
+            Phase::Paid => Vec::new(),
             _ => unreachable!("only the outcomes of ending"),
         };
         Change { moves, claim: Some((id.into(), claim)), ..Change::default() }
     }
 
-    // Each indexed open claim has at least one "of" row. When changes
-    // cover that many rows, at most two open claims per change remain.
-    // Check at packing and read boundaries, not on every event.
     fn prepare_lists(&mut self) {
         let n = self.changed.len();
-        // Reclaim old ranks after at most half a dictionary of removals.
         let recycle = !self.ids.ranges.is_empty() && self.ids.dictionary.retired >= self.ids.ranges.len().div_ceil(2);
-        // Literal gap keys stop saving space when a ranked market doubles.
         let doubled = self.ids.ranges.len() * 2;
         let expand = n >= 1024 && doubled != 0 && self.open.rows.prefix_len("", doubled) == doubled;
         if expand || recycle || (n >= 1024 && self.lists.prefix_len("a ", n + 1) <= n) {
@@ -4218,7 +3888,6 @@ impl Ledger {
 }
 
 impl lines::Document for Ledger {
-    // Both check and add start with the same fallible change calculation.
     const VALIDATES_ON_ADD: bool = true;
     const SOURCE: &'static str = env!("SOURCE");
 
@@ -4235,17 +3904,12 @@ impl lines::Document for Ledger {
     }
 
     fn resume_from(&mut self, previous: &mut Self) -> bool {
-        // An offer stream tracks additions and removals outside any fixed set.
-        // Replay it normally. Ranking markers deliberately expire on reload.
-        // An inactive set can also have unconsumed changes. Replay once for all.
         let sessions = previous.sessions.get_mut().unwrap();
         if !sessions.others.is_empty() || previous.offers_since.get_mut().unwrap().is_some() {
             return false;
         }
         self.sessions.get_mut().unwrap().current = sessions.current;
         if let Some(mut watch) = previous.watch.get_mut().unwrap().take() {
-            // Claims never disappear. Preserve unpolled edits and the original
-            // baseline, replacing only the latest state for each watched ID.
             let mut id = watch.prefix.clone();
             let mut inverse = Vec::new();
             {
@@ -4261,7 +3925,6 @@ impl lines::Document for Ledger {
             *self.watch.get_mut().unwrap() = Some(watch);
         }
         if let Some(mut activity) = previous.activity_watch.get_mut().unwrap().take() {
-            // The next poll compares totals to the original baseline.
             activity.pending.clear();
             for (i, slot) in activity.slots.iter_mut().enumerate() {
                 slot.pending = true;
@@ -4279,8 +3942,6 @@ impl lines::Document for Ledger {
     fn prepare_append<'a>(&mut self, statements: impl Iterator<Item = &'a str>) {
         let (mut payments, mut key_bytes) = (0, 0usize);
         for statement in statements {
-            // The canonical form has single spaces. Only the size hint uses
-            // this shortcut. Validation still parses every field in add.
             let width = if let Some(("reuse" | "prove", rest)) = statement.split_once(' ') {
                 rest.split_once(' ').map_or(rest.len(), |(key, _)| key.len())
             } else {
@@ -4293,19 +3954,15 @@ impl lines::Document for Ledger {
             key_bytes = key_bytes.saturating_add(width);
             payments += 1;
         }
-        // Lines already applied one statement. Include a full 1024-order arrival page.
         if payments < 1023 || self.rebuild {
             return;
         }
-        // Each remaining proof closes one offer. Allow one survivor per original
-        // statement, including the first. Failed appends discard this state.
         let limit = payments * 2 + 1;
         if self.open.rows.prefix_len("", limit + 1) > limit {
             return;
         }
         self.changed = HashMap::new();
         self.rebuild = true;
-        // Deadlines must stay live even before settle. Otherwise release all old keys now.
         if self.lists.prefix_len("due ", 1) == 0 {
             self.lists = Map::default();
             self.ids = ListIds::default();
@@ -4320,11 +3977,8 @@ impl lines::Document for Ledger {
             let count = self.open.rows.prefix_len("", usize::MAX);
             let (ids, ranks) = ListIds::choose(&self.open.rows, count);
             self.ids = ids;
-            // Assigned offers have a fifth key. Leave room for it and for
-            // later groups whose UTF-8 tags need a second byte.
             let lists = if self.ids.dictionary.prefixes.len() > 1 { 5 } else { 4 };
             self.lists = Map::build_set(count * lists, |add| {
-                // Both streams are sorted. Advance the prefix cursor once per group.
                 let mut n = 0;
                 for (id, OpenRow(claim)) in self.open.rows.from("") {
                     let short = if ranks {
@@ -4390,7 +4044,6 @@ impl lines::Document for Ledger {
         if let Some((_, claim)) = change.claim.as_mut().filter(|_| change.brings) {
             claim.content = Some(at);
         }
-        // Discover and encode the whole event before publishing any change to balances or the day.
         let prepare = |id: Name, mut claim: Claim| {
             let archive = claim.archive(Log::prepare)?;
             let ending = if claim.phase == Phase::Paid {
@@ -4408,7 +4061,6 @@ impl lines::Document for Ledger {
             if due == 0 {
                 Vec::new()
             } else if due >= 1024 && self.open.rows.prefix_len("", due * 2 + 1) <= due * 2 {
-                // One day advances at a time. Equal deadlines have the same ID order as open.
                 let mut ended = Vec::with_capacity(due);
                 for (id, claim) in self.open.from("") {
                     if claim.deadline() == Some(day) {
@@ -4418,8 +4070,6 @@ impl lines::Document for Ledger {
                 debug_assert_eq!(ended.len(), due);
                 ended
             } else {
-                // Equal deadlines are ordered by ID. Reuse adjacent snapshot positions
-                // and avoid building public list cursors for internal settlement.
                 let mut read = self.open.rows.views(OpenRow::clone);
                 let mut ended = Vec::with_capacity(due);
                 for (key, ()) in self.lists.from(&prefix).take(due) {
@@ -4449,7 +4099,6 @@ impl lines::Document for Ledger {
             Some((_, claim)) => claim.archive(|claim| self.over.prepare_next(claim))?,
             None => None,
         };
-        // Capture the old state before bulk settlement can remove open rows.
         self.track_edits(
             change
                 .claim
@@ -4460,30 +4109,21 @@ impl lines::Document for Ledger {
         );
         self.audited.take();
         if change.expires_rewards {
-            // Expiry can move funds before an offer leaves the open index.
             *self.demand_marker.get_mut().unwrap() = None;
         }
-        // Only ordinary payments can drop all their rows together. Bound the scan
-        // to 32 list rows per payment. During replay only deadlines are indexed,
-        // so separately bound the scan of open records, including unclaimed offers.
         let already_removed = change.day
             && ended.len() >= 1024
             && self.changed.is_empty()
             && ended.iter().all(|(_, end)| matches!(end, Ending::Pay(_)))
             && (!self.rebuild || self.open.rows.prefix_len("", ended.len() * 16 + 1) <= ended.len() * 16)
             && self.lists.prefix_len("", ended.len() * 32 + 1) <= ended.len() * 32;
-        // For scheduled payments, rebuild when at most one survivor remains
-        // per eight payments. Count only far enough to decide both cases.
         let limit = ended.len() + ended.len() / 8;
         let open = already_removed.then(|| self.open.rows.prefix_len("", limit + 1));
         if open == Some(ended.len()) {
-            // Each due claim occurs once. With no survivors all open indexes are empty.
             self.open = OpenClaims::default();
             self.lists = Map::default();
             self.ids = ListIds::default();
         } else if open.is_some_and(|n| self.rebuild || n <= limit) && ended.is_sorted_by(|a, b| a.0 < b.0) {
-            // Both scans visit live IDs in order. Only deadlines survive a pending
-            // index rebuild, so no set of paid names or cursor decoding is needed.
             let mut paid = ended.iter().peekable();
             self.open.rows.retain_keys(|id| paid.next_if(|(name, _)| name.as_bytes() == id).is_none());
             debug_assert!(paid.next().is_none());
@@ -4499,7 +4139,6 @@ impl lines::Document for Ledger {
             let paid: HashSet<&[u8]> = ended.iter().map(|(id, _)| id.as_bytes()).collect();
             let first = *paid.iter().min().unwrap();
             let last = *paid.iter().max().unwrap();
-            // The last field encodes the exact claim ID. IDs cannot contain spaces.
             let keep = |id: &[u8]| id < first || id > last || !paid.contains(id);
             self.open.rows.retain_keys(keep);
             if !self.ids.ranges.is_empty() {
@@ -4533,8 +4172,6 @@ impl Ledger {
         let prior = self.over.commit_with_history(&id, [&payer, first(&id), &product], archive, 0);
         let removed = rest.is_some();
         if let Some(rest) = rest {
-            // Bulk removal finished before the first payment. Post once per
-            // adjacent run, but round fees and publish receipts in ID order.
             let suffix = Self::suffix(&id);
             while let Some((next, Ending::Pay(p))) = rest.as_slice().first() {
                 if p.by != by || p.payer != payer || Self::suffix(next) != suffix {
@@ -4572,7 +4209,6 @@ impl Ledger {
 
     fn record_purchases(&mut self, payer: Name, prior: Prior<Claim>, mut totals: Purchases) {
         self.mark_activity(&payer);
-        // A single receipt supplies its own totals until a second arrives.
         match prior {
             Prior::Empty if totals.jobs < 2 => return,
             Prior::One(first) => totals.record(&first),
@@ -4607,7 +4243,6 @@ impl Ledger {
             let phase = claim.phase;
             if phase == Phase::Paid {
                 if change.brings && !claim.proof.is_empty() {
-                    // A newly paid original may unlock an offer that predates the current watch.
                     let marker = self.exact_marker.get_mut().unwrap();
                     if marker.as_ref().is_some_and(|m| m.0.as_ref() == claim.by.as_str())
                         && claim.proof.starts_with("sha256-")
@@ -4619,7 +4254,6 @@ impl Ledger {
                     if let Some((slot, _)) = self.source_slot(&key, &claim.by, &claim.proof) {
                         self.source_rows[slot] = row;
                     } else {
-                        // A previously unavailable proof can make older offers profitable.
                         let prefix = self.skipped.get_mut().unwrap();
                         if prefix.as_ref().is_some_and(|p| p.who == claim.by) {
                             *prefix = None;
@@ -4628,8 +4262,6 @@ impl Ledger {
                         self.source_rows.push(row);
                     }
                 }
-                // The complete proof is already serialized and indexed. Only
-                // payment fields survive, so the next offer can reuse its storage.
                 let mut claim = claim;
                 if !claim.proof.is_empty() {
                     self.open.proof_buffer = std::mem::take(&mut claim.proof);
@@ -4668,7 +4300,6 @@ impl Ledger {
     }
 
     fn update_open(&mut self, id: Name, phase: Phase, claim: Option<Claim>) {
-        // Only a payment has discarded its claim. A lapsed dispute still counts against its payer.
         debug_assert_eq!(claim.is_none(), phase == Phase::Paid);
         let is_undecided =
             |claim: &Claim| matches!(claim.phase, Phase::Disputed | Phase::Lapsed) && claim.disputed_by == claim.payer;
@@ -4679,8 +4310,6 @@ impl Ledger {
         if is_over && !self.ids.ranges.is_empty() {
             self.ids.dictionary.retired += 1;
         }
-        // A new offer has no previous rows or deadline. Encode its ID
-        // once at settlement, after the dictionary has been chosen.
         let short = if phase == Phase::Offered { None } else { self.ids.encode(&id) };
         let key = short.as_deref().unwrap_or(&id);
         let is_due = claim.as_ref().and_then(|claim| claim.due(key));
@@ -4692,7 +4321,6 @@ impl Ledger {
         if let Some(old) = before.as_ref().filter(|c| c.phase == Phase::Offered) {
             self.demand_changed(&id, old, false);
             self.exact_offer_changed(old, false);
-            // The remaining indexes only distinguish empty and nonempty proofs.
             self.open.release(old);
             self.offer_changed(&id, false);
         }
@@ -4713,7 +4341,6 @@ impl Ledger {
             self.state.ended += 1;
             self.state.lapsed += u64::from(has_lapsed);
         }
-        // (every day asks for these)
         let was_due = before.as_ref().and_then(|claim| claim.due(key));
         if was_due != is_due {
             was_due.into_iter().for_each(|place| self.lists.remove_owned(place));
@@ -4732,8 +4359,6 @@ impl Ledger {
                 }
             } else {
                 self.changed.entry(id.clone()).or_insert_with(|| before.map_or(Vec::new(), |claim| claim.lists(key)));
-                // Every previously indexed open claim has a payer row. Deadlines alone
-                // are kept current during replay and need no per-claim change history.
                 if self.changed.len() == 1024 && self.lists.prefix_len("a ", 1) == 0 {
                     self.changed = HashMap::new();
                     self.rebuild = true;
@@ -4744,12 +4369,10 @@ impl Ledger {
 }
 
 impl Claim {
-    /// The payer, the claimant, and the one who disputes it, or `""`.
     pub(crate) fn people(&self) -> [&Name; 3] {
         [&self.payer, &self.by, &self.disputed_by]
     }
 
-    /// What each of them has set aside for it.
     fn places(&self, id: &str) -> [(Place, Purse); 3] {
         [
             (Place::Reward(id.into()), self.reward),
@@ -4771,13 +4394,10 @@ impl Claim {
         matches!(self.phase, Phase::Open | Phase::Disputed).then(|| Ledger::due(self))
     }
 
-    /// Its place in the list of what ends by itself.
     fn due(&self, id: &str) -> Option<Name> {
         self.deadline().map(|day| name!("due {day:010} {id}"))
     }
 
-    /// The other lists that an open claim is in, with its place in each: first what it is sorted by, and then its name. So a
-    /// question reads only the claims that it is about.
     fn lists(&self, id: &str) -> Vec<Name> {
         let mut lists = Vec::with_capacity(5);
         self.each_list(id, &mut |key| lists.push(name!("{key}")));
@@ -4785,7 +4405,6 @@ impl Claim {
     }
 
     fn each_list(&self, id: &str, add: &mut dyn FnMut(std::fmt::Arguments<'_>)) {
-        // (who pays may be the one who disputes it; that is the same list)
         let people = self.people().into_iter().filter(|who| !who.is_empty());
         for who in people {
             add(format_args!("a {who} {id}"));
@@ -4836,14 +4455,10 @@ fn merge<T>(
     })
 }
 
-// The first hundred days sort before all later decimal dates.
 const EARLY: &str = "00000000";
 const NINES: &str = "9999999999";
 
-// Write the complemented digits directly, omitting the leading nines.
 fn price_key(mut amount: u64) -> Name {
-    // The last 80 decimal ranks fit in one printable byte, '/' through '~'.
-    // Higher rewards keep a smaller length tag followed by their digits.
     if amount < 80 {
         return std::str::from_utf8(&[b'~' - amount as u8]).unwrap().into();
     }
@@ -4867,12 +4482,7 @@ fn price_cursor(key: &str, raw: &str, id: &str) -> Name {
     name!("{}{}{id}", &NINES[..digits], &key[1..key.len() - raw.len()])
 }
 
-/// Replace the leading run of nines with its length. More nines sort
-/// later. A partial cursor can stop anywhere in the ten decimal digits.
-/// A larger non-digit after only nines is beyond every possible price.
 fn packed_price(cursor: &str) -> Name {
-    // A partial last pair seeks the first matching rank. A non-digit
-    // beyond '9' advances to the next decade, possibly past all prices.
     if let Some(tail) = cursor.strip_prefix(&NINES[..8])
         && let [tens @ b'2'..=b'9', rest @ ..] = tail.as_bytes()
     {
@@ -4890,17 +4500,14 @@ fn packed_price(cursor: &str) -> Name {
     name!("{}{}", char::from(b'!' + n as u8), &cursor[n..])
 }
 
-/// Sorts large amounts before small ones. (No amount is larger than 1000000000.)
 fn dear(amount: u64) -> Name {
     name!("{:010}", 9_999_999_999 - amount.min(9_999_999_999))
 }
 
-/// The name up to its first dot.
 fn first(id: &str) -> &str {
     id.split('.').next().unwrap_or_default()
 }
 
-/// How each event is written, who signs it, and what it does. A `#` starts a comment.
 pub const EVENTS: [Event; 17] = [
     Event("grant WHO N", By::Admin, "free tokens, which end with the season"),
     Event("deposit WHO N [NAME]", By::Admin, "tokens from outside"),
@@ -4971,45 +4578,35 @@ pub const EVENTS: [Event; 17] = [
     ),
 ];
 
-/// The fee on this many tokens. It is rounded up, or else many small payments would cost nothing.
 pub fn fee(amount: u64) -> u64 {
     (amount * FEE_PERCENT).div_ceil(100)
 }
 
-/// Is this word meant to say what is wanted? It may be a wrong one.
 pub fn is_proof(word: &str) -> bool {
     word.starts_with("sha256-") || word.starts_with("check-")
 }
 
-/// The smallest reward of which something is left after the fee.
 pub fn least() -> u64 {
     (1..).find(|amount| *amount > fee(*amount)).expect("the fee is less than all")
 }
 
-/// What somebody needs to claim a reward.
 pub fn bond(reward: u64) -> u64 {
     reward * BOND_MULTIPLE
 }
 
-/// Split a transfer into fee and proceeds.
 fn hand_over(from: Place, to: &str, part: Purse) -> [(Place, Place, Purse); 2] {
     let (fee, part) = part.split_fee();
     [(from.clone(), Place::Fees, fee), (from, Place::Person(to.into()), part)]
 }
 
-/// Who judges gets as much as the fee on the reward, whoever is right. It is a part of the fee that the loser pays.
 fn pay_judge(moves: &mut Vec<(Place, Place, Purse)>, who: &str, reward: u64) {
     let Some((from, _, rest)) = moves.iter_mut().find(|(_, to, _)| *to == Place::Fees) else { return };
-    // (there is less if free tokens ended meanwhile)
     let part = rest.take(fee(reward).min(rest.sum())).unwrap_or_default();
     let paid = (from.clone(), Place::Person(who.into()), part);
     moves.push(paid);
 }
 
-/// Ends a claim that was found wrong, and pays those judges who said so.
 fn refute(id: &str, claim: &Claim, judges: &[&str]) -> Vec<(Place, Place, Purse)> {
-    // The payer gets the reward back and up to its amount from the bond, less a fee.
-    // The remainder goes to fees so a payer cannot profit by paying two judges to lie.
     let [(reward_at, reward), (bond_at, mut bond), (stake_at, stake)] = claim.places(id);
     let part = bond.take(claim.amount.min(bond.sum())).unwrap_or_default();
     let mut moves = Vec::with_capacity(5 + judges.len());
@@ -5030,7 +4627,6 @@ fn add(purse: &mut Purse, part: Purse) {
 }
 
 fn amount(digits: &str) -> Result<u64, String> {
-    // (small enough that sums can't overflow)
     let wrong = || format!("{digits} isn't a whole number from 1 to 1000000000");
     digits.parse().ok().filter(|n| (1..=1_000_000_000).contains(n)).ok_or_else(wrong)
 }
@@ -5657,7 +5253,6 @@ fn ranked_proofs_match_a_full_sort_before_and_after_displacements() {
     for line in ["deposit p 100000", &format!("offer src p 10 {x}"), "prove src m 78"] {
         ledger.add(0, line).unwrap();
     }
-    // Early high prices have very little earned funding. Later ties must keep scan order.
     for i in 0..257 {
         let gross = 400 - i / 3;
         let earned = if i < 100 { 1 + i % 9 } else { 30 + (i * 37) % 61 };
@@ -5875,7 +5470,6 @@ fn recurring_proofs_enter_after_unique_orders_and_never_alias() {
     }
     assert!(open.proofs.is_empty());
     assert_eq!(open.recent.len(), OpenClaims::SLOTS);
-    // An evicted hint starts over. Even a false hit stores only the incoming proof.
     open.recent.clear();
     open.recent.insert(open.hash.hash_one(&claim(OpenClaims::SLOTS).proof));
     let first = open.pack(claim(OpenClaims::SLOTS));
@@ -7203,8 +6797,6 @@ fn watch_retry_reuses_only_a_clean_matching_baseline() {
     l.watch_repeated_phases("job-", &ids, "r", 1, Some(&mut labels)).unwrap();
     assert_eq!(labels[0], Some("cancelled"));
     assert_eq!(labels.len(), ids.len());
-    // The raw token stream starts with revision bytes. A revision containing
-    // the first encoded ID must not make the shorter request reuse its counts.
     let (t, _) = l.watch_phase_counts("", &["a", "b"], "x");
     let (u, c) = l.watch_phase_counts("", &["b"], "x\x01\0\0\0\0\0\0\0a");
     assert_eq!(t, u);
@@ -7954,7 +7546,6 @@ fn scattered_claim_edits_keep_first_state_and_release_storage_after_streaming() 
     let start = u32::MAX - 65536;
     let mut marker = ledger.track_claims("주문", 11, (start..u32::MAX).step_by(2)).unwrap();
     let name = |i: u32| -> Name { format!("주문{:011}", start + 2 * i).as_str().into() };
-    // Include a multi-position run before spilling and repeat edits on both sides.
     for i in [0, 1, 2].into_iter().chain((4..32768).step_by(2).rev()) {
         let target = (i > 2).then(|| if i % 4 == 0 { "a".into() } else { "b".into() });
         ledger.track_edits(std::iter::once((&name(i), target)));

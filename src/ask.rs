@@ -1,12 +1,9 @@
-//! The questions that people and agents can ask.
-
 use lines::{Question, Tool, Value, json};
 
 use crate::ledger::{Claim, EVENTS, Ledger, Phase, Place, Purse, bond, fee};
 use crate::rules::WINDOW;
 use lines::Document;
 
-/// How many claims or events an answer shows.
 const SHOWN: usize = 50;
 
 pub const TOOL: Tool<Ledger> = Tool {
@@ -50,7 +47,6 @@ pub const TOOL: Tool<Ledger> = Tool {
     ],
 };
 
-/// Nothing for none, and a number unless some end with the season.
 fn show(purse: Purse) -> Value {
     match purse {
         Purse { free: 0, earned: 0 } => Value::Null,
@@ -60,7 +56,6 @@ fn show(purse: Purse) -> Value {
 }
 
 impl<N> Claim<N> {
-    /// The public phase, including a dispute awaiting a second judge.
     pub fn phase_name(&self) -> &'static str {
         self.phase.label(self.is_doubted)
     }
@@ -93,7 +88,6 @@ fn show_claim(id: &str, claim: &Claim) -> Value {
     })
 }
 
-/// Some of the claims in a list, and how to ask for more.
 fn list(ledger: &Ledger, question: &str, list: &str, from: &str) -> Value {
     let mut rest = ledger.list(list, from);
     let shown: Vec<Value> = rest.by_ref().take(SHOWN).map(|(_, id, claim)| show_claim(&id, &claim)).collect();
@@ -110,7 +104,6 @@ fn balance(ledger: &Ledger, argument: &str) -> Result<Value, String> {
 }
 
 impl Ledger {
-    /// Return the claim and its public summary together so callers can enrich it without a second lookup.
     pub fn inspect(&self, id: &str) -> Result<(Claim, Value), String> {
         let claim = self.find(id).ok_or_else(|| format!("there is no claim {id}"))?;
         let mut shown = show_claim(id, &claim);
@@ -119,13 +112,10 @@ impl Ledger {
     }
 }
 
-/// Who pays or judges looks for a text, and is told if there is none.
 fn silence(claim: &Claim) -> String {
     if claim.content.is_none() { format!("; {} gave no text", claim.by) } else { String::new() }
 }
 
-/// Each of these events can be added as the document is now. What is about their own claims comes first, and then what
-/// pays most: so whoever wants to hide offers behind others has to set aside more for each of those.
 pub fn todo(ledger: &Ledger, who: &str) -> impl Iterator<Item = (String, String)> {
     let tomorrow = format!("{:010}", ledger.day + 1);
     let own = ledger.list(&format!("mine {who}"), "").take_while(move |(from, ..)| **from < *tomorrow);
@@ -151,7 +141,6 @@ pub fn todo(ledger: &Ledger, who: &str) -> impl Iterator<Item = (String, String)
     });
     let offers = ledger.ranked(who, false, most, most).map(move |(id, claim)| {
         let reward = claim.reward.sum();
-        // (free tokens go to the fee first)
         let free = match claim.reward.free.saturating_sub(fee(reward)) {
             0 => String::new(),
             free => format!(" ({free} of it ends if the season does)"),
@@ -192,7 +181,6 @@ pub(crate) fn own_todo(ledger: &Ledger, who: &str, id: &str, claim: &Claim) -> O
         }
         Phase::Open if claim.payer == who => {
             let none = silence(claim);
-            // (it was disputed, and nobody else says that it isn't any more)
             let again = match &*claim.disputed_by {
                 before if before.is_empty() || !claim.judged_by.is_empty() => String::new(),
                 before => format!("; no judge answered {before}, and now only {who} can dispute it"),

@@ -1,5 +1,3 @@
-//! `deals`: settles a document in the Deals Language, and answers questions about it.
-
 mod ask;
 mod check;
 mod ledger;
@@ -20,7 +18,6 @@ pub use ledger::{
 };
 pub use rule::RULES;
 
-/// Validate plain-text offer rules before publication and flag rules that pay for a dot.
 pub fn rules_accept_dot(rules: &str) -> Result<bool, String> {
     if rules.len() as u64 > rules::PROOF_BYTES {
         return Err(format!("this has more than {} bytes", rules::PROOF_BYTES));
