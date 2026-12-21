@@ -2309,8 +2309,19 @@ struct Watches {
     offers: Option<Box<OfferWatch>>,
 }
 
+pub struct PhaseMarker(std::sync::Arc<()>, u64);
+
+#[derive(Default)]
+struct PhaseHistory {
+    epoch: std::sync::Arc<()>,
+    sequence: u64,
+    ids: VecDeque<Name>,
+    bytes: usize,
+}
+
 #[derive(Default)]
 struct WatchSessions {
+    history: Option<Box<PhaseHistory>>,
     current: u8,
     others: BTreeMap<u8, Watches>,
     edits: Vec<(Name, WatchEdit)>,
@@ -2456,11 +2467,54 @@ impl Ledger {
         sessions.current = slot;
     }
 
+    pub fn phase_marker(&self) -> PhaseMarker {
+        let mut sessions = self.sessions.lock().unwrap();
+        let history = sessions.history.get_or_insert_default();
+        PhaseMarker(history.epoch.clone(), history.sequence)
+    }
+
+    pub fn phase_range_unchanged(
+        &self,
+        marker: &PhaseMarker,
+        prefix: &str,
+        digits: usize,
+        numbers: std::iter::StepBy<std::ops::Range<u32>>,
+    ) -> bool {
+        let sessions = self.sessions.lock().unwrap();
+        let Some(history) = &sessions.history else { return false };
+        if !std::sync::Arc::ptr_eq(&history.epoch, &marker.0) {
+            return false;
+        }
+        let n = history.sequence - marker.1;
+        if n > history.ids.len() as u64 {
+            return false;
+        }
+        if n == 0 {
+            return true;
+        }
+        let count = numbers.len();
+        let Some(range) = WatchRange::numbered(prefix, digits, numbers) else { return false };
+        !history.ids.iter().rev().take(n as usize).any(|id| range.position(id).is_some_and(|i| i < count))
+    }
+
     fn record_phase(&mut self, id: &str, phase: Phase, doubted: bool) {
         if let Some(watch) = self.watch.get_mut().unwrap() {
             watch.record(id, phase, doubted);
         }
-        self.sessions.get_mut().unwrap().push(id, WatchEdit::Phase(phase, doubted, 1));
+        let sessions = self.sessions.get_mut().unwrap();
+        if let Some(history) = &mut sessions.history {
+            if std::sync::Arc::strong_count(&history.epoch) == 1 || id.len() > 32768 || history.sequence == u64::MAX {
+                sessions.history = None;
+            } else {
+                while history.ids.len() >= 256 || history.bytes + id.len() > 32768 {
+                    history.bytes -= history.ids.pop_front().unwrap().len();
+                }
+                history.ids.push_back(id.into());
+                history.bytes += id.len();
+                history.sequence += 1;
+            }
+        }
+        sessions.push(id, WatchEdit::Phase(phase, doubted, 1));
     }
 }
 
@@ -7721,4 +7775,42 @@ fn watch_block_retains_only_input_labels_even_for_periodic_ids() {
             assert_eq!(counts["missing"], width * copies);
         }
     }
+}
+
+#[test]
+fn phase_markers_respect_width_stride_and_history_loss() {
+    use lines::Document;
+    let mut l = Ledger::default();
+    l.add(0, "deposit p 1000").unwrap();
+    assert!(l.sessions.lock().unwrap().history.is_none());
+    let marker = l.phase_marker();
+    let clean = |l: &Ledger, m: &PhaseMarker| l.phase_range_unchanged(m, "한", 3, (998..1005).step_by(2));
+    for id in ["한999", "한0998", "한1006", "other998", "한1000.suffix", "한01000"] {
+        l.add(0, &format!("offer {id} p 10")).unwrap();
+        assert!(clean(&l, &marker));
+    }
+    assert!(!clean(&Ledger::default(), &marker));
+    l.add(0, "offer 한1004 p 10").unwrap();
+    assert!(!clean(&l, &marker));
+    assert!(!clean(&l, &marker));
+    let next = l.phase_marker();
+    assert!(clean(&l, &next));
+    l.add(0, "cancel 한1004 p").unwrap();
+    assert!(!clean(&l, &next));
+    let old = l.phase_marker();
+    for _ in 0..256 {
+        l.record_phase("other", Phase::Paid, false);
+    }
+    assert!(clean(&l, &old));
+    let recent = l.phase_marker();
+    l.record_phase("other", Phase::Paid, false);
+    assert!(!clean(&l, &old));
+    assert!(clean(&l, &recent));
+    for _ in 0..66 {
+        l.record_phase(&"x".repeat(500), Phase::Paid, false);
+    }
+    assert!(!clean(&l, &recent));
+    drop((old, recent, next, marker));
+    l.record_phase("other", Phase::Paid, false);
+    assert!(l.sessions.lock().unwrap().history.is_none());
 }
