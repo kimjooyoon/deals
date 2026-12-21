@@ -3358,6 +3358,25 @@ impl Ledger {
         merge(assigned, self.index("proof", from), |a, b| a.0 <= b.0)
     }
 
+    /// All public proof IDs and those assigned to this maker, including own
+    /// requests. Return None instead of a partial set when the lists are stale
+    /// or reach the exclusive bound. The caller still checks claim eligibility.
+    pub fn proof_ids_below<'a>(
+        &'a self,
+        who: &str,
+        bound: usize,
+    ) -> Option<impl Iterator<Item = std::borrow::Cow<'a, str>> + use<'a>> {
+        if self.rebuild || !self.changed.is_empty() {
+            return None;
+        }
+        let left = bound - self.lists.prefix_len("p ", bound);
+        if left == 0 || self.lists.prefix_len(&format!("v {who} "), left) == left {
+            return None;
+        }
+        let assigned = self.list_keys(&format!("verify {who}"), "");
+        Some(self.list_keys("proof", "").chain(assigned).map(|key| self.ids.decode(key.rsplit(' ').next().unwrap())))
+    }
+
     /// The same inclusive pages as proof_candidates, borrowing the claim fields.
     pub fn proof_views<'a>(
         &'a self,
@@ -5009,6 +5028,29 @@ fn large_appends_switch_only_when_the_old_index_is_small_enough() {
 }
 
 #[test]
+fn bounded_proof_ids_are_complete_or_decline_the_scan() {
+    use lines::Document;
+    let mut ledger = Ledger::default();
+    let proof = format!("sha256-{}", "a".repeat(64));
+    ledger.add(0, "deposit p 100000").unwrap();
+    ledger.add(0, "deposit m 100000").unwrap();
+    for (i, side) in ["p 20", "p 30 m", "p 40 mm", "m 10"].iter().enumerate() {
+        ledger.add(0, &format!("offer j{i} {side} {proof}")).unwrap();
+    }
+    ledger.add(0, "offer judge p 10").unwrap();
+    assert!(ledger.proof_ids_below("m", 100).is_none());
+    ledger.settle();
+    for maker in ["m", "mm", "p", "other"] {
+        let expected = ledger.proof_views(maker, "").map(|(_, id, _)| id.to_string()).collect::<BTreeSet<_>>();
+        for bound in 0..=expected.len() {
+            assert!(ledger.proof_ids_below(maker, bound).is_none());
+        }
+        let actual = ledger.proof_ids_below(maker, expected.len() + 1).unwrap().map(|s| s.into_owned());
+        assert_eq!(actual.collect::<BTreeSet<_>>(), expected);
+    }
+}
+
+#[test]
 fn shared_ids_keep_cursors_when_unrelated_names_arrive() {
     use lines::Document;
     let mut packed = Ledger::default();
@@ -5034,6 +5076,11 @@ fn shared_ids_keep_cursors_when_unrelated_names_arrive() {
     packed.settle();
     assert_eq!(packed.ids.dictionary.prefixes.as_slice(), [prefix]);
     assert!(plain.ids.plain());
+    for l in [&packed, &plain] {
+        assert!(l.proof_ids_below("m", 512).is_none());
+        let names = l.proof_ids_below("m", 513).unwrap().map(|s| s.into_owned()).collect::<BTreeSet<_>>();
+        assert_eq!(names, (0..1024).filter(|i| i % 4 >= 2).map(|i| format!("{prefix}{i}")).collect());
+    }
     drop(packed.parts());
     for line in [
         "offer a p 10",
