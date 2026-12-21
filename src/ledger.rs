@@ -2790,7 +2790,7 @@ impl Ledger {
         use std::cmp::Reverse;
         let mut best = std::collections::BinaryHeap::new();
         let mut floor = cost;
-        let mut sources = RecentSources::default();
+        let mut sources = self.paid_sources(who);
         for c in self.open.values() {
             if c.phase != Phase::Offered
                 || c.payer == who
@@ -2800,7 +2800,7 @@ impl Ledger {
                 continue;
             }
             let earned = c.reward.split_fee().1.earned;
-            if earned <= floor || sources.lookup(self, who, c.proof).is_none() {
+            if earned <= floor || sources.lookup(c.proof).is_none() {
                 continue;
             }
             if best.len() < limit {
@@ -2850,7 +2850,7 @@ impl Ledger {
         let mut lowest = u64::MAX;
         let mut floor = cost;
         // Two alternating proofs are common in multi-source batches. Scope misses to this query.
-        let mut sources = RecentSources::default();
+        let mut sources = self.paid_sources(who);
         let mut scanned = 0;
         let mut seek = range.count > 0;
         let mut record = !seek;
@@ -2904,7 +2904,7 @@ impl Ledger {
             let source = if c.payer == who || earned <= floor || (exact && !c.proof.starts_with("sha256-")) {
                 None
             } else {
-                sources.lookup(self, who, c.proof)
+                sources.lookup(c.proof)
             };
             let Some(source) = source else {
                 if record {
@@ -2955,23 +2955,35 @@ impl Ledger {
 
 type Selection<T> = (usize, Vec<(std::cmp::Reverse<u64>, T)>);
 
-#[derive(Default)]
-struct RecentSources<'a> {
-    last: Option<(&'a str, Option<Name>)>,
-    previous: Option<(&'a str, Option<Name>)>,
+/// Source lookups for one maker on one immutable ledger. Both hits and
+/// misses expire with this scan. Keep a single index key buffer on eviction.
+pub struct PaidSources<'a> {
+    ledger: &'a Ledger,
+    maker: &'a str,
+    recent: [Option<(&'a str, Option<Name>)>; 4],
+    key: String,
 }
 
-impl<'a> RecentSources<'a> {
-    fn lookup(&mut self, ledger: &Ledger, who: &str, hash: &'a str) -> Option<&Name> {
-        if self.last.as_ref().is_none_or(|(proof, _)| *proof != hash) {
-            if self.previous.as_ref().is_some_and(|(proof, _)| *proof == hash) {
-                std::mem::swap(&mut self.previous, &mut self.last);
-            } else {
-                let paid = ledger.paid_source(who, hash);
-                self.previous = self.last.replace((hash, paid));
+impl<'a> PaidSources<'a> {
+    /// Look up a proof borrowed from the same snapshot, without reading content.
+    pub fn lookup(&mut self, proof: &'a str) -> Option<&Name> {
+        if let Some(index) = self.recent.iter().position(|item| item.as_ref().is_some_and(|(key, _)| *key == proof)) {
+            if index > 0 {
+                self.recent[..=index].rotate_right(1);
             }
+        } else {
+            if self.key.is_empty() {
+                self.key.reserve(self.maker.len() + 1 + proof.len());
+                self.key.push_str(self.maker);
+                self.key.push(' ');
+            }
+            self.key.truncate(self.maker.len() + 1);
+            self.key.push_str(proof);
+            let source = self.ledger.source_slot(&self.key, self.maker, proof).map(|(_, id)| Name::from(id));
+            self.recent.rotate_right(1);
+            self.recent[0] = Some((proof, source));
         }
-        self.last.as_ref().and_then(|(_, src)| src.as_ref())
+        self.recent[0].as_ref()?.1.as_ref()
     }
 }
 
@@ -3129,6 +3141,11 @@ impl Ledger {
             }
             claim
         }
+    }
+
+    /// Reuse recent proof lookups for the duration of a maker's scan.
+    pub fn paid_sources<'a>(&'a self, maker: &'a str) -> PaidSources<'a> {
+        PaidSources { ledger: self, maker, recent: Default::default(), key: String::new() }
     }
 
     /// Look up one public result without reading the content or walking the archive.
@@ -7478,4 +7495,33 @@ fn market_alerts_compare_net_activity_and_membership_without_moving_cursors() {
     l.select_watches(0, true);
     assert_eq!(l.offer_alerts()[0], None);
     assert_eq!(l.activity_alerts()[0], None);
+}
+
+#[test]
+fn paid_sources_keep_hits_and_misses_local_to_one_maker_and_snapshot() {
+    use lines::Document;
+    let mut ledger = Ledger::default();
+    let proofs: Vec<_> = (0..7u8).map(|i| format!("sha256-{}", check::hash(&[i]))).collect();
+    ledger.add(0, "deposit payer 1000").unwrap();
+    for (i, proof) in proofs.iter().take(6).enumerate() {
+        ledger.add(0, &format!("offer src{i} payer 10 {proof}")).unwrap();
+        ledger.add(i as u64 + 1, &format!("prove src{i} m {i:02x}")).unwrap();
+    }
+    {
+        let mut mine = ledger.paid_sources("m");
+        let mut other = ledger.paid_sources("n");
+        for i in [0, 1, 0, 2, 6, 1, 3, 4, 5, 0, 6, 0] {
+            assert_eq!(mine.lookup(&proofs[i]), ledger.paid_source("m", &proofs[i]).as_ref());
+            assert!(other.lookup(&proofs[i]).is_none());
+        }
+        assert_eq!(mine.lookup(&proofs[0]).unwrap(), "src0");
+        assert!(mine.lookup(&proofs[6]).is_none());
+    }
+    for i in [0, 6] {
+        ledger.add(0, &format!("offer new{i} payer 10 {}", proofs[i])).unwrap();
+        ledger.add(10 + i as u64, &format!("prove new{i} m {i:02x}")).unwrap();
+    }
+    let mut fresh = ledger.paid_sources("m");
+    assert_eq!(fresh.lookup(&proofs[0]).unwrap(), "new0");
+    assert_eq!(fresh.lookup(&proofs[6]).unwrap(), "new6");
 }
