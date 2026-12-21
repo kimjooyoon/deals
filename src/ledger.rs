@@ -650,14 +650,13 @@ struct TrackedClaims {
     marker: ClaimMarker,
     range: WatchRange,
     count: usize,
-    edits: usize,
     runs: Vec<ClaimRun>,
 }
 
 // Half-open positions in the watched progression, sorted and disjoint.
 struct ClaimRun {
-    start: usize,
-    end: usize,
+    start: u32,
+    end: u32,
     prior: Option<(Phase, Name)>,
 }
 
@@ -673,32 +672,37 @@ impl Ledger {
         let count = numbers.len();
         let range = WatchRange::numbered(prefix, digits, numbers)?;
         let marker = ClaimMarker(std::sync::Arc::new(()));
-        *self.tracked.lock().unwrap() = Some(Box::new(TrackedClaims {
-            marker: ClaimMarker(marker.0.clone()),
-            range,
-            count,
-            edits: 0,
-            runs: Vec::new(),
-        }));
+        *self.tracked.lock().unwrap() =
+            Some(Box::new(TrackedClaims { marker: ClaimMarker(marker.0.clone()), range, count, runs: Vec::new() }));
         Some(marker)
     }
 
     /// Drain each edited ID's original phase and maker (None for a new ID).
-    /// An expired cursor requires a fresh scan.
+    /// Large maps still expire at 1/16 of the tracked count (64 to 1024 IDs).
+    /// Use visit_claim_changes to stream dense runs without this allocation.
     pub fn claim_changes(&self, marker: &mut ClaimMarker) -> Option<BTreeMap<Name, Option<(Phase, Name)>>> {
         let mut changes = BTreeMap::new();
-        self.visit_claim_changes(marker, |_, id, prior| {
+        self.drain_claim_changes(marker, true, |_, id, prior| {
             changes.insert(id.into(), prior.map(|(phase, by)| (phase, by.into())));
             Some(())
         })?;
         Some(changes)
     }
 
-    /// Drain in numeric order with one reusable ID buffer. On None discard
+    /// Stream up to 64 runs in numeric order with one ID buffer. On None discard
     /// partial results and rescan. No ledger lock is held during callbacks.
     pub fn visit_claim_changes(
         &self,
         marker: &mut ClaimMarker,
+        visit: impl FnMut(u32, &str, Option<(Phase, &str)>) -> Option<()>,
+    ) -> Option<()> {
+        self.drain_claim_changes(marker, false, visit)
+    }
+
+    fn drain_claim_changes(
+        &self,
+        marker: &mut ClaimMarker,
+        collect: bool,
         mut visit: impl FnMut(u32, &str, Option<(Phase, &str)>) -> Option<()>,
     ) -> Option<()> {
         use std::fmt::Write;
@@ -707,13 +711,19 @@ impl Ledger {
         if !std::sync::Arc::ptr_eq(&tracked.marker.0, &marker.0) {
             return None;
         }
-        if tracked.edits == 0 {
+        if tracked.runs.is_empty() {
             return Some(());
+        }
+        if collect
+            && tracked.runs.iter().map(|r| (r.end - r.start) as usize).sum::<usize>()
+                > (tracked.count / 16).clamp(64, 1024)
+        {
+            *slot = None;
+            return None;
         }
         let WatchRange { stem, first, step, digits, .. } = &tracked.range;
         let (mut id, first, step, digits) = (stem.to_string(), *first, *step, *digits);
         let prefix = id.len();
-        tracked.edits = 0;
         let runs = std::mem::take(&mut tracked.runs);
         drop(slot);
         for run in runs {
@@ -728,23 +738,20 @@ impl Ledger {
         Some(())
     }
 
-    fn track_edits<'a>(&mut self, ids: impl Iterator<Item = &'a Name>) {
+    fn track_edits<'a>(&mut self, ids: impl Iterator<Item = (&'a Name, Option<Name>)>) {
         let slot = self.tracked.get_mut().unwrap();
         let Some(tracked) = slot else { return };
-        for id in ids {
+        for (id, target) in ids {
             let Some(i) = tracked.range.position(id).filter(|&i| i < tracked.count) else { continue };
+            // Positions are strictly below the length of a half-open u32 range.
+            let i = i as u32;
             let runs = &mut tracked.runs;
             let at = runs.partition_point(|r| r.end <= i);
             if runs.get(at).is_some_and(|r| r.start <= i) {
                 continue;
             }
-            // Bound both retained runs and work to replay a dense update.
-            if tracked.edits == (tracked.count / 16).clamp(64, 1024) {
-                *slot = None;
-                break;
-            }
-            tracked.edits += 1;
-            let prior = self.open.view(id).map(|c| (c.phase, c.by.into()));
+            let prior =
+                target.map(|by| (Phase::Offered, by)).or_else(|| self.open.view(id).map(|c| (c.phase, c.by.into())));
             let left = at > 0 && runs[at - 1].end == i && runs[at - 1].prior == prior;
             let right = runs.get(at).is_some_and(|r| r.start == i + 1 && r.prior == prior);
             if left {
@@ -3104,6 +3111,8 @@ struct Change {
     issued: Option<(Place, Purse)>,
     moves: Vec<(Place, Place, Purse)>,
     claim: Option<(Name, Claim)>,
+    /// Original maker restriction of a proof offer, already read during validation.
+    proof_target: Option<Name>,
     /// Does this line hold the content?
     brings: bool,
     judge: Option<String>,
@@ -3847,6 +3856,7 @@ impl Ledger {
                     }
                     change.brings = true;
                 }
+                change.proof_target = Some(claim.by);
                 (claim.by, claim.phase, claim.since) = (who.into(), Phase::Paid, self.day);
                 change.claim = Some((id.into(), claim));
             }
@@ -4269,7 +4279,14 @@ impl lines::Document for Ledger {
             None => None,
         };
         // Capture the old state before bulk settlement can remove open rows.
-        self.track_edits(change.claim.iter().map(|(id, _)| id).chain(ended.iter().map(|(id, _)| id)));
+        self.track_edits(
+            change
+                .claim
+                .as_ref()
+                .map(|(id, _)| (id, change.proof_target.take()))
+                .into_iter()
+                .chain(ended.iter().map(|(id, _)| (id, None))),
+        );
         self.audited.take();
         if change.expires_rewards {
             // Expiry can move funds before an offer leaves the open index.
@@ -7256,6 +7273,51 @@ fn peer_refresh_declines_an_open_offer_stream_without_consuming_watches() {
     reader.add(0, "offer job p 10").unwrap();
     assert_eq!(reader.phase_counts(&token, "new").unwrap().1["offered"], 1);
     assert!(reader.offer_changes(Some("old"), "new").unwrap().0.contains("job"));
+}
+
+#[test]
+fn proof_edits_preserve_public_and_restricted_targets_before_payment() {
+    use lines::Document;
+    let mut l = Ledger::default();
+    let proof = format!("sha256-{}", check::hash(b"x"));
+    l.add(0, "deposit p 100").unwrap();
+    l.add(0, &format!("offer j0 p 10 {proof}")).unwrap();
+    l.add(0, &format!("offer j1 p 10 m {proof}")).unwrap();
+    let mut marker = l.track_claims("j", 1, (0..3).step_by(1)).unwrap();
+    assert!(l.add(0, "prove j1 other 78").is_err());
+    assert!(l.claim_changes(&mut marker).unwrap().is_empty());
+    l.add(10, "prove j0 m 78").unwrap();
+    l.add(20, "reuse j1 m j0").unwrap();
+    l.add(30, &format!("offer j2 p 10 m {proof}")).unwrap();
+    l.add(40, "reuse j2 m j0").unwrap();
+    let before = l.claim_changes(&mut marker).unwrap();
+    assert_eq!(before["j0"], Some((Phase::Offered, "".into())));
+    assert_eq!(before["j1"], Some((Phase::Offered, "m".into())));
+    assert_eq!(before["j2"], None);
+}
+
+#[test]
+fn dense_claim_edits_stream_beyond_the_map_limit_without_retaining_more_runs() {
+    use lines::Document;
+    let mut l = Ledger::default();
+    l.add(0, "deposit p 100000").unwrap();
+    let first = u32::MAX - 4096;
+    let range = (first..u32::MAX).step_by(2);
+    let mut marker = l.track_claims("가", 11, range.clone()).unwrap();
+    for n in range.clone().rev() {
+        l.add(0, &format!("offer 가{n:011} p 10")).unwrap();
+    }
+    assert_eq!(l.tracked.lock().unwrap().as_ref().unwrap().runs.len(), 1);
+    let mut expected = range;
+    l.visit_claim_changes(&mut marker, |n, id, prior| {
+        assert_eq!(expected.next(), Some(n));
+        assert_eq!(id, format!("가{n:011}"));
+        assert_eq!(prior, None);
+        Some(())
+    })
+    .unwrap();
+    assert_eq!(expected.next(), None);
+    assert!(l.claim_changes(&mut marker).unwrap().is_empty());
 }
 
 #[test]
