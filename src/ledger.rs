@@ -650,7 +650,15 @@ struct TrackedClaims {
     marker: ClaimMarker,
     range: WatchRange,
     count: usize,
-    prior: BTreeMap<Name, Option<(Phase, Name)>>,
+    edits: usize,
+    runs: Vec<ClaimRun>,
+}
+
+// Half-open positions in the watched progression, sorted and disjoint.
+struct ClaimRun {
+    start: usize,
+    end: usize,
+    prior: Option<(Phase, Name)>,
 }
 
 impl Ledger {
@@ -669,30 +677,85 @@ impl Ledger {
             marker: ClaimMarker(marker.0.clone()),
             range,
             count,
-            prior: BTreeMap::new(),
+            edits: 0,
+            runs: Vec::new(),
         }));
         Some(marker)
     }
 
     /// Drain each edited ID's original phase and maker (None for a new ID).
-    /// A missing cursor or more than 64 distinct edits requires a fresh scan.
+    /// An expired cursor requires a fresh scan.
     pub fn claim_changes(&self, marker: &mut ClaimMarker) -> Option<BTreeMap<Name, Option<(Phase, Name)>>> {
+        let mut changes = BTreeMap::new();
+        self.visit_claim_changes(marker, |_, id, prior| {
+            changes.insert(id.into(), prior.map(|(phase, by)| (phase, by.into())));
+            Some(())
+        })?;
+        Some(changes)
+    }
+
+    /// Drain in numeric order with one reusable ID buffer. On None discard
+    /// partial results and rescan. No ledger lock is held during callbacks.
+    pub fn visit_claim_changes(
+        &self,
+        marker: &mut ClaimMarker,
+        mut visit: impl FnMut(u32, &str, Option<(Phase, &str)>) -> Option<()>,
+    ) -> Option<()> {
+        use std::fmt::Write;
         let mut slot = self.tracked.lock().unwrap();
         let tracked = slot.as_mut()?;
-        std::sync::Arc::ptr_eq(&tracked.marker.0, &marker.0).then(|| std::mem::take(&mut tracked.prior))
+        if !std::sync::Arc::ptr_eq(&tracked.marker.0, &marker.0) {
+            return None;
+        }
+        if tracked.edits == 0 {
+            return Some(());
+        }
+        let WatchRange { stem, first, step, digits, .. } = &tracked.range;
+        let (mut id, first, step, digits) = (stem.to_string(), *first, *step, *digits);
+        let prefix = id.len();
+        tracked.edits = 0;
+        let runs = std::mem::take(&mut tracked.runs);
+        drop(slot);
+        for run in runs {
+            let prior = run.prior.as_ref().map(|(phase, by)| (*phase, by.as_str()));
+            for i in run.start..run.end {
+                let number = (first + step * i as i64) as u32;
+                id.truncate(prefix);
+                write!(id, "{number:0digits$}").ok()?;
+                visit(number, &id, prior)?;
+            }
+        }
+        Some(())
     }
 
     fn track_edits<'a>(&mut self, ids: impl Iterator<Item = &'a Name>) {
         let slot = self.tracked.get_mut().unwrap();
         let Some(tracked) = slot else { return };
         for id in ids {
-            if tracked.range.position(id).is_some_and(|i| i < tracked.count) && !tracked.prior.contains_key(id) {
-                if tracked.prior.len() == 64 {
-                    *slot = None;
-                    break;
-                }
-                let prior = self.open.view(id).map(|c| (c.phase, c.by.into()));
-                tracked.prior.insert(id.clone(), prior);
+            let Some(i) = tracked.range.position(id).filter(|&i| i < tracked.count) else { continue };
+            let runs = &mut tracked.runs;
+            let at = runs.partition_point(|r| r.end <= i);
+            if runs.get(at).is_some_and(|r| r.start <= i) {
+                continue;
+            }
+            // Bound both retained runs and work to replay a dense update.
+            if tracked.edits == (tracked.count / 16).clamp(64, 1024) {
+                *slot = None;
+                break;
+            }
+            tracked.edits += 1;
+            let prior = self.open.view(id).map(|c| (c.phase, c.by.into()));
+            let left = at > 0 && runs[at - 1].end == i && runs[at - 1].prior == prior;
+            let right = runs.get(at).is_some_and(|r| r.start == i + 1 && r.prior == prior);
+            if left {
+                runs[at - 1].end = if right { runs.remove(at).end } else { i + 1 };
+            } else if right {
+                runs[at].start = i;
+            } else if runs.len() == 64 {
+                *slot = None;
+                break;
+            } else {
+                runs.insert(at, ClaimRun { start: i, end: i + 1, prior });
             }
         }
     }
@@ -7193,6 +7256,38 @@ fn peer_refresh_declines_an_open_offer_stream_without_consuming_watches() {
     reader.add(0, "offer job p 10").unwrap();
     assert_eq!(reader.phase_counts(&token, "new").unwrap().1["offered"], 1);
     assert!(reader.offer_changes(Some("old"), "new").unwrap().0.contains("job"));
+}
+
+#[test]
+fn tracked_runs_bridge_reverse_edits_preserve_makers_and_bound_work() {
+    use lines::Document;
+    let mut l = Ledger::default();
+    l.add(0, "deposit p 100000").unwrap();
+    l.add(0, "deposit a 1000").unwrap();
+    l.add(0, "deposit b 1000").unwrap();
+    for (n, by) in [(997, "a"), (999, "b"), (1001, "b")] {
+        l.add(0, &format!("offer 가{n} p 10 {by}")).unwrap();
+    }
+    let mut marker = l.track_claims("가", 3, (1..40001).step_by(2)).unwrap();
+    for n in [997, 1001, 999] {
+        l.add(0, &format!("claim 가{n} {}", if n == 997 { "a" } else { "b" })).unwrap();
+    }
+    for n in [5, 1, 3].into_iter().chain((3..100).rev().map(|i| 2 * i + 1)) {
+        l.add(0, &format!("offer 가{n:03} p 10")).unwrap();
+    }
+    assert_eq!(l.tracked.lock().unwrap().as_ref().unwrap().runs.len(), 3);
+    let edits = l.claim_changes(&mut marker).unwrap();
+    assert_eq!(edits.len(), 103);
+    for i in 0..100 {
+        assert_eq!(edits[format!("가{:03}", 2 * i + 1).as_str()], None);
+    }
+    for (id, by) in [("가997", "a"), ("가999", "b"), ("가1001", "b")] {
+        assert_eq!(edits[id], Some((Phase::Offered, by.into())));
+    }
+    for i in 0..65 {
+        l.add(0, &format!("offer 가{} p 10", 2001 + 4 * i)).unwrap();
+    }
+    assert!(l.claim_changes(&mut marker).is_none());
 }
 
 #[test]
