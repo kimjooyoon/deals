@@ -73,18 +73,18 @@ impl Phase {
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Claim<N = Name> {
+    pub phase: Phase,
+    pub is_doubted: bool,
     pub by: N,
     pub payer: N,
     pub amount: u64,
     pub paid_free: u32,
     pub disputed_by: N,
     pub judged_by: N,
-    pub is_doubted: bool,
     pub reward: Purse,
     pub bond: Purse,
     pub stake: Purse,
     pub proof: N,
-    pub phase: Phase,
     pub content: Option<u64>,
     pub offered: u64,
     pub since: u64,
@@ -1288,7 +1288,7 @@ impl Ledger {
         hash.update(revision);
         let mut counts = BTreeMap::new();
         let mut id = prefix.to_owned();
-        let mut read = self.claim_views();
+        let mut read = self.phase_views();
         let mut active = false;
         for copy in 0..repeat {
             for i in 0..width {
@@ -1302,7 +1302,7 @@ impl Ledger {
                 hash.update((id.len() as u64).to_le_bytes());
                 hash.update(id.as_bytes());
                 if copy == 0 {
-                    let last = read(&id).map(|c| (c.phase, c.is_doubted));
+                    let last = read(&id);
                     let label = last.map(|(p, d)| p.label(d));
                     *counts.entry(label.unwrap_or("missing")).or_default() += repeat;
                     active |= last.is_none_or(|(p, _)| !p.is_over());
@@ -1403,7 +1403,7 @@ impl Ledger {
         let block_len = ids.len();
         let copies = block_len.checked_div(width).unwrap_or(1) * repeat;
         let ids = &ids[..width];
-        let mut read_claim = self.claim_views();
+        let mut read_claim = self.phase_views();
         let mut range = WatchRange::detect(ids).map(|seq| WatchPages::new(WatchKeys::Decimal(seq), width));
         let mut active = false;
         let mut order = if range.is_some() { Vec::new() } else { watch_order(ids) };
@@ -1432,7 +1432,7 @@ impl Ledger {
                 buffer.push_str(id);
                 buffer.as_str()
             };
-            let last = read_claim(full).map(|c| (c.phase, c.is_doubted));
+            let last = read_claim(full);
             let label = last.map(|(phase, doubt)| phase.label(doubt));
             *counts.entry(label.unwrap_or("missing")).or_default() += (end - read) * copies;
             if let Some(out) = &mut phases {
@@ -3228,17 +3228,34 @@ impl Ledger {
         self.open.rows.get(id).map(|c| self.open.expand_into(c.0, buffer)).or_else(|| self.over.get(id))
     }
 
-    pub fn claim_views<'a>(&'a self) -> impl FnMut(&str) -> Option<Claim<&'a str>> {
-        let mut active = self.open.views();
-        let mut archive = self.over.views::<Claim<&str>>();
+    fn views<'a, T: Deserialize<'a>>(
+        &'a self,
+        mut active: impl FnMut(&str) -> Option<T>,
+    ) -> impl FnMut(&str) -> Option<T> {
+        let mut archive = self.over.views::<T>();
         let mut closed = false;
         move |id| {
-            let claim = if closed { archive(id).or_else(|| active(id)) } else { active(id).or_else(|| archive(id)) };
-            if let Some(c) = &claim {
-                closed = c.phase.is_over();
-            }
-            claim
+            let first = if closed { archive(id) } else { active(id) };
+            first.or_else(|| {
+                let other = if closed { active(id) } else { archive(id) }?;
+                closed = !closed;
+                Some(other)
+            })
         }
+    }
+
+    pub fn claim_views<'a>(&'a self) -> impl FnMut(&str) -> Option<Claim<&'a str>> {
+        self.views(self.open.views())
+    }
+
+    fn phase_views(&self) -> impl FnMut(&str) -> WatchedPhase {
+        let mut active = self.open.rows.views(OpenRow::borrowed);
+        self.views(move |id| active(id).expect("same claim layout").map(|OpenRow(c)| (c.phase, c.is_doubted)))
+    }
+
+    pub fn phase_labels(&self) -> impl FnMut(&str) -> Option<&'static str> {
+        let mut read = self.phase_views();
+        move |id| read(id).map(|(phase, doubted)| phase.label(doubted))
     }
 
     pub fn paid_sources<'a>(&'a self, maker: &'a str) -> PaidSources<'a> {
@@ -4045,12 +4062,12 @@ impl lines::Document for Ledger {
             let mut id = watch.prefix.clone();
             let mut inverse = Vec::new();
             {
-                let mut read = self.claim_views();
+                let mut read = self.phase_views();
                 for i in 0..watch.range.as_ref().map_or(watch.slots.len(), |r| r.len) {
                     id.truncate(watch.prefix.len());
                     watch.append_id(&mut id, i, &mut inverse);
-                    if let Some(c) = read(&id) {
-                        watch.record_at(i, c.phase, c.is_doubted);
+                    if let Some((phase, doubt)) = read(&id) {
+                        watch.record_at(i, phase, doubt);
                     }
                 }
             }

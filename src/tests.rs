@@ -2535,3 +2535,38 @@ fn claim_answers_preserve_purse_shapes_and_list_fields() {
     let mut read = l.claim_views();
     assert_eq!(json!(read("a").unwrap().answer("a", Some(0))), detail);
 }
+
+#[test]
+fn phase_labels_match_full_claims_after_reopen_and_append() {
+    let dir = std::env::temp_dir().join(format!("phase-labels-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("market.deals");
+    let open = || Store::<Ledger>::with_keys(path.to_str().unwrap(), dir.join("keys")).with_cache(dir.join("cache"));
+    let mut input = String::from("deposit p 500000\ndeposit m 500000\njudge j\njudge k\n");
+    for i in 0..4200 {
+        input += &format!("offer 작업{i} p 5 m\nclaim 작업{i} m\naccept 작업{i} p\n");
+    }
+    input +=
+        "pay p m 10 gift\noffer a p 10\noffer b p 10 m\nclaim b m\ndispute b p\nrefute b j\noffer c p 10\ncancel c p\n";
+    std::fs::write(&path, input).unwrap();
+    let check = |l: &Ledger, expected: [&str; 2]| {
+        let mut read = l.phase_labels();
+        for (id, label) in
+            [("a", expected[0]), ("b", expected[1]), ("c", "cancelled"), ("gift", "given"), ("작업0", "paid")]
+        {
+            assert_eq!(read(id), Some(label));
+        }
+        for id in ["작업4199", "작업4198", "b", "작업0", "작업1", "missing", "작업2", "a", "a", "c", "b", "gift"]
+        {
+            assert_eq!(read(id), l.find(id).map(|c| c.phase_name()));
+        }
+    };
+    check(open().read().unwrap(), ["offered", "doubted"]);
+    let mut reader = open();
+    check(reader.read().unwrap(), ["offered", "doubted"]);
+    use std::io::Write;
+    writeln!(std::fs::OpenOptions::new().append(true).open(&path).unwrap(), "claim a m\nrefute b k").unwrap();
+    check(reader.read().unwrap(), ["open", "refuted"]);
+    check(open().read().unwrap(), ["open", "refuted"]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
