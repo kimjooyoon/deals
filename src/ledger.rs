@@ -2230,6 +2230,7 @@ pub struct Ledger {
     rebuild: bool,
     over: Log<Receipt>,
     purchases: Map<Purchases>,
+    committed: Map<u64>,
     sources: lines::Table,
     source_rows: lines::Array<u32>,
 }
@@ -3764,6 +3765,10 @@ impl Ledger {
         })
     }
 
+    pub fn committed(&self, payer: &str) -> u64 {
+        self.committed.get(payer).unwrap_or(0)
+    }
+
     pub fn usage(&self, payer: &str) -> lines::Value {
         let totals = self.purchase_totals(payer);
         lines::json!({"payer":payer,"day":self.day,"paid_jobs":totals.jobs,"gross_rewards":totals.gross,"last_paid_day":totals.last})
@@ -4272,6 +4277,7 @@ impl lines::Document for Ledger {
         let mut parts = self.over.parts();
         parts.extend(self.people.parts());
         parts.extend(self.purchases.parts());
+        parts.extend(self.committed.parts());
         parts.extend(self.sources.parts());
         parts.push(&mut self.source_rows);
         parts.extend(self.undecided.parts());
@@ -4543,6 +4549,10 @@ impl Ledger {
                 self.exact_offer_changed(&claim, true);
                 self.offer_changed(&id, true);
                 self.inserted_offer(&id, &claim);
+                let charge = if claim.proof.is_empty() { claim.amount.saturating_mul(2) } else { claim.amount };
+                self.committed.update(claim.payer.clone(), |total| {
+                    *total = Some(total.unwrap_or(0).saturating_add(charge));
+                });
             }
             if self.rebuild && phase == Phase::Offered {
                 let stored = self.open.pack(claim);

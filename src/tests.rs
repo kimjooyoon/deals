@@ -1580,6 +1580,9 @@ fn usage_survives_snapshot_boundaries_and_counts_only_final_rewards() {
         );
         assert_eq!(ledger.paid_source("bob", &format!("sha256-{proof}")).as_deref(), Some("j4199"));
         assert!(ledger.paid_source("bob", "").is_none());
+        assert_eq!(ledger.committed("ann"), 42200);
+        assert_eq!(ledger.committed("eve"), 60);
+        assert_eq!(ledger.committed("bob"), 0);
         assert_eq!(ledger.usage("eve")["last_paid_day"], json!(null));
         assert_eq!(ledger.usage("eve")["paid_jobs"], 0);
         let paid = ledger.bought("ann").filter(|(_, c)| c.phase == Phase::Paid && c.amount > 0);
