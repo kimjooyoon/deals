@@ -4080,9 +4080,9 @@ impl Ledger {
         check::rules(&program).map(str::to_string)
     }
 
-    fn validate_draft(text: &str) -> Result<(), String> {
+    fn validate_draft(bytes: usize) -> Result<(), String> {
         let max = crate::rules::PROOF_BYTES;
-        if text.len() as u64 > max {
+        if bytes as u64 > max {
             return Err(format!("this has more than {max} bytes"));
         }
         Ok(())
@@ -4092,18 +4092,41 @@ impl Ledger {
         &'a self,
         texts: &'a [&str],
     ) -> Result<impl Fn(&str) -> Option<usize> + 'a, (usize, String)> {
+        self.draft_parts("", texts, "")
+    }
+
+    pub fn draft_parts<'a>(
+        &'a self,
+        prefix: &'a str,
+        texts: &'a [&str],
+        suffix: &'a str,
+    ) -> Result<impl Fn(&str) -> Option<usize> + 'a, (usize, String)> {
+        let shared = prefix.len().saturating_add(suffix.len());
+        let mut longest = 0;
         for (i, text) in texts.iter().enumerate() {
-            Self::validate_draft(text).map_err(|e| (i, e))?;
+            let size = shared.saturating_add(text.len());
+            Self::validate_draft(size).map_err(|e| (i, e))?;
+            longest = longest.max(size);
         }
         Ok(move |proof: &str| {
             let program = check::bytes(self.checks.get(proof.strip_prefix("check-")?)?).ok()?;
             let rules = check::rules(&program)?;
-            texts.iter().position(|text| crate::rule::accept(rules, text) == Ok(true))
+            if shared == 0 || texts.is_empty() {
+                return texts.iter().position(|text| crate::rule::accept(rules, text) == Ok(true));
+            }
+            let mut joined = String::with_capacity(longest);
+            joined.push_str(prefix);
+            texts.iter().position(|part| {
+                joined.truncate(prefix.len());
+                joined.push_str(part);
+                joined.push_str(suffix);
+                crate::rule::accept(rules, &joined) == Ok(true)
+            })
         })
     }
 
     pub fn draft<'a>(&'a self, text: &'a str) -> Result<impl FnMut(&str) -> Option<bool> + 'a, String> {
-        Self::validate_draft(text)?;
+        Self::validate_draft(text.len())?;
         let mut digest = None;
         let mut checks = HashMap::<Name, Option<bool>>::new();
         Ok(move |proof: &str| {

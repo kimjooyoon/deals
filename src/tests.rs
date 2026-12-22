@@ -1435,6 +1435,13 @@ fn draft_discovery_agrees_with_attempts_and_skips_programs() {
         hex(&module)
     ));
     let texts = ["hello", "hello 보고서", "hello 보고서 추가", text];
+    let pick = l.draft_parts("hello ", &["nothing", "보고", "보고"], "서").unwrap();
+    assert_eq!(pick(&check), Some(1));
+    assert_eq!(pick(&program), None);
+    assert_eq!(l.draft_parts("hello ", &[], "보고서").unwrap()(&check), None);
+    let prefix = "a".repeat(PROOF_BYTES as usize - 4);
+    assert!(l.draft_parts(&prefix, &["한"], "!").is_ok());
+    assert_eq!(l.draft_parts(&prefix, &["한", "한!"], "!").err().unwrap().0, 1);
     let first = l.draft_texts(&texts).unwrap();
     assert_eq!(first(&check), Some(1));
     assert_eq!(first(&program), None);
