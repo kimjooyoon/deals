@@ -17,6 +17,7 @@ sha2 = "0.11"
 wasmi = { version = "=2.0.6", default-features = false, features = ["std", "validate", "stable", "auto-dispatch"] }
 
 [dev-dependencies]
+libc = "0.2"
 wat = "1"
 
 [profile.release]

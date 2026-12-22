@@ -1272,6 +1272,13 @@ fn a_failed_archive_never_commits_part_of_an_event() {
             store.add(event).unwrap();
             same(store.read().unwrap(), &after);
             same(open().read().unwrap(), &after);
+            if event != "cancel c0 ann" {
+                let left = after.list("due", "").count() + after.list("offers", "").count();
+                assert_eq!(left, if event == "day" { 0 } else { 6 - ends });
+                store.add(event).unwrap();
+                let again = open();
+                assert!(all({ again }.read().unwrap().places()).iter().eq(&all(after.places())), "paid once");
+            }
             let mut direct = replay(&text);
             FAIL_ARCHIVE.set(at);
             assert_eq!(add(&mut direct, event).unwrap_err(), "injected archive error");
@@ -1372,20 +1379,38 @@ fn no_order_of_events_lets_a_failed_batch_leave_a_trace() {
 #[test]
 #[ignore = "a measurement"]
 fn settling() {
-    for (event, short) in [("day", 0), ("season", 10_000)] {
-        let text = settlement_input(10_000, event, short);
-        let mut times: Vec<_> = (0..9)
-            .map(|_| {
-                let mut ledger = run(&text);
-                let start = std::time::Instant::now();
-                add(&mut ledger, event).unwrap();
-                (start.elapsed().as_micros(), saved(&mut ledger).1.len())
-            })
-            .collect();
-        times.sort_unstable();
-        println!("measured settle.{event} {} us", times[4].0);
-        println!("measured settle.{event}.saved {} bytes", times[4].1);
-    }
+    let cases = ["day.1", "day.1000", "day.10000", "season.0", "season.50", "season.100"].map(String::from);
+    crate::weigh::alone("tests::settling", &cases, |case| {
+        use crate::ledger::FAIL_ARCHIVE;
+        use crate::weigh::{peak, us};
+        let (event, size) = case.split_once('.').unwrap();
+        let size: usize = size.parse().unwrap();
+        let (n, short, ends) = if event == "day" { (size, 0, size) } else { (10_000, size * 100, size * 100) };
+        let text = settlement_input(n, event, short);
+        let mut ledger = run(&text);
+        let before = peak();
+        let settled = us(|| add(&mut ledger, event).unwrap());
+        let mut row = vec![("settle", settled, "us"), ("rss", peak(), "MB"), ("rss.added", peak() - before, "MB")];
+        if ends > 0 {
+            let mut failed = run(&text);
+            FAIL_ARCHIVE.set(ends);
+            row.push(("fail", us(|| assert!(failed.add(0, event).is_err())), "us"));
+            row.push(("retry", us(|| add(&mut failed, event).unwrap()), "us"));
+            assert_eq!(saved(&mut failed), saved(&mut ledger));
+            let folder = std::env::temp_dir().join(format!("deals-settling-{}", std::process::id()));
+            std::fs::create_dir(&folder).unwrap();
+            let file = folder.join("market.deals").display().to_string();
+            std::fs::write(&file, &text).unwrap();
+            let mut store = Store::<Ledger>::with_keys(&file, folder.join("keys"));
+            store.read().unwrap();
+            FAIL_ARCHIVE.set(ends);
+            store.add(event).unwrap_err();
+            let mut fresh = Store::<Ledger>::with_keys(&file, folder.join("keys"));
+            row.push(("reopen", us(|| _ = fresh.add(event).unwrap()), "us"));
+            std::fs::remove_dir_all(folder).unwrap();
+        }
+        row
+    });
 }
 
 #[test]

@@ -6,6 +6,8 @@ mod rule;
 mod rules;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod weigh;
 
 pub use ask::{TOOL, todo};
 pub use check::hash;

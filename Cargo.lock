@@ -136,6 +136,7 @@ dependencies = [
 name = "deals"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "lines",
  "serde",
  "sha2",
