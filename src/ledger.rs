@@ -4080,11 +4080,30 @@ impl Ledger {
         check::rules(&program).map(str::to_string)
     }
 
-    pub fn draft<'a>(&'a self, text: &'a str) -> Result<impl FnMut(&str) -> Option<bool> + 'a, String> {
+    fn validate_draft(text: &str) -> Result<(), String> {
         let max = crate::rules::PROOF_BYTES;
         if text.len() as u64 > max {
             return Err(format!("this has more than {max} bytes"));
         }
+        Ok(())
+    }
+
+    pub fn draft_texts<'a>(
+        &'a self,
+        texts: &'a [&str],
+    ) -> Result<impl Fn(&str) -> Option<usize> + 'a, (usize, String)> {
+        for (i, text) in texts.iter().enumerate() {
+            Self::validate_draft(text).map_err(|e| (i, e))?;
+        }
+        Ok(move |proof: &str| {
+            let program = check::bytes(self.checks.get(proof.strip_prefix("check-")?)?).ok()?;
+            let rules = check::rules(&program)?;
+            texts.iter().position(|text| crate::rule::accept(rules, text) == Ok(true))
+        })
+    }
+
+    pub fn draft<'a>(&'a self, text: &'a str) -> Result<impl FnMut(&str) -> Option<bool> + 'a, String> {
+        Self::validate_draft(text)?;
         let mut digest = None;
         let mut checks = HashMap::<Name, Option<bool>>::new();
         Ok(move |proof: &str| {

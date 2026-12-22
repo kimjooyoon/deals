@@ -1434,6 +1434,20 @@ fn draft_discovery_agrees_with_attempts_and_skips_programs() {
         hex(rules),
         hex(&module)
     ));
+    let texts = ["hello", "hello 보고서", "hello 보고서 추가", text];
+    let first = l.draft_texts(&texts).unwrap();
+    assert_eq!(first(&check), Some(1));
+    assert_eq!(first(&program), None);
+    assert_eq!(first(&hash), None);
+    assert_eq!(first("check-missing"), None);
+    assert_eq!(l.draft_texts(&[]).unwrap()(&check), None);
+    for start in 0..texts.len() {
+        let slice = &texts[start..];
+        let expected = slice.iter().position(|t| l.draft(t).unwrap()(&check) == Some(true));
+        assert_eq!(l.draft_texts(slice).unwrap()(&check), expected);
+    }
+    let long = "가".repeat(PROOF_BYTES as usize / 3 + 1);
+    assert_eq!(l.draft_texts(&[text, &long]).err(), Some((1, l.draft(&long).err().unwrap())));
     let jobs = l.proof_candidates("who", "").collect::<Vec<_>>();
     assert_eq!(jobs.iter().map(|(_, id, _)| id.as_str()).collect::<Vec<_>>(), ["top", "a", "b", "z"]);
     for (n, (place, ..)) in jobs.iter().enumerate() {
