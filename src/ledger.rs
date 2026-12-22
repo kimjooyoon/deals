@@ -3778,6 +3778,29 @@ impl Ledger {
         self.over.of(2, &name!("{maker} {product}")).map(|(id, r)| (id, r.into()))
     }
 
+    pub fn last_order(&self, payer: &str, maker: &str, product: &str) -> Option<Phase> {
+        let mut purchases = self.over.rows_of(0, payer);
+        let mut orders = self.over.rows_of(2, &name!("{maker} {product}"));
+        while let (Some(mut purchase), Some(mut order)) = (purchases.next(), orders.next()) {
+            for _ in 0..16 {
+                match purchase.cmp(&order) {
+                    std::cmp::Ordering::Greater => purchase = purchases.next()?,
+                    std::cmp::Ordering::Less => order = orders.next()?,
+                    std::cmp::Ordering::Equal => break,
+                }
+            }
+            let (id, receipt) = self.over.entry_view::<Receipt<&str>>(purchase.min(order))?;
+            if receipt.payer == payer
+                && receipt.by == maker
+                && Self::suffix(id) == product
+                && matches!(receipt.phase, Phase::Paid | Phase::Ignored | Phase::Refuted)
+            {
+                return Some(receipt.phase);
+            }
+        }
+        None
+    }
+
     pub fn failed(&self, maker: &str, product: &str) -> u64 {
         self.lost.get(&name!("{maker} {product}")).unwrap_or(0)
     }
@@ -4965,6 +4988,46 @@ fn archive_fault() -> Result<(), String> {
         return Err(std::io::Error::other("injected archive error").to_string());
     }
     Ok(())
+}
+
+#[test]
+fn last_order_matches_buyer_scan_for_interleaved_histories() {
+    use lines::Document;
+
+    let mut ledger = Ledger::default();
+    for who in ["ann", "eve", "bob", "rex"] {
+        ledger.add(0, &format!("deposit {who} 100000")).unwrap();
+    }
+    ledger.add(0, "judge jo").unwrap();
+    for i in 0..72 {
+        let buyer = if i < 32 || i % 3 == 0 { "ann" } else { "eve" };
+        let maker = if i % 5 == 0 { "rex" } else { "bob" };
+        let product = if i < 32 && i != 0 || i % 7 == 1 { "q" } else { "p" };
+        let id = format!("n.{i}.{product}");
+        ledger.add(0, &format!("offer {id} {buyer} 5 {maker}")).unwrap();
+        let finish = match i % 4 {
+            0 => format!("day\nday\ncancel {id} {buyer}"),
+            1 => format!("cancel {id} {buyer}"),
+            2 => format!("claim {id} {maker}\ndispute {id} {buyer}\nrefute {id} jo"),
+            _ => format!("claim {id} {maker}\n{}", "day\n".repeat(8)),
+        };
+        for line in finish.lines() {
+            ledger.add(0, line).unwrap();
+        }
+        for payer in ["ann", "eve", "absent"] {
+            for by in ["bob", "rex"] {
+                for name in ["p", "q", "missing"] {
+                    let expected = ledger.bought(payer).find_map(|(id, claim)| {
+                        (claim.by == by
+                            && Ledger::suffix(&id) == name
+                            && matches!(claim.phase, Phase::Paid | Phase::Refuted | Phase::Ignored))
+                        .then_some(claim.phase)
+                    });
+                    assert_eq!(ledger.last_order(payer, by, name), expected, "{i} {payer} {by} {name}");
+                }
+            }
+        }
+    }
 }
 
 #[test]
