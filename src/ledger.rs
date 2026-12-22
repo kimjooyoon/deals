@@ -3377,40 +3377,70 @@ impl Ledger {
     }
 
     pub fn knows(&self, who: &str) -> bool {
-        self.judges.contains(who) || self.purse(&Place::Person(who.into())).sum() > 0
+        self.judges.contains(who) || self.people.get(who).is_some_and(|p| p.sum() > 0)
     }
 
     pub fn like(&self, who: &str) -> Option<String> {
         if who.len() > events::NAME {
             return None;
         }
-        let signs: Vec<char> = who.chars().collect();
-        let with = |from: usize, to: usize, middle: &[char]| -> String {
-            signs[..from].iter().chain(middle).chain(&signs[to..]).collect()
-        };
-        let mut all = vec![who.to_lowercase(), who.to_uppercase()];
-        for at in 0..=signs.len() {
-            if let [a, b, ..] = signs[at..]
-                && !(a.is_ascii_digit() && b.is_ascii_digit())
-            {
-                all.push(with(at, at + 2, &[b, a]));
+        let known = |other: &str| other != who && self.knows(other);
+        let mut other = Name::with_capacity(who.len() + 1);
+        if who.is_ascii() {
+            other.push_str(who);
+            other.make_ascii_lowercase();
+            if known(&other) {
+                return Some(other.into());
             }
-            let sign = signs.get(at).copied();
-            let alike = ["0oO", "1lIi"].into_iter().filter(|alike| sign.is_some_and(|sign| alike.contains(sign)));
-            all.extend(alike.flat_map(str::chars).map(|other| with(at, at + 1, &[other])));
-            if signs.len() > 4 {
+            other.make_ascii_uppercase();
+            if known(&other) {
+                return Some(other.into());
+            }
+        } else if let Some(found) = [who.to_lowercase(), who.to_uppercase()].into_iter().find(|s| known(s)) {
+            return Some(found);
+        }
+        let long = who.chars().nth(4).is_some();
+        for at in who.char_indices().map(|(i, _)| i).chain([who.len()]) {
+            let (prefix, rest) = who.split_at(at);
+            let mut signs = rest.chars();
+            let sign = signs.next();
+            let tail = signs.as_str();
+            let next = signs.next();
+            other.clear();
+            other.push_str(prefix);
+            let mut matches = |middle: &[char], suffix: &str| {
+                other.truncate(at);
+                other.extend(middle);
+                other.push_str(suffix);
+                known(&other)
+            };
+            if let (Some(a), Some(b)) = (sign, next)
+                && !(a.is_ascii_digit() && b.is_ascii_digit())
+                && matches(&[b, a], signs.as_str())
+            {
+                return Some(other.into());
+            }
+            if let Some(c) = sign
+                && let Some(alike) = ["0oO", "1lIi"].into_iter().find(|s| s.contains(c))
+                && alike.chars().any(|c| matches(&[c], tail))
+            {
+                return Some(other.into());
+            }
+            if long {
                 let letters = || ('a'..='z').chain(['-', '.']);
-                all.extend(letters().map(|more| with(at, at, &[more])));
-                let is_end =
-                    |at: Option<usize>| at.and_then(|at| signs.get(at)).is_none_or(|sign| ['-', '.'].contains(sign));
-                let is_alone = is_end(at.checked_sub(1)) && is_end(Some(at + 1));
-                if sign.is_some_and(|sign| !sign.is_ascii_digit()) && !is_alone {
-                    all.push(with(at, at + 1, &[]));
-                    all.extend(letters().map(|other| with(at, at + 1, &[other])));
+                if letters().any(|c| matches(&[c], rest)) {
+                    return Some(other.into());
+                }
+                let end = |c: Option<char>| matches!(c, None | Some('-' | '.'));
+                if sign.is_some_and(|c| !c.is_ascii_digit())
+                    && !(end(prefix.chars().next_back()) && end(next))
+                    && (matches(&[], tail) || letters().any(|c| matches(&[c], tail)))
+                {
+                    return Some(other.into());
                 }
             }
         }
-        all.into_iter().find(|other| other != who && self.knows(other))
+        None
     }
 
     pub(crate) fn audited_balances(&self) -> (u64, u64) {

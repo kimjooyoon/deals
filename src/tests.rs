@@ -2600,3 +2600,28 @@ fn phase_labels_match_full_claims_after_reopen_and_append() {
     check(open().read().unwrap(), ["open", "refuted"]);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn similar_names_keep_priority_unicode_boundaries_and_live_balances() {
+    for (name, choices) in [
+        ("Abc0d", &["abc0d", "ABC0D", "bAc0d", "aAbc0d", "Abcod", "AbcOd"][..]),
+        ("a한글0b", &["a글한0b", "a한글ob", "a한글Ob", "a한글0ba"]),
+        ("가나다라마", &["가나다마라", "가나다라", "가나다라a", "가나다라마-"]),
+        ("straße", &["STRASSE"]),
+    ] {
+        let mut ledger = run("");
+        assert_eq!(ledger.like(name), None);
+        for &expected in choices.iter().rev() {
+            add(&mut ledger, &format!("judge {expected}")).unwrap();
+            assert_eq!(ledger.like(name).as_deref(), Some(expected), "{name}");
+        }
+    }
+    let mut ledger = run("deposit seller 10");
+    assert_eq!(ledger.like("sel1er").as_deref(), Some("seller"));
+    add(&mut ledger, "withdraw seller 10").unwrap();
+    assert_eq!(ledger.like("sel1er"), None);
+    let full = "a".repeat(lines::events::NAME);
+    add(&mut ledger, &format!("judge {}", full.to_uppercase())).unwrap();
+    assert_eq!(ledger.like(&full), Some(full.to_uppercase()));
+    assert_eq!(ledger.like(&(full + "a")), None);
+}
