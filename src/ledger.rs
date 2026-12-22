@@ -1990,6 +1990,18 @@ impl ListIds {
         (if tag % 2 == 1 { &self.dictionary.prefixes[tag / 2] } else { "" }, rest)
     }
 
+    fn expand_into<'a>(&'a self, raw: &'a str, buffer: &'a mut String) -> &'a str {
+        let (prefix, rest) = self.pieces(raw);
+        if prefix.is_empty() {
+            return rest;
+        }
+        buffer.clear();
+        buffer.reserve(prefix.len() + rest.len());
+        buffer.push_str(prefix);
+        buffer.push_str(rest);
+        buffer
+    }
+
     fn decode<'a>(&'a self, id: &'a str) -> std::borrow::Cow<'a, str> {
         let (prefix, rest) = self.pieces(id);
         if prefix.is_empty() { rest.into() } else { format!("{prefix}{rest}").into() }
@@ -3019,16 +3031,7 @@ impl Ledger {
                 break;
             }
             let (price, raw) = key.split_once(' ').unwrap();
-            let (prefix, rest) = self.ids.pieces(raw);
-            let id = if prefix.is_empty() {
-                rest
-            } else {
-                expanded.clear();
-                expanded.reserve(prefix.len() + rest.len());
-                expanded.push_str(prefix);
-                expanded.push_str(rest);
-                expanded.as_str()
-            };
+            let id = self.ids.expand_into(raw, &mut expanded);
             if seek && (price, id) >= range.first.split_once(' ').unwrap() {
                 seek = false;
                 if floor < range.costs.end {
@@ -3596,6 +3599,18 @@ impl Ledger {
         who: &str,
         bound: usize,
     ) -> Option<impl Iterator<Item = std::borrow::Cow<'a, str>> + use<'a>> {
+        Some(self.proof_keys_below(who, bound)?.map(|raw| self.ids.decode(raw)))
+    }
+
+    pub fn visit_proof_ids_below(&self, who: &str, bound: usize, mut visit: impl FnMut(&str)) -> Option<()> {
+        let mut buffer = String::new();
+        for raw in self.proof_keys_below(who, bound)? {
+            visit(self.ids.expand_into(raw, &mut buffer));
+        }
+        Some(())
+    }
+
+    fn proof_keys_below<'a>(&'a self, who: &str, bound: usize) -> Option<impl Iterator<Item = &'a str> + use<'a>> {
         if self.rebuild || !self.changed.is_empty() {
             return None;
         }
@@ -3604,7 +3619,7 @@ impl Ledger {
             return None;
         }
         let assigned = self.list_keys(&format!("verify {who}"), "");
-        Some(self.list_keys("proof", "").chain(assigned).map(|key| self.ids.decode(key.rsplit(' ').next().unwrap())))
+        Some(self.list_keys("proof", "").chain(assigned).map(|key| key.rsplit(' ').next().unwrap()))
     }
 
     pub fn proof_views<'a>(
@@ -3706,17 +3721,7 @@ impl Ledger {
         let mut read = self.open.views();
         let mut id = String::new();
         jobs = Box::new(
-            keys.filter_map(move |key| {
-                let (prefix, rest) = self.ids.pieces(key.rsplit(' ').next()?);
-                if prefix.is_empty() {
-                    return read(rest);
-                }
-                id.clear();
-                id.push_str(prefix);
-                id.push_str(rest);
-                read(&id)
-            })
-            .filter(eligible),
+            keys.filter_map(move |key| read(self.ids.expand_into(key.rsplit(' ').next()?, &mut id))).filter(eligible),
         );
         (grouped, jobs)
     }
@@ -5364,11 +5369,13 @@ fn bounded_proof_ids_are_complete_or_decline_the_scan() {
     }
     ledger.add(0, "offer judge p 10").unwrap();
     assert!(ledger.proof_ids_below("m", 100).is_none());
+    assert!(ledger.visit_proof_ids_below("m", 100, |_| unreachable!()).is_none());
     ledger.settle();
     for maker in ["m", "mm", "p", "other"] {
         let expected = ledger.proof_views(maker, "").map(|(_, id, _)| id.to_string()).collect::<BTreeSet<_>>();
         for bound in 0..=expected.len() {
             assert!(ledger.proof_ids_below(maker, bound).is_none());
+            assert!(ledger.visit_proof_ids_below(maker, bound, |_| unreachable!()).is_none());
         }
         let actual = ledger.proof_ids_below(maker, expected.len() + 1).unwrap().map(|s| s.into_owned());
         assert_eq!(actual.collect::<BTreeSet<_>>(), expected);
@@ -5403,7 +5410,10 @@ fn shared_ids_keep_cursors_when_unrelated_names_arrive() {
     assert!(plain.ids.plain());
     for l in [&packed, &plain] {
         assert!(l.proof_ids_below("m", 512).is_none());
-        let names = l.proof_ids_below("m", 513).unwrap().map(|s| s.into_owned()).collect::<BTreeSet<_>>();
+        let mut visited = Vec::new();
+        l.visit_proof_ids_below("m", 513, |id| visited.push(id.to_owned())).unwrap();
+        assert!(l.proof_ids_below("m", 513).unwrap().eq(visited.iter().map(String::as_str)));
+        let names = visited.into_iter().collect::<BTreeSet<_>>();
         assert_eq!(names, (0..1024).filter(|i| i % 4 >= 2).map(|i| format!("{prefix}{i}")).collect());
     }
     drop(packed.parts());
