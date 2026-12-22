@@ -740,27 +740,9 @@ impl Ledger {
         }
     }
 
-    pub fn claim_changes(&self, marker: &mut ClaimMarker) -> Option<BTreeMap<Name, Option<(Phase, Name)>>> {
-        let mut changes = BTreeMap::new();
-        self.drain_claim_changes(marker, true, |_, id, prior| {
-            changes.insert(id.into(), prior.map(|(phase, by)| (phase, by.into())));
-            Some(())
-        })?;
-        Some(changes)
-    }
-
     pub fn visit_claim_changes(
         &self,
         marker: &mut ClaimMarker,
-        visit: impl FnMut(u32, &str, Option<(Phase, &str)>) -> Option<()>,
-    ) -> Option<()> {
-        self.drain_claim_changes(marker, false, visit)
-    }
-
-    fn drain_claim_changes(
-        &self,
-        marker: &mut ClaimMarker,
-        collect: bool,
         mut visit: impl FnMut(u32, &str, Option<(Phase, &str)>) -> Option<()>,
     ) -> Option<()> {
         use std::fmt::Write;
@@ -771,14 +753,6 @@ impl Ledger {
         }
         if tracked.runs.is_empty() && tracked.scattered.is_none() {
             return Some(());
-        }
-        if collect
-            && (tracked.scattered.is_some()
-                || tracked.runs.iter().map(|r| (r.end - r.start) as usize).sum::<usize>()
-                    > (tracked.count / 16).clamp(64, 1024))
-        {
-            *slot = None;
-            return None;
         }
         let WatchRange { stem, first, step, digits, .. } = &tracked.range;
         let (mut id, first, step, digits) = (stem.to_string(), *first, *step, *digits);
@@ -1196,10 +1170,6 @@ impl PhaseWatch {
 }
 
 impl Ledger {
-    pub fn watch_phases(&self, ids: &[&str], revision: &str) -> (String, Vec<Option<&'static str>>) {
-        self.watch_prefixed_phases("", ids, revision)
-    }
-
     pub fn watch_prefixed_phases(
         &self,
         prefix: &str,
@@ -1212,33 +1182,6 @@ impl Ledger {
         let token = watch.token.clone();
         *self.watch.lock().unwrap() = Some(watch);
         (token, phases)
-    }
-
-    pub fn watch_phase_counts(
-        &self,
-        prefix: &str,
-        ids: &[&str],
-        revision: &str,
-    ) -> (String, BTreeMap<&'static str, usize>) {
-        self.register_phases(prefix, ids, revision, 1, None)
-    }
-
-    pub fn watch_repeated_phases(
-        &self,
-        prefix: &str,
-        ids: &[&str],
-        revision: &str,
-        repeat: usize,
-        mut phases: Option<&mut Vec<Option<&'static str>>>,
-    ) -> Option<(String, BTreeMap<&'static str, usize>)> {
-        let result = self.watch_phase_block(prefix, ids, revision, repeat, phases.as_deref_mut())?;
-        if let Some(out) = phases {
-            let total = ids.len() * repeat;
-            while out.len() < total {
-                out.extend_from_within(..out.len().min(total - out.len()));
-            }
-        }
-        Some(result)
     }
 
     pub fn watch_phase_block(
@@ -1552,6 +1495,7 @@ impl Ledger {
         })
     }
 
+    #[cfg(test)]
     pub fn phase_changes(&self, token: &str, revision: &str) -> Option<(String, BTreeMap<&'static str, Vec<usize>>)> {
         let mut delta = self.phase_delta(token, revision, false)?;
         delta.expand();
@@ -2783,17 +2727,6 @@ impl Ledger {
         marker.insert(ExactMarker(who.into(), 0)).clone()
     }
 
-    pub fn exact_additions_since(&self, previous: &ExactMarker) -> Option<impl Iterator<Item = u64> + '_> {
-        let changes = self.exact_changes_since(previous)?;
-        if changes.clone().any(|c| matches!(c, ExactChange::Removed(_))) {
-            return None;
-        }
-        Some(changes.filter_map(|c| match c {
-            ExactChange::Added(n) if n > 0 => Some(u64::from(n)),
-            _ => None,
-        }))
-    }
-
     pub fn exact_changes_since(
         &self,
         previous: &ExactMarker,
@@ -2888,16 +2821,16 @@ impl Ledger {
         cost: u64,
         limit: usize,
     ) -> (usize, impl ExactSizeIterator<Item = (Name, Name, u64, bool)> + use<>) {
-        self.select_reuse(who, cost, limit, false)
-    }
-
-    pub fn ranked_exact(
-        &self,
-        who: &str,
-        cost: u64,
-        limit: usize,
-    ) -> (usize, impl ExactSizeIterator<Item = (Name, Name, u64, bool)> + use<>) {
-        self.select_reuse(who, cost, limit, true)
+        let (scanned, best) = self
+            .select_values(who, cost, limit, false, usize::MAX, |index, source, id, claim| {
+                (index, source.clone(), Name::from(id), !claim.by.is_empty())
+            })
+            .expect("unbounded scan");
+        (
+            scanned,
+            best.into_iter()
+                .map(|(std::cmp::Reverse(earned), (_, source, id, assigned))| (source, id, earned, assigned)),
+        )
     }
 
     pub fn exact_matches(&self, who: &str, cost: u64, limit: usize) -> (usize, ExactMatches) {
@@ -2907,25 +2840,6 @@ impl Ledger {
             })
             .expect("unbounded scan");
         (scanned, ExactMatches(best.into_iter()))
-    }
-
-    fn select_reuse(
-        &self,
-        who: &str,
-        cost: u64,
-        limit: usize,
-        exact: bool,
-    ) -> (usize, impl ExactSizeIterator<Item = (Name, Name, u64, bool)> + use<>) {
-        let (scanned, best) = self
-            .select_values(who, cost, limit, exact, usize::MAX, |index, source, id, claim| {
-                (index, source.clone(), Name::from(id), !claim.by.is_empty())
-            })
-            .expect("unbounded scan");
-        (
-            scanned,
-            best.into_iter()
-                .map(|(std::cmp::Reverse(earned), (_, source, id, assigned))| (source, id, earned, assigned)),
-        )
     }
 
     pub fn exact_rewards(&self, who: &str, cost: u64, limit: usize) -> impl ExactSizeIterator<Item = u64> + use<> {
@@ -3495,10 +3409,6 @@ impl Ledger {
         })
     }
 
-    pub fn offer_ids<'a>(&'a self, from: &str) -> impl Iterator<Item = (Name, Name)> + use<'a> {
-        self.positions("offers", from)
-    }
-
     pub fn offer_page(&self, from: &str, limit: usize, max_bytes: usize) -> (String, Option<Name>) {
         let mut ids = String::new();
         for (i, key) in self.list_keys("offers", &packed_price(from)).enumerate() {
@@ -3583,15 +3493,6 @@ impl Ledger {
 
     pub fn offers(&self, who: &str, proof: bool, most: u64) -> impl Iterator<Item = (Name, Claim)> {
         self.ranked(who, proof, most, u64::MAX)
-    }
-
-    pub fn proof_candidates<'a>(
-        &'a self,
-        who: &str,
-        from: &str,
-    ) -> impl Iterator<Item = (Name, Name, Claim)> + use<'a> {
-        let assigned = self.index(&format!("verify {who}"), from);
-        merge(assigned, self.index("proof", from), |a, b| a.0 <= b.0)
     }
 
     pub fn proof_ids_below<'a>(
@@ -3724,13 +3625,6 @@ impl Ledger {
             keys.filter_map(move |key| read(self.ids.expand_into(key.rsplit(' ').next()?, &mut id))).filter(eligible),
         );
         (grouped, jobs)
-    }
-
-    pub fn payer_proofs<'a>(&'a self, who: &'a str) -> Option<impl Iterator<Item = Claim> + 'a> {
-        Some(self.payer_keys(who)?.filter_map(move |key| {
-            let c = self.open.get(&self.ids.decode(key.rsplit(' ').next()?))?;
-            (c.phase == Phase::Offered && !c.proof.is_empty() && (c.by.is_empty() || c.by == who)).then_some(c)
-        }))
     }
 
     fn payer_keys<'a>(&'a self, who: &str) -> Option<impl Iterator<Item = &'a str> + use<'a>> {
@@ -4158,13 +4052,6 @@ impl Ledger {
             return Err(format!("this has more than {max} bytes"));
         }
         Ok(())
-    }
-
-    pub fn draft_texts<'a>(
-        &'a self,
-        texts: &'a [&str],
-    ) -> Result<impl Fn(&str) -> Option<usize> + 'a, (usize, String)> {
-        self.draft_parts("", texts, "")
     }
 
     pub fn draft_parts<'a>(
@@ -5030,6 +4917,18 @@ fn amount(digits: &str) -> Result<u64, String> {
 thread_local! { pub(crate) static FAIL_ARCHIVE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 #[cfg(test)]
+impl Ledger {
+    fn edits(&self, marker: &mut ClaimMarker) -> Option<BTreeMap<Name, Option<(Phase, Name)>>> {
+        let mut edits = BTreeMap::new();
+        self.visit_claim_changes(marker, |_, id, prior| {
+            edits.insert(id.into(), prior.map(|(phase, by)| (phase, by.into())));
+            Some(())
+        })?;
+        Some(edits)
+    }
+}
+
+#[cfg(test)]
 fn archive_fault() -> Result<(), String> {
     let left = FAIL_ARCHIVE.get();
     FAIL_ARCHIVE.set(left.saturating_sub(1));
@@ -5175,7 +5074,7 @@ fn deadlines_alone_allow_bulk_indexing_but_a_settled_payer_keeps_incremental_upd
         ledger.settle();
         assert_eq!(ledger.list("of alice", "").count(), usize::from(settled));
         assert_eq!(ledger.list("due", "").count(), 0);
-        let before = ledger.claim_changes(&mut marker).unwrap();
+        let before = ledger.edits(&mut marker).unwrap();
         assert_eq!(before.len(), 5);
         assert_eq!(before["x1023"], Some((Phase::Open, "bob".into())));
         assert_eq!(ledger.find("x1023").unwrap().phase, Phase::Paid);
@@ -5192,7 +5091,7 @@ fn watch_skips_completed_names_but_preserves_input_offsets() {
         l.add(0, line).unwrap();
     }
     let ids = ["archived", "a", "미등록", "archived", "ab", "a", "archived", ""];
-    let (token, _) = l.watch_phases(&ids, "initial");
+    let (token, _) = l.watch_prefixed_phases("", &ids, "initial");
     {
         let guard = l.watch.lock().unwrap();
         let watch = guard.as_ref().unwrap();
@@ -5220,7 +5119,7 @@ fn watch_checks_full_ids_with_shared_prefixes() {
     let mut ledger = Ledger::default();
     ledger.add(0, "deposit p 100").unwrap();
     let ids = ["ab", "a", "abc", "ab"];
-    let (token, _) = ledger.watch_phases(&ids, "start");
+    let (token, _) = ledger.watch_prefixed_phases("", &ids, "start");
     ledger.add(0, "offer ab p 10").unwrap();
     let (next, changes) = ledger.phase_changes(&token, "offer").unwrap();
     assert_eq!(changes["offered"], [0, 3]);
@@ -5329,7 +5228,7 @@ fn exact_search_never_hides_program_matches_from_a_later_general_search() {
     }
     ledger.settle();
     for _ in 0..2 {
-        assert_eq!(ledger.ranked_exact("m", 0, 1).1.next().unwrap().1, "low");
+        assert_eq!(ledger.exact_matches("m", 0, 1).1.next().unwrap().id, "low");
         assert_eq!(ledger.ranked_reuse("m", 0, 1).1.next().unwrap().1, "high");
     }
 }
@@ -5593,7 +5492,7 @@ fn unrelated_ids_reclaim_old_ranks_and_keep_new_names_after_repacking() {
             }
             let all = reference.list("offers", "").map(|(place, id, _)| (place, id)).collect::<Vec<_>>();
             for offset in [0, 1, 511, 1023] {
-                assert!(bulk.offer_ids(&all[offset].0).eq(all[offset..].iter().cloned()));
+                assert!(bulk.positions("offers", &all[offset].0).eq(all[offset..].iter().cloned()));
             }
             for seek in [id(0), id(1), id(513), id(1024), id(2049)] {
                 assert!(bulk.list("of p", &seek).take(5).eq(reference.list("of p", &seek).take(5)));
@@ -5728,7 +5627,7 @@ fn dense_proof_batches_rebuild_at_half_and_keep_deadlines() {
         for name in ["due", "of p", "of m", "offers", "mine p", "proof", "verify m"] {
             assert!(bulk.list(name, "").eq(each.list(name, "")), "{n} {left} {name}");
         }
-        assert!(bulk.offer_ids("").eq(each.offer_ids("")));
+        assert!(bulk.positions("offers", "").eq(each.positions("offers", "")));
     }
 }
 
@@ -5757,7 +5656,7 @@ fn ranked_proofs_match_a_full_sort_before_and_after_displacements() {
     ledger.settle();
     for cost in [0, 8, 50, 90] {
         let mut reference: Vec<_> = ledger
-            .proof_candidates("m", "")
+            .proof_views("m", "")
             .filter_map(|(_, id, c)| {
                 let earned = c.reward.split_fee().1.earned;
                 (c.proof == x && earned > cost).then_some((Name::from("src"), id, earned, !c.by.is_empty()))
@@ -5766,11 +5665,7 @@ fn ranked_proofs_match_a_full_sort_before_and_after_displacements() {
         reference.sort_by_key(|row| std::cmp::Reverse(row.2));
         for limit in [0, 1, 2, 3, 7, 8, 16, 31, 32, 64, 128, 256, 257, usize::MAX] {
             let expected = &reference[..limit.min(reference.len())];
-            let (scanned, orders) = ledger.ranked_exact("m", cost, limit);
-            assert_eq!(orders.len(), expected.len());
-            assert_eq!(orders.collect::<Vec<_>>(), expected, "cost={cost} limit={limit}");
-            let (visited, mut matches) = ledger.exact_matches("m", cost, limit);
-            assert_eq!(visited, scanned);
+            let (scanned, mut matches) = ledger.exact_matches("m", cost, limit);
             let views: Vec<_> = ledger.proof_views("m", "").collect();
             assert_eq!(matches.len(), expected.len());
             for row in expected {
@@ -5803,7 +5698,7 @@ fn exact_scan_bits_follow_each_maker_across_slot_reuse_and_density_changes() {
     let compare = |ledger: &Ledger| {
         for maker in ["m", "n", "none"] {
             for (cost, limit) in [(0, 512), (0, 1), (19, 31), (200, 10)] {
-                let expected: Vec<_> = ledger.ranked_exact(maker, cost, limit).1.map(|job| job.2).collect();
+                let expected: Vec<_> = ledger.exact_matches(maker, cost, limit).1.map(|job| job.earned).collect();
                 let actual = ledger.scan_rewards(maker, cost, limit);
                 assert!(actual.into_iter().map(|(std::cmp::Reverse(n), ())| n).eq(expected));
             }
@@ -5870,7 +5765,7 @@ fn sparse_amount_scan_matches_ordered_jobs_with_pending_edits() {
     ledger.settle();
     for cost in [0, 94, 95, 190] {
         for limit in [1, 8, 30, 31, 64, 512] {
-            let expected: Vec<_> = ledger.ranked_exact("m", cost, limit).1.map(|row| row.2).collect();
+            let expected: Vec<_> = ledger.exact_matches("m", cost, limit).1.map(|row| row.earned).collect();
             let scan = ledger.scan_rewards("m", cost, limit);
             assert!(scan.into_iter().map(|(std::cmp::Reverse(v), ())| v).eq(expected.iter().copied()));
             assert!(ledger.exact_rewards("m", cost, limit).eq(expected));
@@ -5906,12 +5801,15 @@ fn merged_proof_keys_keep_ties_and_seek_across_dictionary_gaps() {
         }
         ledger.settle();
         let expected: Vec<_> = ledger
-            .proof_candidates("m", "")
+            .proof_views("m", "")
             .enumerate()
             .filter_map(|(i, (_, id, c))| (c.proof == hit).then_some((i, id, !c.by.is_empty())))
             .collect();
         for limit in [512, 1, 2, 7, 64, 512] {
-            let (scanned, orders) = ledger.ranked_exact("m", 0, limit);
+            let (scanned, hits) = ledger.exact_matches("m", 0, limit);
+            let ids = expected.iter().take(limit).map(|(_, id, _)| id.clone());
+            assert!(hits.map(|hit| hit.id).eq(ids));
+            let orders = ledger.ranked_reuse("m", 0, limit).1;
             assert_eq!(scanned, expected.get(limit - 1).map_or(1027, |(i, ..)| (i + 2).min(1027)));
             assert!(
                 orders
@@ -6050,7 +5948,7 @@ fn prefixed_watch_keeps_suffixes_and_matches_full_watch_tokens() {
     for line in ["deposit p 1000", "offer 건-a p 10", "pay p m 20 건-old"] {
         ledger.add(0, line).unwrap();
     }
-    let full = ledger.watch_phases(&["건-a", "건-old", "건-나", "건-a"], "rev");
+    let full = ledger.watch_prefixed_phases("", &["건-a", "건-old", "건-나", "건-a"], "rev");
     let packed = ledger.watch_prefixed_phases("건-", &["a", "old", "나", "a"], "rev");
     assert_eq!(packed, full);
     assert_eq!(ledger.watch.lock().unwrap().as_ref().unwrap().names, "a나");
@@ -6107,17 +6005,19 @@ fn exact_history_rejects_gaps_and_never_crosses_makers() {
     for i in 0..EXACT_HISTORY {
         l.add(0, &format!("offer j{i} p 20 {proof}")).unwrap();
     }
-    assert!(l.exact_additions_since(&start).is_none());
-    assert_eq!(l.exact_additions_since(&second).unwrap().collect::<Vec<_>>(), vec![19; EXACT_HISTORY]);
+    assert!(l.exact_changes_since(&start).is_none());
+    assert_eq!(
+        l.exact_changes_since(&second).unwrap().collect::<Vec<_>>(),
+        vec![ExactChange::Added(19); EXACT_HISTORY]
+    );
     let rival = l.exact_marker("other");
-    assert!(l.exact_additions_since(&second).is_none());
+    assert!(l.exact_changes_since(&second).is_none());
     l.add(0, &format!("offer last p 80 {proof}")).unwrap();
-    assert_eq!(l.exact_additions_since(&rival).unwrap().count(), 0);
+    assert_eq!(l.exact_changes_since(&rival).unwrap().collect::<Vec<_>>(), [ExactChange::Added(0)]);
     let back = l.exact_marker("m");
     l.add(0, &format!("offer new p 40 m {proof}")).unwrap();
-    assert_eq!(l.exact_additions_since(&back).unwrap().collect::<Vec<_>>(), [38]);
+    assert_eq!(l.exact_changes_since(&back).unwrap().collect::<Vec<_>>(), [ExactChange::Added(38)]);
     l.add(0, "cancel first p").unwrap();
-    assert!(l.exact_additions_since(&back).is_none());
     assert_eq!(
         l.exact_changes_since(&back).unwrap().collect::<Vec<_>>(),
         [ExactChange::Added(38), ExactChange::Removed(28)]
@@ -6164,7 +6064,7 @@ fn compact_ranks_keep_decimal_cursors_and_page_byte_limits() {
             assert!(ledger.positions(list, &from).eq(rows[start..].iter().cloned()), "{list} {from:?}");
         }
     }
-    let rows: Vec<_> = ledger.offer_ids("").collect();
+    let rows: Vec<_> = ledger.positions("offers", "").collect();
     let size = rows[0].1.len() + 1 + rows[1].1.len();
     for (limit, bytes, taken) in [(0, size, 0), (10, 0, 0), (10, size - 1, 1), (10, size, 2), (2, 1000, 2)] {
         let (ids, next) = ledger.offer_page("", limit, bytes);
@@ -6180,7 +6080,7 @@ fn watch_stores_one_state_per_live_id_and_replays_every_position() {
     ledger.add(0, "deposit p 100").unwrap();
     ledger.add(0, "pay p m 10 archived").unwrap();
     let ids = ["xz", "archived", "x", "xx"].repeat(8192);
-    let (token, counts) = ledger.watch_phase_counts("", &ids, "start");
+    let (token, counts) = ledger.watch_phase_block("", &ids, "start", 1, None).unwrap();
     assert_eq!(counts["missing"], 24576);
     {
         let guard = ledger.watch.lock().unwrap();
@@ -6207,7 +6107,7 @@ fn watch_identity_order_is_lazy_and_preserves_archived_gaps() {
             ledger.add(0, &format!("pay p m 10 {id}")).unwrap();
         }
         let ids = ["a", "a", "b", "c", "c", "d"];
-        let (token, phases) = ledger.watch_phases(&ids, "base");
+        let (token, phases) = ledger.watch_prefixed_phases("", &ids, "base");
         let expected: Vec<_> =
             ids.iter().enumerate().filter_map(|(i, &id)| (Some(id) != archived).then_some(i)).collect();
         assert_eq!(phases.iter().filter(|v| v.is_none()).count(), expected.len());
@@ -6235,7 +6135,7 @@ fn watch_sorts_equal_leading_bytes_and_partial_utf8_by_full_id() {
     let ids = ["한나", "한가", "한나", "가가", "한마", "하나"];
     let mut ledger = Ledger::default();
     ledger.add(0, "deposit p 100").unwrap();
-    let (token, _) = ledger.watch_phase_counts("job-", &ids, "base");
+    let (token, _) = ledger.watch_phase_block("job-", &ids, "base", 1, None).unwrap();
     ledger.add(0, "offer job-한나 p 10").unwrap();
     ledger.add(0, "offer job-한라 p 10").unwrap();
     let (token, changes) = ledger.phase_changes(&token, "next").unwrap();
@@ -6291,13 +6191,13 @@ fn repeated_watch_preserves_tokens_phases_and_cursor_on_rejection() {
             hash.update(full);
         }
         let mut phases = vec![Some("old")];
-        let (token, counts) = l.watch_repeated_phases("j-", &ids, "rev", n, Some(&mut phases)).unwrap();
+        let (token, counts) = l.watch_phase_block("j-", &ids, "rev", n, Some(&mut phases)).unwrap();
         assert_eq!(token, lines::to_hex(&hash.finalize()));
-        assert_eq!(phases, [None, None, Some("given"), None].repeat(n));
+        assert_eq!(phases, [None, None, Some("given"), None]);
         assert_eq!(counts["missing"], 3 * n);
         for invalid in [0, 8193, usize::MAX] {
-            assert!(l.watch_repeated_phases("j-", &ids, "other", invalid, Some(&mut phases)).is_none());
-            assert_eq!(phases.len(), 4 * n);
+            assert!(l.watch_phase_block("j-", &ids, "other", invalid, Some(&mut phases)).is_none());
+            assert_eq!(phases.len(), 4);
             assert_eq!(l.phase_counts(&token, "rev").unwrap().1, counts);
         }
     }
@@ -6574,7 +6474,7 @@ fn demand_views_agree_with_ranked_pages_in_dense_sparse_and_payer_scans() {
                 l.add(0, &format!("offer extra {} 25 {x}", payer(0))).unwrap();
             }
             l.settle();
-            let expected: Vec<_> = l.proof_candidates("m", "").collect();
+            let expected: Vec<_> = merge(l.index("verify m", ""), l.index("proof", ""), |a, b| a.0 <= b.0).collect();
             for most in [0, 9, 10, 19, 26, u64::MAX] {
                 for assigned in [true, false] {
                     let want = expected
@@ -6878,10 +6778,10 @@ fn watch_range_matches_materialized_positions_and_releases_uniform_pages() {
     let suffixes: Vec<_> = names.iter().map(String::as_str).collect();
     let full: Vec<_> = names.iter().map(|s| format!("job-{s}")).collect();
     let ids: Vec<_> = full.iter().map(String::as_str).collect();
-    let (token, labels) = l.watch_phases(&ids.repeat(3), "start");
+    let (token, labels) = l.watch_prefixed_phases("", &ids.repeat(3), "start");
     let mut out = Vec::new();
-    let (again, counts) = l.watch_repeated_phases("job-", &suffixes, "start", 3, Some(&mut out)).unwrap();
-    assert_eq!((again, out), (token.clone(), labels));
+    let (again, counts) = l.watch_phase_block("job-", &suffixes, "start", 3, Some(&mut out)).unwrap();
+    assert_eq!((again, out.repeat(3)), (token.clone(), labels));
     assert_eq!(counts["missing"], 777);
     let uniform = |l: &Ledger| {
         let guard = l.watch.lock().unwrap();
@@ -6935,7 +6835,7 @@ fn watch_range_handles_mixed_initial_states_and_skips_an_archived_block() {
             l.add(0, &format!("cancel {id} p")).unwrap();
         }
     }
-    let (token, phases) = l.watch_phases(&ids, "t");
+    let (token, phases) = l.watch_prefixed_phases("", &ids, "t");
     for (i, label) in phases.into_iter().enumerate() {
         assert_eq!(label, Some(if i % 2 == 0 { "cancelled" } else { "offered" }));
     }
@@ -6943,7 +6843,7 @@ fn watch_range_handles_mixed_initial_states_and_skips_an_archived_block() {
         l.add(0, &format!("cancel {id} p")).unwrap();
     }
     assert_eq!(l.phase_changes(&token, "t2").unwrap().1["cancelled"], (1..300).step_by(2).collect::<Vec<_>>());
-    let (_, totals) = l.watch_phase_counts("", &ids, "t2");
+    let (_, totals) = l.watch_phase_block("", &ids, "t2", 1, None).unwrap();
     assert_eq!(totals["cancelled"], 300);
     assert!(l.watch.lock().unwrap().as_ref().unwrap().range.is_none());
 }
@@ -6960,7 +6860,7 @@ fn numbered_phase_watch_matches_explicit_ids_and_preserves_cursor_on_invalid_inp
         let numbers = (first..end).step_by(step);
         let ids: Vec<_> = numbers.clone().map(|n| format!("일-{n:0digits$}")).collect();
         let keys: Vec<_> = ids.iter().map(String::as_str).collect();
-        let (token, labels) = ledger.watch_phases(&keys.repeat(repeat), "start");
+        let (token, labels) = ledger.watch_prefixed_phases("", &keys.repeat(repeat), "start");
         let mut out = Vec::new();
         let (again, counts) =
             ledger.watch_numbered_phases("일-", digits, numbers, "start", repeat, |label| out.push(label)).unwrap();
@@ -6990,7 +6890,7 @@ fn watch_bits_promote_a_partial_tail_and_keep_dirty_pages_across_polls() {
     l.add(0, "deposit p 100000").unwrap();
     let keys: Vec<_> = (0..32901).map(|i| format!("j{i:05}")).collect();
     let ids: Vec<_> = keys.iter().map(String::as_str).collect();
-    let (mut token, _) = l.watch_phase_counts("", &ids, "0");
+    let (mut token, _) = l.watch_prefixed_phases("", &ids, "0");
     for id in &ids[32896..] {
         l.add(0, &format!("offer {} p 10", id)).unwrap();
     }
@@ -7139,7 +7039,7 @@ fn watch_permutations_preserve_input_positions_across_repeats_and_cancellations(
     let names: Vec<_> = (0..513).map(|i| format!("{:04}", (i * 121) % 513)).collect();
     let keys: Vec<_> = names.iter().map(String::as_str).collect();
     let mut labels = Vec::new();
-    let (mut token, _) = ledger.watch_repeated_phases("k7", &keys, "a", 3, Some(&mut labels)).unwrap();
+    let (mut token, _) = ledger.watch_phase_block("k7", &keys, "a", 3, Some(&mut labels)).unwrap();
     let positions = [0, 1, 63, 64, 127, 128, 255, 256, 511, 512];
     let expected: Vec<_> = (0..3).flat_map(|k| positions.map(|i| i + k * keys.len())).collect();
     for (cmd, phase) in [("offer", "offered"), ("cancel", "cancelled")] {
@@ -7194,7 +7094,7 @@ fn watch_literal_names_keep_duplicate_positions_and_skip_archived_groups() {
         }
         let ids: Vec<_> = names.iter().map(String::as_str).collect();
         let mut labels = Vec::new();
-        let (mut token, counts) = l.watch_repeated_phases("tx-", &ids, "a", 4, Some(&mut labels)).unwrap();
+        let (mut token, counts) = l.watch_phase_block("tx-", &ids, "a", 4, Some(&mut labels)).unwrap();
         assert_eq!(counts.values().sum::<usize>(), 4 * ids.len());
         let guard = l.watch.lock().unwrap();
         let watch = guard.as_ref().unwrap();
@@ -7235,7 +7135,7 @@ fn watch_literal_overlap_and_partial_utf8_never_alias() {
         let mut names: Vec<_> = (0..256).map(|i| format!("{key}{i:x}{key}")).collect();
         names.push(key.to_owned());
         let ids: Vec<_> = names.iter().map(String::as_str).collect();
-        let (token, _) = l.watch_phase_counts("", &ids, "a");
+        let (token, _) = l.watch_phase_block("", &ids, "a", 1, None).unwrap();
         for name in ["a", "각", "안꼴", "aaba", "가b각", "안끝안끝"] {
             l.add(0, &format!("offer {name} p 10")).unwrap();
         }
@@ -7268,29 +7168,29 @@ fn watch_retry_reuses_only_a_clean_matching_baseline() {
     l.add(0, "deposit p 50000").unwrap();
     let names: Vec<_> = (0..259).map(|i| format!("q{i:x}x")).collect();
     let ids: Vec<_> = names.iter().map(String::as_str).collect();
-    let (token, counts) = l.watch_phase_counts("job-", &ids, "r");
+    let (token, counts) = l.watch_phase_block("job-", &ids, "r", 1, None).unwrap();
     let ptr = || l.watch.lock().unwrap().as_ref().unwrap().names.as_ptr();
     let original = ptr();
     let full: Vec<_> = ids.iter().map(|id| format!("job-{id}")).collect();
     let keys: Vec<_> = full.iter().map(String::as_str).collect();
-    assert_eq!(l.watch_phase_counts("", &keys, "r"), (token.clone(), counts));
+    assert_eq!(l.watch_phase_block("", &keys, "r", 1, None).unwrap(), (token.clone(), counts));
     assert_eq!(ptr(), original);
     l.add(0, "offer job-q0x p 10").unwrap();
-    assert_eq!(l.watch_phase_counts("job-", &ids, "r").1["offered"], 1);
+    assert_eq!(l.watch_phase_block("job-", &ids, "r", 1, None).unwrap().1["offered"], 1);
     assert!(l.phase_changes(&token, "same").unwrap().1.is_empty());
     l.add(0, "cancel job-q0x p").unwrap();
     let (changed, delta) = l.phase_changes(&token, "c").unwrap();
     assert_eq!(delta["cancelled"], [0]);
     assert_ne!(changed, token);
-    let (again, counts) = l.watch_phase_counts("", &keys, "r");
+    let (again, counts) = l.watch_phase_block("", &keys, "r", 1, None).unwrap();
     assert_eq!(again, token);
     assert_eq!(counts["cancelled"], 1);
     let mut labels = Vec::new();
-    l.watch_repeated_phases("job-", &ids, "r", 1, Some(&mut labels)).unwrap();
+    l.watch_phase_block("job-", &ids, "r", 1, Some(&mut labels)).unwrap();
     assert_eq!(labels[0], Some("cancelled"));
     assert_eq!(labels.len(), ids.len());
-    let (t, _) = l.watch_phase_counts("", &["a", "b"], "x");
-    let (u, c) = l.watch_phase_counts("", &["b"], "x\x01\0\0\0\0\0\0\0a");
+    let (t, _) = l.watch_phase_block("", &["a", "b"], "x", 1, None).unwrap();
+    let (u, c) = l.watch_phase_block("", &["b"], "x\x01\0\0\0\0\0\0\0a", 1, None).unwrap();
     assert_eq!(t, u);
     assert_eq!(c["missing"], 1);
 }
@@ -7303,7 +7203,7 @@ fn watch_sparse_edits_overwrite_then_promote_without_dropping_positions() {
         l.add(0, "deposit p 50000").unwrap();
         let names: Vec<_> = (0..259).map(|i| format!("q{i:03}-ok")).collect();
         let keys: Vec<_> = names.iter().map(String::as_str).collect();
-        let (token, _) = l.watch_phase_counts("", &keys, "a");
+        let (token, _) = l.watch_phase_block("", &keys, "a", 1, None).unwrap();
         let ids = &[127, 0, 64, 63, 1, 2][..count];
         for &i in ids {
             l.add(0, &format!("offer {} p 10", names[i])).unwrap();
@@ -7331,7 +7231,7 @@ fn watch_delta_keeps_one_block_and_one_consistent_set_of_counts() {
     ledger.add(0, "deposit p 10000").unwrap();
     ledger.add(0, "offer b p 10").unwrap();
     let ids = ["b", "a", "a", "none"].repeat(8192);
-    let (token, _) = ledger.watch_phase_counts("", &ids, "r");
+    let (token, _) = ledger.watch_phase_block("", &ids, "r", 1, None).unwrap();
     ledger.add(0, "offer a p 10").unwrap();
     ledger.add(0, "cancel b p").unwrap();
     assert!(ledger.phase_delta("stale", "x", true).is_none());
@@ -7366,7 +7266,7 @@ fn watch_distinct_changes_keep_first_positions_and_full_counts_across_modes() {
         ids[2] = "a";
         ids[width - 1] = "a";
         let copies = 32768 / width;
-        let (token, _) = l.watch_repeated_phases("", &ids, "start", copies, None).unwrap();
+        let (token, _) = l.watch_phase_block("", &ids, "start", copies, None).unwrap();
         l.add(0, "offer a p 10").unwrap();
         l.add(0, "offer b p 10").unwrap();
         assert!(l.distinct_phase_delta("bad", "bad", true).is_none());
@@ -7400,7 +7300,7 @@ fn watch_by_id_resolves_slots_literals_and_decimal_permutations() {
             })
             .collect();
         let keys: Vec<_> = names.iter().map(String::as_str).collect();
-        let (token, _) = l.watch_repeated_phases("job-", &keys, "start", 3, None).unwrap();
+        let (token, _) = l.watch_phase_block("job-", &keys, "start", 3, None).unwrap();
         let mut expected = BTreeSet::new();
         for key in keys.iter().step_by(3) {
             let id = format!("job-{key}");
@@ -7444,7 +7344,7 @@ fn watch_packed_id_groups_recover_original_names_for_permutations_and_literals()
             })
             .collect();
         let keys: Vec<_> = names.iter().map(String::as_str).collect();
-        let (token, _) = ledger.watch_repeated_phases("주문-", &keys, "r", 2, None).unwrap();
+        let (token, _) = ledger.watch_phase_block("주문-", &keys, "r", 2, None).unwrap();
         let mut expected = BTreeMap::<_, BTreeSet<_>>::new();
         for (i, k) in keys.iter().take(if mode == 4 { 11 } else { 257 }).enumerate().step_by(2) {
             let id = format!("주문-{k}");
@@ -7494,7 +7394,7 @@ fn watch_sparse_numbers_preserve_tokens_positions_and_packed_ranks() {
         let copies = 32768 / values.len();
         let names: Vec<_> = values.iter().map(|i| format!("집-{i:02}")).collect();
         let keys: Vec<_> = names.iter().map(String::as_str).collect();
-        let expected = ledger.watch_repeated_phases("", &keys, "r", copies, None).unwrap();
+        let expected = ledger.watch_phase_block("", &keys, "r", copies, None).unwrap();
         let mut baseline = Vec::new();
         let actual = ledger.watch_sparse_phases("집-", 2, values.clone(), "r", copies, |x| baseline.push(x)).unwrap();
         assert_eq!(actual, expected);
@@ -7538,7 +7438,7 @@ fn peer_refresh_preserves_pending_phase_and_activity_baselines() {
             let token = if mode == 3 {
                 l.watch_sparse_phases("j", 3, values.clone(), "a", 2, |_| {}).unwrap().0
             } else {
-                l.watch_repeated_phases("j", &ids, "a", 2, None).unwrap().0
+                l.watch_phase_block("j", &ids, "a", 2, None).unwrap().0
             };
             (token, l.watch_activity(&["p", "m", "p", "m"], "a").0)
         };
@@ -7568,7 +7468,7 @@ fn peer_refresh_preserves_pending_phase_and_activity_baselines() {
 fn peer_refresh_declines_an_open_offer_stream_without_consuming_watches() {
     use lines::Document;
     let mut reader = Ledger::default();
-    let token = reader.watch_phases(&["job"], "old").0;
+    let token = reader.watch_prefixed_phases("", &["job"], "old").0;
     reader.offer_changes(None, "old").unwrap();
     assert!(!Ledger::default().resume_from(&mut reader));
     reader.add(0, "deposit p 100").unwrap();
@@ -7587,12 +7487,12 @@ fn proof_edits_preserve_public_and_restricted_targets_before_payment() {
     l.add(0, &format!("offer j1 p 10 m {proof}")).unwrap();
     let mut marker = l.track_claims("j", 1, (0..3).step_by(1)).unwrap();
     assert!(l.add(0, "prove j1 other 78").is_err());
-    assert!(l.claim_changes(&mut marker).unwrap().is_empty());
+    assert!(l.edits(&mut marker).unwrap().is_empty());
     l.add(10, "prove j0 m 78").unwrap();
     l.add(20, "reuse j1 m j0").unwrap();
     l.add(30, &format!("offer j2 p 10 m {proof}")).unwrap();
     l.add(40, "reuse j2 m j0").unwrap();
-    let before = l.claim_changes(&mut marker).unwrap();
+    let before = l.edits(&mut marker).unwrap();
     assert_eq!(before["j0"], Some((Phase::Offered, "".into())));
     assert_eq!(before["j1"], Some((Phase::Offered, "m".into())));
     assert_eq!(before["j2"], None);
@@ -7619,11 +7519,11 @@ fn dense_claim_edits_stream_beyond_the_map_limit_without_retaining_more_runs() {
     })
     .unwrap();
     assert_eq!(expected.next(), None);
-    assert!(l.claim_changes(&mut marker).unwrap().is_empty());
+    assert!(l.edits(&mut marker).unwrap().is_empty());
 }
 
 #[test]
-fn tracked_runs_bridge_reverse_edits_preserve_makers_and_bound_work() {
+fn tracked_runs_bridge_reverse_edits_and_preserve_makers() {
     use lines::Document;
     let mut l = Ledger::default();
     l.add(0, "deposit p 100000").unwrap();
@@ -7640,7 +7540,7 @@ fn tracked_runs_bridge_reverse_edits_preserve_makers_and_bound_work() {
         l.add(0, &format!("offer 가{n:03} p 10")).unwrap();
     }
     assert_eq!(l.tracked.lock().unwrap().as_ref().unwrap().runs.len(), 3);
-    let edits = l.claim_changes(&mut marker).unwrap();
+    let edits = l.edits(&mut marker).unwrap();
     assert_eq!(edits.len(), 103);
     for i in 0..100 {
         assert_eq!(edits[format!("가{:03}", 2 * i + 1).as_str()], None);
@@ -7651,11 +7551,11 @@ fn tracked_runs_bridge_reverse_edits_preserve_makers_and_bound_work() {
     for i in 0..65 {
         l.add(0, &format!("offer 가{} p 10", 2001 + 4 * i)).unwrap();
     }
-    assert!(l.claim_changes(&mut marker).is_none());
+    assert_eq!(l.edits(&mut marker).unwrap().len(), 65);
 }
 
 #[test]
-fn tracked_edits_keep_the_first_state_and_expire_on_overflow_or_replacement() {
+fn tracked_edits_keep_the_first_state_and_expire_on_replacement() {
     use lines::Document;
     let mut l = Ledger::default();
     for line in ["deposit p 10000", "deposit m 1000", "offer 가001 p 20 m"] {
@@ -7674,22 +7574,22 @@ fn tracked_edits_keep_the_first_state_and_expire_on_overflow_or_replacement() {
     ] {
         l.add(0, line).unwrap();
     }
-    let edits = l.claim_changes(&mut marker).unwrap();
+    let edits = l.edits(&mut marker).unwrap();
     assert_eq!(edits.len(), 2);
     assert_eq!(edits["가001"], Some((Phase::Offered, "m".into())));
     assert_eq!(edits["가003"], None);
-    assert!(l.claim_changes(&mut marker).unwrap().is_empty());
+    assert!(l.edits(&mut marker).unwrap().is_empty());
     let mut next = l.track_claims("x", 3, (0..256).step_by(1)).unwrap();
-    assert!(l.claim_changes(&mut marker).is_none());
-    assert!(Ledger::default().claim_changes(&mut next).is_none());
+    assert!(l.edits(&mut marker).is_none());
+    assert!(Ledger::default().edits(&mut next).is_none());
     for i in 0..64 {
         l.add(0, &format!("offer x{i:03} p 10")).unwrap();
     }
-    assert_eq!(l.claim_changes(&mut next).unwrap().len(), 64);
+    assert_eq!(l.edits(&mut next).unwrap().len(), 64);
     for i in 64..129 {
         l.add(0, &format!("offer x{i:03} p 10")).unwrap();
     }
-    assert!(l.claim_changes(&mut next).is_none());
+    assert_eq!(l.edits(&mut next).unwrap().len(), 65);
 }
 
 #[test]
@@ -7701,7 +7601,7 @@ fn watches_in_other_sessions_accumulate_edits_and_drain_independently() {
     let mut tokens = Vec::new();
     for i in [0, 1, 255] {
         l.select_watches(i, true);
-        let (phase, _) = l.watch_phases(&["x", "y"], "start");
+        let (phase, _) = l.watch_prefixed_phases("", &["x", "y"], "start");
         let (activity, _) = l.watch_activity(&["p", "m"], "start");
         l.offer_changes(None, "start").unwrap();
         tokens.push((i, phase, activity));
@@ -7754,9 +7654,9 @@ fn an_idle_offer_watch_expires_without_discarding_a_recent_poll() {
 #[test]
 fn parked_cursors_start_at_the_tail_and_release_the_last_unread_edit() {
     let mut l = Ledger::default();
-    let (a, _) = l.watch_phases(&["x", "y"], "start");
+    let (a, _) = l.watch_prefixed_phases("", &["x", "y"], "start");
     l.select_watches(1, false);
-    let (b, _) = l.watch_phases(&["x", "y"], "start");
+    let (b, _) = l.watch_prefixed_phases("", &["x", "y"], "start");
     l.select_watches(2, false);
     l.record_phase("x", Phase::Offered, false);
     assert_eq!(l.sessions.get_mut().unwrap().edits.len(), 1);
@@ -7780,7 +7680,7 @@ fn parked_cursors_start_at_the_tail_and_release_the_last_unread_edit() {
 fn parked_edits_survive_both_journal_limits_and_continue_after_recycling() {
     for (count, width) in [(8192, 1), (256, 1024)] {
         let mut l = Ledger::default();
-        let (token, _) = l.watch_phases(&["x", "y", "z"], "start");
+        let (token, _) = l.watch_prefixed_phases("", &["x", "y", "z"], "start");
         l.select_watches(255, false);
         let id = "x".repeat(width);
         l.record_phase("y", Phase::Paid, false);
@@ -7841,9 +7741,9 @@ fn compressed_phase_runs_match_direct_delivery_across_id_formats() {
         ["업무000", "업무001", "업무001", "업무01", "업무99", "업무099", "업무100", "업무999", "업무1000", "다른001"];
     for ids in [&permuted[..], &literals[..]] {
         l.select_watches(0, true);
-        let (token, _) = l.watch_phases(ids, "init");
+        let (token, _) = l.watch_prefixed_phases("", ids, "init");
         l.select_watches(1, true);
-        l.watch_phases(ids, "init");
+        l.watch_prefixed_phases("", ids, "init");
         for n in 0..=1000 {
             l.record_phase(&format!("업무{n:03}"), Phase::Offered, false);
         }
@@ -7865,7 +7765,7 @@ fn compressed_phase_runs_match_direct_delivery_across_id_formats() {
 #[test]
 fn compressed_phase_history_still_bounds_replay_work() {
     let mut l = Ledger::default();
-    let (token, _) = l.watch_phases(&["j00000", "j32767", "j32768"], "start");
+    let (token, _) = l.watch_prefixed_phases("", &["j00000", "j32767", "j32768"], "start");
     l.select_watches(1, false);
     for i in 0..32768 {
         l.record_phase(&format!("j{i:05}"), Phase::Offered, false);
@@ -7918,11 +7818,11 @@ fn compressed_phase_runs_clip_strides_and_preserve_packed_positions() {
 fn phase_alerts_are_repeatable_and_inspect_only_net_changes() {
     let mut l = Ledger::default();
     assert_eq!(l.phase_alerts(), [None; 256]);
-    let (a, _) = l.watch_phases(&["j001", "j002", "j001"], "a");
+    let (a, _) = l.watch_prefixed_phases("", &["j001", "j002", "j001"], "a");
     l.select_watches(255, false);
     let (b, _) = l.watch_numbered_phases("j", 3, (0..512).step_by(1), "a", 1, |_| {}).unwrap();
     l.select_watches(7, false);
-    let (c, _) = l.watch_phases(&["other"], "a");
+    let (c, _) = l.watch_prefixed_phases("", &["other"], "a");
     for i in 0..256 {
         l.record_phase(&format!("j{i:03}"), Phase::Offered, false);
     }
@@ -8073,7 +7973,7 @@ fn scattered_claim_edits_keep_first_state_and_release_storage_after_streaming() 
     assert!(expected.next().is_none());
     assert!(ledger.tracked.lock().unwrap().as_ref().unwrap().scattered.is_none());
     ledger.track_edits(std::iter::once((&name(0), Some("fresh".into()))));
-    assert_eq!(ledger.claim_changes(&mut marker).unwrap()[&name(0)], Some((Phase::Offered, "fresh".into())));
+    assert_eq!(ledger.edits(&mut marker).unwrap()[&name(0)], Some((Phase::Offered, "fresh".into())));
 }
 
 #[test]
@@ -8144,7 +8044,7 @@ fn releasing_a_claim_range_cannot_cancel_its_replacement() {
     let mut active = start(&ledger);
     ledger.track_edits(std::iter::once((&"x1".into(), None)));
     ledger.release_claims(old);
-    assert_eq!(ledger.claim_changes(&mut active).unwrap().len(), 1);
+    assert_eq!(ledger.edits(&mut active).unwrap().len(), 1);
     for i in 0..65 {
         let id: Name = format!("x{}", i * 2).as_str().into();
         ledger.track_edits(std::iter::once((&id, None)));

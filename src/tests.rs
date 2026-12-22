@@ -1589,23 +1589,23 @@ fn draft_discovery_agrees_with_attempts_and_skips_programs() {
     let prefix = "a".repeat(PROOF_BYTES as usize - 4);
     assert!(l.draft_parts(&prefix, &["한"], "!").is_ok());
     assert_eq!(l.draft_parts(&prefix, &["한", "한!"], "!").err().unwrap().0, 1);
-    let first = l.draft_texts(&texts).unwrap();
+    let first = l.draft_parts("", &texts, "").unwrap();
     assert_eq!(first(&check), Some(1));
     assert_eq!(first(&program), None);
     assert_eq!(first(&hash), None);
     assert_eq!(first("check-missing"), None);
-    assert_eq!(l.draft_texts(&[]).unwrap()(&check), None);
+    assert_eq!(l.draft_parts("", &[], "").unwrap()(&check), None);
     for start in 0..texts.len() {
         let slice = &texts[start..];
         let expected = slice.iter().position(|t| l.draft(t).unwrap()(&check) == Some(true));
-        assert_eq!(l.draft_texts(slice).unwrap()(&check), expected);
+        assert_eq!(l.draft_parts("", slice, "").unwrap()(&check), expected);
     }
     let long = "가".repeat(PROOF_BYTES as usize / 3 + 1);
-    assert_eq!(l.draft_texts(&[text, &long]).err(), Some((1, l.draft(&long).err().unwrap())));
-    let jobs = l.proof_candidates("who", "").collect::<Vec<_>>();
+    assert_eq!(l.draft_parts("", &[text, &long], "").err(), Some((1, l.draft(&long).err().unwrap())));
+    let jobs = l.proof_views("who", "").collect::<Vec<_>>();
     assert_eq!(jobs.iter().map(|(_, id, _)| id.as_str()).collect::<Vec<_>>(), ["top", "a", "b", "z"]);
     for (n, (place, ..)) in jobs.iter().enumerate() {
-        assert!(l.proof_candidates("who", place).eq(jobs[n..].iter().cloned()));
+        assert!(l.proof_views("who", place).eq(jobs[n..].iter().cloned()));
     }
     for content in [text, "hello", "hello 보고서 추가", "\n", "한글"] {
         let mut accepts = l.draft(content).unwrap();
@@ -1613,9 +1613,9 @@ fn draft_discovery_agrees_with_attempts_and_skips_programs() {
         assert!(l.attempt("top", &hex(content.as_bytes())).unwrap());
         for (_, id, c) in &jobs[1..] {
             let expected = Some(l.attempt(id, &hex(content.as_bytes())).unwrap());
-            assert_eq!(accepts(&c.proof), expected);
+            assert_eq!(accepts(c.proof), expected);
             assert_eq!(accepts(&program), None);
-            assert_eq!(accepts(&c.proof), expected);
+            assert_eq!(accepts(c.proof), expected);
         }
     }
     assert!(l.draft(&"a".repeat(PROOF_BYTES as usize)).is_ok());
@@ -1841,7 +1841,7 @@ fn transfers_and_proofs_share_a_prefix_without_sharing_payment_status() {
 fn payer_order_covers_the_same_candidates_and_avoids_sparse_scans() {
     let proof = format!("sha256-{}", sha(b"x"));
     let mut l = ledger();
-    assert!(l.payer_proofs("maker").is_none());
+    assert!(!l.demand_views("maker").0);
     for i in 0..80 {
         let name = format!("p{i}");
         add(&mut l, &format!("deposit {name} 100")).unwrap();
@@ -1860,15 +1860,17 @@ fn payer_order_covers_the_same_candidates_and_avoids_sparse_scans() {
     ] {
         add(&mut l, &line).unwrap();
     }
-    let mut actual = l.payer_proofs("maker").unwrap().collect::<Vec<_>>();
+    let (indexed, jobs) = l.demand_views("maker");
+    assert!(indexed);
+    let mut actual = jobs.collect::<Vec<_>>();
     assert!(actual.windows(2).all(|w| w[0].payer <= w[1].payer));
-    let mut expected = l.proof_candidates("maker", "").map(|(_, _, claim)| claim).collect::<Vec<_>>();
+    let mut expected = l.proof_views("maker", "").map(|(_, _, claim)| claim).collect::<Vec<_>>();
     for claims in [&mut actual, &mut expected] {
-        claims.sort_by_key(|c| (c.payer.clone(), c.amount));
+        claims.sort_by_key(|c| (c.payer, c.amount));
     }
     assert_eq!(actual, expected);
-    assert!(l.payer_proofs("rival").is_none());
-    assert!(l.payer_proofs("stranger").is_none());
+    assert!(!l.demand_views("rival").0);
+    assert!(!l.demand_views("stranger").0);
 }
 
 #[test]
@@ -1880,14 +1882,16 @@ fn small_proof_sets_do_not_need_the_payer_index() {
         add(&mut l, &format!("deposit p{i} 10")).unwrap();
         add(&mut l, &format!("offer j{i} p{i} 10{audience} {proof}")).unwrap();
         if i == 126 {
-            assert!(l.payer_proofs("maker").is_none());
+            assert!(!l.demand_views("maker").0);
         }
     }
-    assert_eq!(l.payer_proofs("maker").unwrap().count(), 128);
-    assert!(l.payer_proofs("other").is_none());
+    let (indexed, jobs) = l.demand_views("maker");
+    assert!(indexed);
+    assert_eq!(jobs.count(), 128);
+    assert!(!l.demand_views("other").0);
     add(&mut l, "cancel j0 p0").unwrap();
-    assert!(l.payer_proofs("maker").is_none());
-    assert_eq!(l.proof_candidates("maker", "").count(), 127);
+    assert!(!l.demand_views("maker").0);
+    assert_eq!(l.proof_views("maker", "").count(), 127);
 }
 
 #[test]
@@ -2055,7 +2059,7 @@ fn dense_payments_match_replay_across_the_cutoff_and_preserve_other_claims() {
 #[test]
 fn phase_watch_coalesces_transitions_and_preserves_duplicate_positions() {
     let mut l = run("deposit ann 1000\ndeposit bob 1000\noffer a ann 10 bob\nclaim a bob");
-    let (token, phases) = l.watch_phases(&["b", "a", "b", "ab", "a"], "initial");
+    let (token, phases) = l.watch_prefixed_phases("", &["b", "a", "b", "ab", "a"], "initial");
     assert_eq!(phases, [None, Some("open"), None, None, Some("open")]);
     for line in ["dispute a dan", "clear a carl", "offer b ann 10", "claim b bob", "pay ann bob 10 other"] {
         add(&mut l, line).unwrap();
@@ -2071,14 +2075,14 @@ fn phase_watch_coalesces_transitions_and_preserves_duplicate_positions() {
     }
     let (last, changes) = l.phase_changes(&next, "third").unwrap();
     assert_eq!(json!(changes), json!({"paid":[0,1,2,4]}));
-    l.watch_phases(&["b"], "third");
+    l.watch_prefixed_phases("", &["b"], "third");
     assert!(l.phase_changes(&last, "third").is_none());
 }
 
 #[test]
 fn phase_watch_survives_failed_bulk_settlement_without_partial_updates() {
     let mut l = run(&settlement_input(1024, "day", 0));
-    let (token, _) = l.watch_phases(&["c1023", "c0", "unknown"], "before");
+    let (token, _) = l.watch_prefixed_phases("", &["c1023", "c0", "unknown"], "before");
     crate::ledger::FAIL_ARCHIVE.set(1024);
     assert!(l.add(0, "day").is_err());
     assert!(l.phase_changes(&token, "before").unwrap().1.is_empty());
@@ -2176,7 +2180,7 @@ fn staged_payments_keep_full_receipts_and_dont_count_expired_rewards() {
     let mut l = run(
         "grant p 10\ndeposit p 100\ndeposit m 500\noffer old.a p 10 m\nclaim old.a m 61\nseason\noffer new.b p 21 m\nclaim new.b m 62\ndispute new.b dan\nclear new.b carl",
     );
-    let (watch, _) = l.watch_phases(&["old.a", "new.b", "old.a"], "before");
+    let (watch, _) = l.watch_prefixed_phases("", &["old.a", "new.b", "old.a"], "before");
     for _ in 1..WINDOW {
         add(&mut l, "day").unwrap();
     }
@@ -2294,8 +2298,10 @@ fn grouped_proofs_follow_shared_ids_and_new_outliers() {
     for id in ["alpha", "zulu"] {
         add(&mut l, &format!("offer {id} payer0 10 maker {proof}")).unwrap();
     }
-    let mut grouped = l.payer_proofs("maker").unwrap().collect::<Vec<_>>();
-    let mut ranked = l.proof_candidates("maker", "").map(|(_, _, c)| c).collect::<Vec<_>>();
+    let (indexed, jobs) = l.demand_views("maker");
+    assert!(indexed);
+    let mut grouped = jobs.collect::<Vec<_>>();
+    let mut ranked = l.proof_views("maker", "").map(|(_, _, c)| c).collect::<Vec<_>>();
     assert_eq!(ranked.len(), 1026);
     for rows in [&mut grouped, &mut ranked] {
         rows.sort_by(|a, b| (&a.payer, &a.by).cmp(&(&b.payer, &b.by)));
@@ -2385,7 +2391,7 @@ fn offer_changes_match_set_differences_through_settlement_and_season() {
         run("grant eve 50\noffer free eve 20\ndeposit p 5000\ndeposit m 5000\noffer old p 10\noffer assigned p 10 m");
     let proof = crate::hash(b"x");
     add(&mut l, &format!("offer original p 10 sha256-{proof}")).unwrap();
-    let ids = |l: &Ledger| l.offer_ids("").map(|(_, id)| id).collect::<std::collections::BTreeSet<_>>();
+    let ids = |l: &Ledger| l.list("offers", "").map(|(_, id, _)| id).collect::<std::collections::BTreeSet<_>>();
     let mut prior = ids(&l);
     assert!(l.offer_changes(Some("missing"), "a").is_none());
     l.offer_changes(None, "a").unwrap();
@@ -2523,7 +2529,7 @@ fn interleaved_deadlines_survive_two_bulk_days_during_replay() {
 fn watch_counts_survive_switching_between_positions_and_totals() {
     let mut l = run("deposit ann 1000\ndeposit bob 1000\noffer r-a ann 10 bob\npay ann bob 5 r-old");
     let ids = ["a", "b", "a", "old", "b", "b"];
-    let (initial, counts) = l.watch_phase_counts("r-", &ids, "first");
+    let (initial, counts) = l.watch_phase_block("r-", &ids, "first", 1, None).unwrap();
     assert_eq!(json!(counts), json!({"missing":3,"offered":2,"given":1}));
     for line in ["offer r-b ann 10", "claim r-b bob", "claim r-a bob", "dispute r-b dan", "clear r-b carl"] {
         add(&mut l, line).unwrap();
@@ -2574,8 +2580,8 @@ fn payment_runs_match_individual_credits_across_history_and_product_boundaries()
     }
     batch.settle();
     let ids = ["k0000", "k0013.a", "k0026.nested.a", "k0000", "keep"];
-    let a = batch.watch_phases(&ids, "before").0;
-    let b = each.watch_phases(&ids, "before").0;
+    let a = batch.watch_prefixed_phases("", &ids, "before").0;
+    let b = each.watch_prefixed_phases("", &ids, "before").0;
     add(&mut batch, "day").unwrap();
     add(&mut each, "day").unwrap();
     assert_eq!(batch.phase_changes(&a, "after").unwrap().1, each.phase_changes(&b, "after").unwrap().1);
