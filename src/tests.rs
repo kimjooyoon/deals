@@ -2876,3 +2876,89 @@ fn checking_a_handover_changes_nothing() {
     assert!(handover(&ledger, "ledger=0 bytes=0 finished=1\nb").is_err());
     assert!(before == saved(&mut ledger));
 }
+
+fn batch_input(n: usize, event: &str, share: usize) -> String {
+    let long = "a".repeat(40);
+    let mut text = format!("deposit ann {0}\ndeposit {long} {0}\ndeposit bob {0}\n", 40 * n + 1);
+    if event == "season" {
+        text += &format!("grant ann {}\n", 10 * n + 1);
+    }
+    let proof = sha(b"content");
+    for i in 0..n {
+        let marked = i % 100 < share;
+        if event == "day" {
+            let payer = if marked { &long } else { "ann" };
+            text += &format!("offer c{i} {payer} 10 bob\nclaim c{i} bob\n");
+        } else if marked {
+            text += &format!("offer c{i} ann 10 bob sha256-{proof}\n");
+        } else {
+            text += &format!("offer c{i} ann 10 bob\n");
+        }
+    }
+    if event == "day" {
+        text += &"day\n".repeat(WINDOW as usize - 1);
+    }
+    text
+}
+
+#[test]
+#[ignore = "a measurement"]
+fn batch_settlement_cost() {
+    let cases: Vec<String> = ["day", "season"]
+        .into_iter()
+        .flat_map(|event| [0, 1, 10_000, 100_000].map(move |n| (event, n)))
+        .flat_map(|(event, n)| [0, 10, 100].map(move |share| format!("{event}.{n}.{share}")))
+        .collect();
+    crate::weigh::alone("tests::batch_settlement_cost", &cases, |case| {
+        use crate::ledger::FAIL_ARCHIVE;
+        use crate::weigh::{heap, peak, us};
+        let words: Vec<&str> = case.split('.').collect();
+        let (event, n, share): (_, usize, usize) = (words[0], words[1].parse().unwrap(), words[2].parse().unwrap());
+        let text = batch_input(n, event, share);
+        let built = || {
+            let mut market = ledger();
+            text.lines().for_each(|line| market.add(0, line).unwrap_or_else(|e| panic!("{line}: {e}")));
+            market.settle();
+            market
+        };
+        let mut market = built();
+        let before = peak();
+        let mut settled = 0.0;
+        let ((), [_, _, allocations]) = heap(|| settled = us(|| market.add(0, event).unwrap()));
+        let after = peak();
+        market.settle();
+        let done = saved(&mut market);
+        if n > 0 {
+            let mut failed = built();
+            let untouched = saved(&mut failed);
+            FAIL_ARCHIVE.set(n);
+            assert!(failed.add(0, event).is_err());
+            assert_eq!(saved(&mut failed), untouched);
+            add(&mut failed, event).unwrap();
+            assert_eq!(saved(&mut failed), done);
+        }
+        let folder = std::env::temp_dir().join(format!("deals-batch-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let file = folder.join("market.deals").display().to_string();
+        std::fs::write(&file, &text).unwrap();
+        let open = || Store::<Ledger>::with_keys(&file, folder.join("keys")).with_cache(folder.join("cache"));
+        let mut writer = open();
+        writer.add(event).unwrap();
+        let same = |left: &Ledger| {
+            assert_eq!(all(left.places()), all(market.places()));
+            assert_eq!(ask(left, "audit", ""), ask(&market, "audit", ""));
+            assert!(left.finished().eq(market.finished()));
+        };
+        same(writer.read().unwrap());
+        same(open().read().unwrap());
+        std::fs::remove_dir_all(folder).unwrap();
+        let digest = u64::from_str_radix(&sha(&done.1)[..12], 16).unwrap();
+        vec![
+            ("settle", settled, "us"),
+            ("allocations", allocations as f64, "allocations"),
+            ("rss", after, "MB"),
+            ("rss.added", after - before, "MB"),
+            ("saved", digest as f64, "digest"),
+        ]
+    });
+}
