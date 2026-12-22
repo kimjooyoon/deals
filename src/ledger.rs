@@ -2669,6 +2669,12 @@ impl Ledger {
         Some(pool.as_ref()?.groups(who, assigned_only))
     }
 
+    /// Earnings and orders of each payer in one of the last answer's groups.
+    pub fn demand_payers(&self, who: &str, proof: &str, assigned_only: bool) -> BTreeMap<Name, (i64, usize)> {
+        let slot = self.demand_pool.lock().unwrap();
+        slot.1.as_ref().map(|pool| pool.payers(who, proof, assigned_only)).unwrap_or_default()
+    }
+
     fn demand_changed(&mut self, id: &Name, claim: &Claim, added: bool) {
         if let Some(pool) = &mut self.demand_pool.get_mut().unwrap().1
             && !claim.proof.is_empty()

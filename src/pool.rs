@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use lines::Name;
 
@@ -157,11 +157,24 @@ impl Pool {
         let groups = all.filter(|(_, g)| g.orders > 0).map(|(proof, g)| (proof.clone(), g)).collect();
         (public.offers + own.offers, groups)
     }
+
+    pub(crate) fn payers(&self, who: &str, proof: &str, assigned_only: bool) -> BTreeMap<Name, (i64, usize)> {
+        let mut all = BTreeMap::<_, (i64, usize)>::new();
+        let makers = ["", who];
+        for by in &makers[usize::from(assigned_only)..] {
+            let group = self.0.get(*by).and_then(|side| side.groups.get(proof));
+            for (name, part) in group.iter().flat_map(|g| &g.payers).filter(|(name, _)| *name != who) {
+                let (earned, orders) = all.entry(name.clone()).or_default();
+                *earned += part.earned as i64;
+                *orders += part.orders;
+            }
+        }
+        all
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
 
     use lines::Document;
     use lines::dice::{Dice, rounds};
@@ -212,6 +225,9 @@ mod tests {
                 let (offers, groups) = ledger.demand_groups(who, assigned_only, || *visits += 1).unwrap();
                 let mut groups: BTreeMap<_, _> = groups.into_iter().map(|(p, g)| (p.to_string(), g)).collect();
                 for (proof, g) in &mut groups {
+                    let payers = ledger.demand_payers(who, proof, assigned_only);
+                    assert_eq!((payers.len(), payers.values().map(|p| p.1).sum()), (g.accounts, g.orders));
+                    assert_eq!(payers.values().map(|p| p.0 as u64).max(), Some(g.largest));
                     let most = &mut expected.1.get_mut(proof).unwrap().most;
                     assert!(g.most >= *most);
                     *most = g.most;
