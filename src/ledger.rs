@@ -3072,21 +3072,34 @@ struct Payment {
     payer: Name,
     reward: Purse,
     bond: Purse,
-    archive: lines::Prepared<Receipt>,
 }
 
 impl Payment {
-    fn new(claim: Claim, archive: lines::Prepared<Receipt>) -> Self {
+    fn new(claim: Claim) -> Self {
         debug_assert_eq!(claim.phase, Phase::Paid);
         debug_assert_eq!(claim.amount, claim.reward.sum());
         debug_assert_eq!(claim.stake, Purse::default());
-        Self { by: claim.by, payer: claim.payer, reward: claim.reward, bond: claim.bond, archive }
+        Self { by: claim.by, payer: claim.payer, reward: claim.reward, bond: claim.bond }
+    }
+}
+
+enum Archived<'a> {
+    Single(Option<lines::Prepared<Receipt>>),
+    Next(&'a mut lines::Ready<Receipt>),
+}
+
+impl Archived<'_> {
+    fn commit(&mut self, over: &mut Log<Receipt>, id: &str, groups: [&str; 3]) -> Prior<Receipt> {
+        match self {
+            Self::Single(one) => over.commit_with_history(id, groups, one.take().expect("archived"), 0),
+            Self::Next(ready) => over.commit_next_with_history(id, groups, ready, 0),
+        }
     }
 }
 
 enum Ending {
     Pay(Payment),
-    Other(Box<Claim>, Option<lines::Prepared<Receipt>>),
+    Other(Box<Claim>),
 }
 
 #[derive(Default)]
@@ -3182,10 +3195,7 @@ impl<N: Default> From<Receipt<N>> for Claim<N> {
 }
 
 impl Claim {
-    fn archive(
-        &mut self,
-        prepare: impl FnOnce(&Receipt) -> Result<lines::Prepared<Receipt>, String>,
-    ) -> Result<Option<lines::Prepared<Receipt>>, String> {
+    fn archive<R>(&mut self, prepare: impl FnOnce(&Receipt) -> Result<R, String>) -> Result<Option<R>, String> {
         if !self.phase.is_over() {
             return Ok(None);
         }
@@ -4317,12 +4327,13 @@ impl lines::Document for Ledger {
         if let Some((_, claim)) = change.claim.as_mut().filter(|_| change.brings) {
             claim.content = Some(at);
         }
-        let prepare = |id: Name, mut claim: Claim| {
-            let archive = claim.archive(Log::prepare)?;
+        let (mut batch, mut kept) = (lines::Batch::default(), 0);
+        let mut prepare = |id: Name, mut claim: Claim| {
+            kept += usize::from(claim.archive(|receipt| batch.push(receipt))?.is_some());
             let ending = if claim.phase == Phase::Paid {
-                Ending::Pay(Payment::new(claim, archive.unwrap()))
+                Ending::Pay(Payment::new(claim))
             } else {
-                Ending::Other(Box::new(claim), archive)
+                Ending::Other(Box::new(claim))
             };
             Ok::<_, String>((id, ending))
         };
@@ -4368,6 +4379,7 @@ impl lines::Document for Ledger {
         } else {
             Vec::new()
         };
+        let mut ready = batch.ready(kept)?;
         let archive = match &mut change.claim {
             Some((_, claim)) => claim.archive(|claim| self.over.prepare_next(claim))?,
             None => None,
@@ -4426,12 +4438,15 @@ impl lines::Document for Ledger {
                 if ids.plain() { keep(raw) } else { keep(ids.decode(std::str::from_utf8(raw).unwrap()).as_bytes()) }
             });
         }
-        self.apply(change, archive);
+        self.apply(change, Archived::Single(archive));
         let mut ended = ended.into_iter();
         while let Some((id, ending)) = ended.next() {
             match ending {
-                Ending::Pay(payment) => self.pay(id, payment, already_removed.then_some(&mut ended)),
-                Ending::Other(claim, archive) => self.apply(Self::end(&id, *claim), archive),
+                Ending::Pay(payment) => {
+                    let rest = already_removed.then_some(&mut ended);
+                    self.pay(id, payment, Archived::Next(&mut ready), rest);
+                }
+                Ending::Other(claim) => self.apply(Self::end(&id, *claim), Archived::Next(&mut ready)),
             }
         }
         Ok(())
@@ -4439,13 +4454,19 @@ impl lines::Document for Ledger {
 }
 
 impl Ledger {
-    fn pay(&mut self, id: Name, payment: Payment, rest: Option<&mut std::vec::IntoIter<(Name, Ending)>>) {
-        let Payment { by, payer, reward, bond, archive } = payment;
+    fn pay(
+        &mut self,
+        id: Name,
+        payment: Payment,
+        mut archived: Archived,
+        rest: Option<&mut std::vec::IntoIter<(Name, Ending)>>,
+    ) {
+        let Payment { by, payer, reward, bond } = payment;
         let product = Self::product(&id, &by);
         let mut credit = self.credit(&id, reward, bond);
         let mut totals = Purchases::default();
         totals.payment(reward.sum(), self.day);
-        let prior = self.over.commit_with_history(&id, [&payer, first(&id), &product], archive, 0);
+        let prior = archived.commit(&mut self.over, &id, [&payer, first(&id), &product]);
         let removed = rest.is_some();
         if let Some(rest) = rest {
             let suffix = Self::suffix(&id);
@@ -4456,7 +4477,7 @@ impl Ledger {
                 let Some((key, Ending::Pay(p))) = rest.next() else { unreachable!() };
                 add(&mut credit, self.credit(&key, p.reward, p.bond));
                 totals.payment(p.reward.sum(), self.day);
-                self.over.commit(&key, [&payer, first(&key), &product], p.archive);
+                archived.commit(&mut self.over, &key, [&payer, first(&key), &product]);
             }
         }
         self.put(&Place::Person(by), &mut None, |purse| add(purse, credit));
@@ -4501,7 +4522,7 @@ impl Ledger {
         }
     }
 
-    fn apply(&mut self, mut change: Change, archive: Option<lines::Prepared<Receipt>>) {
+    fn apply(&mut self, mut change: Change, mut archived: Archived) {
         if let Some((place, part)) = change.issued {
             add(&mut self.state.issued, part);
             self.put(&place, &mut None, |purse| add(purse, part));
@@ -4551,7 +4572,7 @@ impl Ledger {
                 if !claim.proof.is_empty() {
                     self.open.proof_buffer = std::mem::take(&mut claim.proof);
                 }
-                self.pay(id, Payment::new(claim, archive.unwrap()), None);
+                self.pay(id, Payment::new(claim), archived, None);
                 return;
             }
             self.state.phase_totals[phase.bucket(claim.is_doubted)] += 1;
@@ -4576,7 +4597,7 @@ impl Ledger {
                 let product = failed.then(|| Self::product(&id, &claim.by));
                 debug_assert_eq!((claim.reward, claim.bond, claim.stake), Default::default());
                 let groups = [&*claim.payer, first(&id), product.as_deref().unwrap_or_default()];
-                let prior = self.over.commit_with_history(&id, groups, archive.unwrap(), 0);
+                let prior = archived.commit(&mut self.over, &id, groups);
                 self.record_purchases(claim.payer.clone(), prior, Purchases::default());
                 if phase == Phase::Given {
                     return;
@@ -5015,7 +5036,7 @@ fn archived_receipts_restore_claims_and_preserve_live_escrow() {
             if phase == Phase::Paid {
                 expected.paid_free = expected.reward.split_fee().1.free as u32;
             }
-            assert!(claim.archive(|_| Err("prepare".into())).is_err());
+            assert!(claim.archive(|_| Err::<(), _>("prepare".into())).is_err());
             assert_eq!(claim, expected);
             let prepared = claim
                 .archive(|r| {
