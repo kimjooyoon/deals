@@ -2376,6 +2376,16 @@ struct PhaseHistory {
     bytes: usize,
 }
 
+impl PhaseHistory {
+    fn since(&self, marker: &PhaseMarker) -> Option<std::collections::vec_deque::Iter<'_, Name>> {
+        if !std::sync::Arc::ptr_eq(&self.epoch, &marker.0) {
+            return None;
+        }
+        let count = usize::try_from(self.sequence.checked_sub(marker.1)?).ok()?;
+        Some(self.ids.range(self.ids.len().checked_sub(count)?..))
+    }
+}
+
 #[derive(Default)]
 struct WatchSessions {
     history: Option<Box<PhaseHistory>>,
@@ -2557,6 +2567,11 @@ impl Ledger {
         Some(positions)
     }
 
+    pub fn phase_ids_since(&self, marker: &PhaseMarker) -> Option<Vec<Name>> {
+        let sessions = self.sessions.lock().unwrap();
+        Some(sessions.history.as_ref()?.since(marker)?.cloned().collect())
+    }
+
     fn phase_positions(
         &self,
         marker: &PhaseMarker,
@@ -2566,28 +2581,13 @@ impl Ledger {
         visit: impl FnMut(usize) -> bool,
     ) -> Option<bool> {
         let sessions = self.sessions.lock().unwrap();
-        let history = sessions.history.as_ref()?;
-        if !std::sync::Arc::ptr_eq(&history.epoch, &marker.0) {
-            return None;
-        }
-        let n = history.sequence.checked_sub(marker.1)?;
-        if n > history.ids.len() as u64 {
-            return None;
-        }
-        if n == 0 {
+        let edits = sessions.history.as_ref()?.since(marker)?;
+        if edits.len() == 0 {
             return Some(true);
         }
         let count = numbers.len();
         let range = WatchRange::numbered(prefix, digits, numbers)?;
-        Some(
-            history
-                .ids
-                .iter()
-                .rev()
-                .take(n as usize)
-                .filter_map(|id| range.position(id).filter(|&i| i < count))
-                .all(visit),
-        )
+        Some(edits.rev().filter_map(|id| range.position(id).filter(|&i| i < count)).all(visit))
     }
 
     fn record_phase(&mut self, id: &str, phase: Phase, doubted: bool) {
@@ -8190,6 +8190,7 @@ fn phase_markers_respect_width_stride_and_history_loss() {
         assert!(clean(&l, &marker));
     }
     assert!(!clean(&Ledger::default(), &marker));
+    assert!(Ledger::default().phase_ids_since(&marker).is_none());
     l.add(0, "offer 한1004 p 10").unwrap();
     assert!(!clean(&l, &marker));
     assert!(!clean(&l, &marker));
@@ -8197,6 +8198,8 @@ fn phase_markers_respect_width_stride_and_history_loss() {
     assert!(clean(&l, &next));
     l.add(0, "cancel 한1004 p").unwrap();
     assert!(!clean(&l, &next));
+    assert_eq!(l.phase_ids_since(&next).unwrap(), ["한1004"]);
+    assert_eq!(l.phase_ids_since(&marker).unwrap()[6..], ["한1004", "한1004"]);
     let old = l.phase_marker();
     for _ in 0..256 {
         l.record_phase("other", Phase::Paid, false);
@@ -8205,11 +8208,13 @@ fn phase_markers_respect_width_stride_and_history_loss() {
     let recent = l.phase_marker();
     l.record_phase("other", Phase::Paid, false);
     assert!(!clean(&l, &old));
+    assert!(l.phase_ids_since(&old).is_none());
     assert!(clean(&l, &recent));
     for _ in 0..66 {
         l.record_phase(&"x".repeat(500), Phase::Paid, false);
     }
     assert!(!clean(&l, &recent));
+    assert!(l.phase_ids_since(&recent).is_none());
     drop((old, recent, next, marker));
     l.record_phase("other", Phase::Paid, false);
     assert!(l.sessions.lock().unwrap().history.is_none());
