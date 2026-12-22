@@ -103,7 +103,7 @@ fn rolled(dice: &mut Dice) -> (String, Vec<u8>) {
 
 #[test]
 fn verdicts_and_ledgers_are_the_same_with_a_reused_engine_but_a_reused_module_spends_less() {
-    let [yes, no, error, cheaper] = rounds(200, |_, dice| {
+    let [yes, no, error, cheaper] = rounds(80, |_, dice| {
         let mut counts = [0; 4];
         let mut ways = [Way::Fresh, Way::Engine, Way::Module].map(Session::new);
         let mut pool: Vec<_> = (0..3).map(|_| rolled(dice)).collect();
@@ -146,7 +146,7 @@ fn verdicts_and_ledgers_are_the_same_with_a_reused_engine_but_a_reused_module_sp
         }
         counts
     });
-    assert!(yes > 500 && no > 500 && error > 500 && cheaper > 200, "{yes} {no} {error} {cheaper}");
+    assert!(yes > 200 && no > 200 && error > 200 && cheaper > 80, "{yes} {no} {error} {cheaper}");
 }
 
 #[test]

@@ -9,6 +9,8 @@ mod tests;
 #[cfg(test)]
 mod verdicts;
 #[cfg(test)]
+mod watching;
+#[cfg(test)]
 mod weigh;
 
 pub use ask::{TOOL, todo};
