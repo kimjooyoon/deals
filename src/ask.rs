@@ -44,6 +44,13 @@ pub const TOOL: Tool<Ledger> = Tool {
             |ledger, payer| Ok(ledger.usage(payer)),
         ),
         Question::new("audit", "", "where all tokens are, and if they add up", audit),
+        Question::new("settled", "names", "a line for each of these finished jobs, to keep elsewhere", settled),
+        Question::new(
+            "handover",
+            "reference",
+            "fails with those of these kept `settled` lines that are twice, missing, unsettled or different here",
+            handover,
+        ),
     ],
 };
 
@@ -138,6 +145,40 @@ impl Ledger {
         let shown = json!(claim.answer(id, Some(self.day)));
         Ok((claim, shown))
     }
+}
+
+fn receipt(id: &str, claim: &Claim) -> Option<String> {
+    let is_paid = matches!(claim.phase, Phase::Paid | Phase::Given);
+    let fee = if is_paid { fee(claim.amount) } else { 0 };
+    let paid = if is_paid { claim.amount - fee } else { 0 };
+    let Claim { payer, by, amount, since, judged_by, proof, .. } = claim;
+    let (phase, content) = (claim.phase_name(), claim.content.map_or(String::new(), |at| at.to_string()));
+    claim.phase.is_over().then(|| {
+        format!(
+            "{id} payer={payer} maker={by} phase={phase} day={since} amount={amount} paid={paid} fee={fee} judge={judged_by} proof={proof} content={content}"
+        )
+    })
+}
+
+fn settled(ledger: &Ledger, ids: &str) -> Result<Value, String> {
+    let line = |id| receipt(id, &ledger.inspect(id)?.0).ok_or(format!("{id} is not settled"));
+    Ok(ids.split_whitespace().map(line).collect::<Result<Vec<_>, _>>()?.join("\n").into())
+}
+
+fn handover(ledger: &Ledger, kept: &str) -> Result<Value, String> {
+    let mut seen = std::collections::HashSet::new();
+    let wrong = kept.lines().map(str::trim).filter(|line| !line.is_empty()).filter_map(|line| {
+        let id = line.split(' ').next()?;
+        if !seen.insert(id) {
+            return Some(format!("twice {id}"));
+        }
+        let Some(claim) = ledger.find(id) else { return Some(format!("missing {id}")) };
+        let Some(now) = receipt(id, &claim) else { return Some(format!("unsettled {id}")) };
+        let differs = || now.split(' ').filter(|word| !line.split(' ').any(|kept| kept == *word));
+        (now != line).then(|| differs().fold(format!("different {id}"), |all, word| all + " " + word))
+    });
+    let wrong = wrong.collect::<Vec<_>>().join("\n");
+    if wrong.is_empty() { Ok("".into()) } else { Err(wrong) }
 }
 
 fn silence(claim: &Claim) -> String {

@@ -2778,3 +2778,29 @@ fn similar_names_keep_priority_unicode_boundaries_and_live_balances() {
     assert_eq!(ledger.like(&full), Some(full.to_uppercase()));
     assert_eq!(ledger.like(&(full + "a")), None);
 }
+
+#[test]
+fn a_handover_is_checked_against_lines_kept_elsewhere() {
+    let proof = format!("sha256-{}", sha(b"x"));
+    let text = format!(
+        "deposit ann 500\ndeposit bob 500\noffer a ann 20 {proof}\nprove a bob 78\noffer b ann 21\nclaim b bob\ndispute b dan\nclear b carl\npay ann bob 40 rent\noffer c ann 10\nclaim c bob\noffer d ann 10\ncancel d ann"
+    );
+    let kept = {
+        let ledger = run(&format!("{text}{}", "\nday".repeat(WINDOW as usize)));
+        ask(&ledger, "settled", "a b c d rent").as_str().unwrap().to_owned()
+    };
+    assert!(kept.lines().nth(1).unwrap().contains("maker=bob phase=paid day=7 amount=21 paid=19 fee=2 judge=carl"));
+    assert!(kept.contains("phase=given day=0 amount=40 paid=38 fee=2") && kept.contains(&proof));
+    let ledger = run(&format!("{text}{}\noffer later ann 5", "\nday".repeat(WINDOW as usize)));
+    let answer = |name| TOOL.questions.iter().find(|question| question.name == name).unwrap().answer;
+    let check = |ledger: &Ledger, kept: &str| answer("handover")(ledger, kept).err().unwrap_or_default();
+    assert_eq!(check(&ledger, &kept), "");
+    assert_eq!(check(&run(&text), &kept), "unsettled b\nunsettled c");
+    let first = kept.lines().next().unwrap();
+    assert_eq!(check(&ledger, &format!("{kept}\n{first}")), "twice a");
+    assert_eq!(check(&ledger, &kept.replace("rent ", "other ")), "missing other");
+    let wrong = kept.replacen("maker=bob", "maker=eve", 1).replace("paid=38", "paid=40");
+    assert_eq!(check(&ledger, &wrong), "different a maker=bob\ndifferent rent paid=38");
+    assert_eq!(check(&ledger, &format!("{first} more")), "different a");
+    assert_eq!(answer("settled")(&ledger, "a later").unwrap_err(), "later is not settled");
+}
