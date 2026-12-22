@@ -3687,11 +3687,7 @@ impl Ledger {
     }
 
     pub fn claims(&self) -> BTreeMap<String, Claim> {
-        self.over
-            .all()
-            .map(|(id, r)| (id, r.into()))
-            .chain(self.open.from("").map(|(id, claim)| (id.to_string(), claim)))
-            .collect()
+        self.finished().chain(self.open.from("").map(|(id, claim)| (id.to_string(), claim))).collect()
     }
 
     pub fn bought(&self, payer: &str) -> impl Iterator<Item = (String, Claim)> {
@@ -4025,6 +4021,21 @@ impl Ledger {
             Some(("check", hash)) if self.checks.contains_key(hash) => Ok(word),
             _ => Err(format!("the program of {word} isn't here: add `check HEX`")),
         }
+    }
+
+    pub(crate) fn prefix(&self, end: u64) -> Result<(u64, String), String> {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        let text = self.text.as_ref().ok_or("no document")?;
+        let at = text.lines(0..end, |at, line| {
+            hash.update(at.to_le_bytes());
+            hash.update(line);
+        });
+        Ok((at.map_err(|e| e.to_string())?, lines::to_hex(&hash.finalize())))
+    }
+
+    pub(crate) fn finished(&self) -> impl Iterator<Item = (String, Claim)> {
+        self.over.all().map(|(id, r)| (id, r.into()))
     }
 
     pub fn content(&self, id: &str) -> Result<String, String> {

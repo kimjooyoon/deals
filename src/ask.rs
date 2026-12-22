@@ -44,11 +44,16 @@ pub const TOOL: Tool<Ledger> = Tool {
             |ledger, payer| Ok(ledger.usage(payer)),
         ),
         Question::new("audit", "", "where all tokens are, and if they add up", audit),
-        Question::new("settled", "names", "a line for each of these finished jobs, to keep elsewhere", settled),
+        Question::new(
+            "settled",
+            "",
+            "where this ledger stands, and a line for each finished job, or only for those named; keep them elsewhere",
+            settled,
+        ),
         Question::new(
             "handover",
             "reference",
-            "fails with those of these kept `settled` lines that are twice, missing, unsettled or different here",
+            "fails with those of these kept `settled` lines that are omitted, twice, missing, unsettled or different here, or if they are of a short or other ledger",
             handover,
         ),
     ],
@@ -151,23 +156,46 @@ fn receipt(id: &str, claim: &Claim) -> Option<String> {
     let is_paid = matches!(claim.phase, Phase::Paid | Phase::Given);
     let fee = if is_paid { fee(claim.amount) } else { 0 };
     let paid = if is_paid { claim.amount - fee } else { 0 };
-    let Claim { payer, by, amount, since, judged_by, proof, .. } = claim;
+    let Claim { payer, by, amount, offered, since, judged_by, proof, .. } = claim;
     let (phase, content) = (claim.phase_name(), claim.content.map_or(String::new(), |at| at.to_string()));
     claim.phase.is_over().then(|| {
         format!(
-            "{id} payer={payer} maker={by} phase={phase} day={since} amount={amount} paid={paid} fee={fee} judge={judged_by} proof={proof} content={content}"
+            "{id} payer={payer} maker={by} phase={phase} offered={offered} day={since} amount={amount} paid={paid} fee={fee} judge={judged_by} proof={proof} content={content}"
         )
     })
 }
 
 fn settled(ledger: &Ledger, ids: &str) -> Result<Value, String> {
-    let line = |id| receipt(id, &ledger.inspect(id)?.0).ok_or(format!("{id} is not settled"));
-    Ok(ids.split_whitespace().map(line).collect::<Result<Vec<_>, _>>()?.join("\n").into())
+    let (bytes, hash) = ledger.prefix(u64::MAX)?;
+    let mut lines = vec![format!("ledger={hash} bytes={bytes}")];
+    if ids.is_empty() {
+        lines[0] += &format!(" finished={}", ledger.finished().count());
+        lines.extend(ledger.finished().filter_map(|(id, claim)| receipt(&id, &claim)));
+    }
+    for id in ids.split_whitespace() {
+        lines.push(receipt(id, &ledger.inspect(id)?.0).ok_or(format!("{id} is not settled"))?);
+    }
+    Ok(lines.join("\n").into())
 }
 
 fn handover(ledger: &Ledger, kept: &str) -> Result<Value, String> {
+    let mut lines = kept.lines().map(str::trim).filter(|line| !line.is_empty());
+    let head: Vec<_> = lines.next().unwrap_or_default().split(['=', ' ']).collect();
+    let (hash, bytes, finished) = match head[..] {
+        ["ledger", hash, "bytes", bytes] => (hash, bytes, "0"),
+        ["ledger", hash, "bytes", bytes, "finished", finished] => (hash, bytes, finished),
+        _ => return Err("unverifiable: no `ledger=` line from `settled`".into()),
+    };
+    let number = |word: &str| word.parse::<u64>().map_err(|_| format!("unverifiable: {word}"));
+    let (bytes, finished) = (number(bytes)?, number(finished)?);
+    let mut wrong = Vec::new();
+    match ledger.prefix(bytes)? {
+        (at, _) if at < bytes => wrong.push(format!("short ledger bytes={at}")),
+        (_, now) if now != hash => wrong.push(format!("other ledger={now}")),
+        _ => {}
+    }
     let mut seen = std::collections::HashSet::new();
-    let wrong = kept.lines().map(str::trim).filter(|line| !line.is_empty()).filter_map(|line| {
+    wrong.extend(lines.filter_map(|line| {
         let id = line.split(' ').next()?;
         if !seen.insert(id) {
             return Some(format!("twice {id}"));
@@ -176,9 +204,10 @@ fn handover(ledger: &Ledger, kept: &str) -> Result<Value, String> {
         let Some(now) = receipt(id, &claim) else { return Some(format!("unsettled {id}")) };
         let differs = || now.split(' ').filter(|word| !line.split(' ').any(|kept| kept == *word));
         (now != line).then(|| differs().fold(format!("different {id}"), |all, word| all + " " + word))
-    });
-    let wrong = wrong.collect::<Vec<_>>().join("\n");
-    if wrong.is_empty() { Ok("".into()) } else { Err(wrong) }
+    }));
+    let left = ledger.finished().take(finished as usize).filter(|(id, _)| !seen.contains(id.as_str()));
+    wrong.extend(left.map(|(id, _)| format!("omitted {id}")));
+    if wrong.is_empty() { Ok("".into()) } else { Err(wrong.join("\n")) }
 }
 
 fn silence(claim: &Claim) -> String {

@@ -2806,26 +2806,73 @@ fn similar_names_keep_priority_unicode_boundaries_and_live_balances() {
 
 #[test]
 fn a_handover_is_checked_against_lines_kept_elsewhere() {
-    let proof = format!("sha256-{}", sha(b"x"));
-    let text = format!(
-        "deposit ann 500\ndeposit bob 500\noffer a ann 20 {proof}\nprove a bob 78\noffer b ann 21\nclaim b bob\ndispute b dan\nclear b carl\npay ann bob 40 rent\noffer c ann 10\nclaim c bob\noffer d ann 10\ncancel d ann"
-    );
-    let kept = {
-        let ledger = run(&format!("{text}{}", "\nday".repeat(WINDOW as usize)));
-        ask(&ledger, "settled", "a b c d rent").as_str().unwrap().to_owned()
+    let folder = std::env::temp_dir().join(format!("deals-handover-{}", std::process::id()));
+    std::fs::create_dir(&folder).unwrap();
+    let made = std::cell::Cell::new(0);
+    let open = |text: &str| {
+        let file = folder.join(format!("{}.deals", made.replace(made.get() + 1)));
+        std::fs::write(&file, text).unwrap();
+        Store::<Ledger>::with_keys(file.to_str().unwrap(), folder.join("keys"))
     };
-    assert!(kept.lines().nth(1).unwrap().contains("maker=bob phase=paid day=7 amount=21 paid=19 fee=2 judge=carl"));
-    assert!(kept.contains("phase=given day=0 amount=40 paid=38 fee=2") && kept.contains(&proof));
-    let ledger = run(&format!("{text}{}\noffer later ann 5", "\nday".repeat(WINDOW as usize)));
-    let answer = |name| TOOL.questions.iter().find(|question| question.name == name).unwrap().answer;
-    let check = |ledger: &Ledger, kept: &str| answer("handover")(ledger, kept).err().unwrap_or_default();
-    assert_eq!(check(&ledger, &kept), "");
-    assert_eq!(check(&run(&text), &kept), "unsettled b\nunsettled c");
-    let first = kept.lines().next().unwrap();
-    assert_eq!(check(&ledger, &format!("{kept}\n{first}")), "twice a");
-    assert_eq!(check(&ledger, &kept.replace("rent ", "other ")), "missing other");
-    let wrong = kept.replacen("maker=bob", "maker=eve", 1).replace("paid=38", "paid=40");
-    assert_eq!(check(&ledger, &wrong), "different a maker=bob\ndifferent rent paid=38");
-    assert_eq!(check(&ledger, &format!("{first} more")), "different a");
-    assert_eq!(answer("settled")(&ledger, "a later").unwrap_err(), "later is not settled");
+    let judge = hex(b"has x");
+    let proof = format!("check-{}", sha(b"has x"));
+    let text = format!(
+        "judge carl\ndeposit dan 100\ndeposit ann 500\ndeposit bob 500\ncheck {judge}\noffer a ann 20 {proof}\nprove a bob 78\noffer b ann 21\nclaim b bob\ndispute b dan\nclear b carl\npay ann bob 40 rent\noffer c ann 10\nclaim c bob\noffer d ann 10\ncancel d ann\n"
+    );
+    let days = "day\n".repeat(WINDOW as usize);
+    let mut before = open(&format!("{text}{days}"));
+    let kept = TOOL.ask(&mut before, "settled", "").unwrap();
+    let some = TOOL.ask(&mut before, "settled", "a rent").unwrap();
+    assert!(kept.contains("maker=bob phase=paid offered=0 day=7 amount=21 paid=19 fee=2 judge=carl"), "{kept}");
+    assert!(kept.contains("phase=given offered=0 day=0 amount=40 paid=38 fee=2") && kept.contains(&proof));
+    assert_eq!((kept.lines().count(), some.lines().count()), (6, 3));
+    let check = |store: &mut Store<Ledger>, kept: &str| TOOL.ask(store, "handover", kept).err().unwrap_or_default();
+    let mut later = open(&format!("{text}{days}offer later ann 5\noffer e ann 5\ncancel e ann\n"));
+    for kept in [&kept, &some] {
+        assert_eq!(check(&mut later, kept), "", "what came later is no omission");
+    }
+    let line = |id: &str| kept.lines().find(|line| line.starts_with(&format!("{id} "))).unwrap();
+    let mut wrong = |from: &str, to: &str| {
+        assert!(kept.contains(from), "{from}");
+        check(&mut later, &kept.replacen(from, to, 1))
+    };
+    assert_eq!(wrong(line("b"), ""), "omitted b");
+    assert_eq!(wrong(line("b"), line("a")), "twice a\nomitted b");
+    assert_eq!(wrong("rent ", "other "), "missing other\nomitted rent");
+    assert_eq!(wrong("maker=bob", "maker=eve"), "different a maker=bob");
+    for (id, field) in [
+        ("a", format!("proof={proof}")),
+        ("a", "content=".to_owned() + line("a").rsplit('=').next().unwrap()),
+        ("b", "judge=carl".into()),
+        ("b", "amount=21".into()),
+        ("b", "paid=19".into()),
+        ("b", "fee=2".into()),
+        ("b", "payer=ann".into()),
+        ("b", "offered=0".into()),
+        ("b", "day=7".into()),
+        ("d", "phase=cancelled".into()),
+    ] {
+        let changed = line(id).replace(&field, &format!("{field}0"));
+        assert_eq!(wrong(line(id), &changed), format!("different {id} {field}"));
+    }
+    for (kept, why) in [("", "handover needs a reference"), (line("a"), "unverifiable"), ("ledger=0 bytes=x", "x")] {
+        assert!(check(&mut later, kept).contains(why), "{kept}");
+    }
+    let early = check(&mut open(&text), &kept);
+    assert_eq!(early, format!("short ledger bytes={}\nunsettled b\nunsettled c", text.len()));
+    let twin = text.replacen("deposit dan 100", "deposit dan 101", 1);
+    let other = check(&mut open(&format!("{twin}{days}")), &kept);
+    assert!(other.starts_with("other ledger=") && !other.contains('\n'), "same names and terms, other deal: {other}");
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn checking_a_handover_changes_nothing() {
+    let mut ledger = run("deposit ann 100\noffer a ann 9 bob\ncancel a ann\noffer b ann 9");
+    let before = saved(&mut ledger);
+    let kept = ask(&ledger, "settled", "");
+    ask(&ledger, "handover", kept.as_str().unwrap());
+    let handover = TOOL.questions.iter().find(|question| question.name == "handover").unwrap().answer;
+    assert!(handover(&ledger, "ledger=0 bytes=0 finished=1\nb").is_err());
+    assert!(before == saved(&mut ledger));
 }
