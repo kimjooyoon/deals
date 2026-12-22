@@ -6,6 +6,7 @@ use lines::{Log, Map, Name, Part, Prior, Signer, Text, Whole, name};
 use serde::{Deserialize, Serialize};
 
 use crate::check;
+use crate::pool::{DemandGroup, Pool};
 use crate::rules::{BOND_MULTIPLE, FEE_PERCENT, JUDGE_WINDOW, WINDOW};
 
 pub struct ExactMatch {
@@ -2194,6 +2195,7 @@ pub struct Ledger {
     demand_changes: VecDeque<DemandRun>,
     demand_ids: VecDeque<Name>,
     demand_marker: std::sync::Mutex<Option<DemandMarker>>,
+    demand_pool: std::sync::Mutex<(bool, Option<Box<Pool>>)>,
     exact_marker: std::sync::Mutex<Option<ExactMarker>>,
     exact_changes: VecDeque<ExactChange>,
     skipped: std::sync::Mutex<Option<Box<Skipped>>>,
@@ -2644,7 +2646,36 @@ impl Ledger {
         Some((current.1.checked_sub(previous.1)?, runs))
     }
 
+    /// The offers and groups that `who` can take, from one count kept for all makers.
+    /// None if `who` is the first to ask and can take few of the open orders.
+    pub fn demand_groups(
+        &self,
+        who: &str,
+        assigned_only: bool,
+        mut visited: impl FnMut(),
+    ) -> Option<(usize, Vec<(Name, DemandGroup)>)> {
+        let mut slot = self.demand_pool.lock().unwrap();
+        let (asked, pool) = &mut *slot;
+        if pool.is_none() {
+            if !std::mem::replace(asked, true) && !self.dense_market(who, true, true) {
+                return None;
+            }
+            let all = pool.insert(Box::default());
+            for c in self.open.values().filter(|c| c.phase == Phase::Offered && !c.proof.is_empty()) {
+                visited();
+                all.change(c.by, c.proof, c.payer, c.reward, true);
+            }
+        }
+        Some(pool.as_ref()?.groups(who, assigned_only))
+    }
+
     fn demand_changed(&mut self, id: &Name, claim: &Claim, added: bool) {
+        if let Some(pool) = &mut self.demand_pool.get_mut().unwrap().1
+            && !claim.proof.is_empty()
+        {
+            let proof = self.open.lookup(&claim.proof).unwrap_or(&claim.proof);
+            pool.change(&claim.by, proof, &claim.payer, claim.reward, added);
+        }
         let slot = self.demand_marker.get_mut().unwrap();
         let Some(current) = slot else { return };
         let who = current.0.as_ref();
@@ -4395,6 +4426,7 @@ impl lines::Document for Ledger {
         self.audited.take();
         if change.expires_rewards {
             *self.demand_marker.get_mut().unwrap() = None;
+            self.demand_pool.get_mut().unwrap().1 = None;
         }
         let already_removed = change.day
             && ended.len() >= 1024

@@ -1,6 +1,7 @@
 mod ask;
 mod check;
 mod ledger;
+mod pool;
 mod rule;
 #[rustfmt::skip]
 mod rules;
@@ -23,6 +24,7 @@ pub use ledger::{
     Ledger, PaidSources, Phase, PhaseDelta, PhaseIdDelta, PhaseIds, PhaseMarker, Place, Purse, bond, fee, is_proof,
     least,
 };
+pub use pool::DemandGroup;
 pub use rule::RULES;
 
 pub fn rules_accept_dot(rules: &str) -> Result<bool, String> {
