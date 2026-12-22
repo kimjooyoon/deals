@@ -1,3 +1,49 @@
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+struct Counting;
+
+#[global_allocator]
+static COUNTING: Counting = Counting;
+
+thread_local! { static HEAP: Cell<[i64; 3]> = const { Cell::new([0; 3]) }; }
+
+fn count(bytes: i64, live: i64, calls: i64) {
+    _ = HEAP.try_with(|heap| {
+        let [held, blocks, all] = heap.get();
+        heap.set([held + bytes, blocks + live, all + calls]);
+    });
+}
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count(layout.size() as i64, 1, 1);
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        count(layout.size() as i64, 1, 1);
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+        count(-(layout.size() as i64), -1, 0);
+        unsafe { System.dealloc(at, layout) }
+    }
+
+    unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        count(size as i64 - layout.size() as i64, 0, 1);
+        unsafe { System.realloc(at, layout, size) }
+    }
+}
+
+pub fn heap<T>(work: impl FnOnce() -> T) -> (T, [i64; 3]) {
+    let before = HEAP.get();
+    let made = work();
+    let after = HEAP.get();
+    (made, std::array::from_fn(|i| after[i] - before[i]))
+}
+
 pub fn peak() -> f64 {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
     let usage = unsafe {

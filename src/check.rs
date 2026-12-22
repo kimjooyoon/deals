@@ -1,7 +1,7 @@
 use std::fmt::Display;
 
 use sha2::{Digest, Sha256};
-use wasmi::{Config, Engine, Func, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
+use wasmi::{Config, Engine, Func, Linker, Module, Store, StoreLimits, StoreLimitsBuilder, TypedFunc};
 
 use crate::rule;
 use crate::rules::{CHECK_PAGES, CHECK_STEPS, PROOF_BYTES};
@@ -64,33 +64,60 @@ fn wrong(error: impl Display) -> String {
     format!("the check fails: {error}")
 }
 
-fn run(program: &[u8], content: Option<&[u8]>) -> Result<bool, String> {
+pub(crate) fn engine() -> Engine {
     let mut config = Config::default();
     config.consume_fuel(true).floats(false);
-    let engine = Engine::new(&config);
-    let module = Module::new(&engine, program).map_err(wrong)?;
+    Engine::new(&config)
+}
+
+pub(crate) fn compile(engine: &Engine, program: &[u8]) -> Result<Module, String> {
+    Module::new(engine, program).map_err(wrong)
+}
+
+pub(crate) fn store(engine: &Engine) -> Result<Store<StoreLimits>, String> {
     let limits = StoreLimitsBuilder::new().memory_size(CHECK_PAGES as usize * PAGE).table_elements(1000).build();
-    let mut store = Store::<StoreLimits>::new(&engine, limits);
+    let mut store = Store::<StoreLimits>::new(engine, limits);
     store.limiter(|limits| limits);
     store.set_fuel(CHECK_STEPS).map_err(wrong)?;
-    let mut linker = Linker::new(&engine);
+    Ok(store)
+}
+
+type Loaded = (TypedFunc<(i32, i32), i32>, (i32, i32));
+
+pub(crate) fn load(
+    store: &mut Store<StoreLimits>,
+    module: &Module,
+    content: Option<&[u8]>,
+) -> Result<Option<Loaded>, String> {
+    let mut linker = Linker::new(store.engine());
     if module.imports().next().is_some() {
         let run = match content {
             Some(content) => {
-                let code = Module::new(&engine, content).map_err(|e| format!("the content isn't code: {e}"))?;
-                let code = Linker::new(&engine).instantiate_and_start(&mut store, &code).map_err(wrong)?;
-                code.get_func(&store, "run").ok_or("the content has no function run")?
+                let code = Module::new(store.engine(), content).map_err(|e| format!("the content isn't code: {e}"))?;
+                let code = Linker::new(store.engine()).instantiate_and_start(&mut *store, &code).map_err(wrong)?;
+                code.get_func(&*store, "run").ok_or("the content has no function run")?
             }
-            None => Func::wrap(&mut store, |_: i64| 0i64),
+            None => Func::wrap(&mut *store, |_: i64| 0i64),
         };
         linker.define("content", "run", run).map_err(wrong)?;
     }
-    let instance = linker.instantiate_and_start(&mut store, &module).map_err(wrong)?;
-    let memory = instance.get_memory(&store, "memory").ok_or("the check has no memory")?;
-    let check = instance.get_typed_func::<(i32, i32), i32>(&store, "check").map_err(wrong)?;
-    let Some(content) = content else { return Ok(false) };
-    let start = memory.data_size(&store);
-    memory.grow(&mut store, content.len().div_ceil(PAGE) as u64).map_err(wrong)?;
-    memory.write(&mut store, start, content).map_err(wrong)?;
-    Ok(check.call(&mut store, (start as i32, content.len() as i32)).map_err(wrong)? == 1)
+    let instance = linker.instantiate_and_start(&mut *store, module).map_err(wrong)?;
+    let memory = instance.get_memory(&*store, "memory").ok_or("the check has no memory")?;
+    let check = instance.get_typed_func::<(i32, i32), i32>(&*store, "check").map_err(wrong)?;
+    let Some(content) = content else { return Ok(None) };
+    let start = memory.data_size(&*store);
+    memory.grow(&mut *store, content.len().div_ceil(PAGE) as u64).map_err(wrong)?;
+    memory.write(&mut *store, start, content).map_err(wrong)?;
+    Ok(Some((check, (start as i32, content.len() as i32))))
+}
+
+pub(crate) fn judge(store: &mut Store<StoreLimits>, module: &Module, content: Option<&[u8]>) -> Result<bool, String> {
+    let Some((check, content)) = load(store, module, content)? else { return Ok(false) };
+    Ok(check.call(store, content).map_err(wrong)? == 1)
+}
+
+fn run(program: &[u8], content: Option<&[u8]>) -> Result<bool, String> {
+    let engine = engine();
+    let module = compile(&engine, program)?;
+    judge(&mut store(&engine)?, &module, content)
 }

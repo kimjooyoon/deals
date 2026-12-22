@@ -39,11 +39,11 @@ fn ask(ledger: &Ledger, name: &str, argument: &str) -> Value {
     (TOOL.questions.iter().find(|question| question.name == name).unwrap().answer)(ledger, argument).unwrap()
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn sha(content: &[u8]) -> String {
+pub(crate) fn sha(content: &[u8]) -> String {
     use sha2::Digest;
     hex(&sha2::Sha256::digest(content))
 }
@@ -671,7 +671,7 @@ fn a_program_can_do_nothing_but_judge() {
     ));
 }
 
-const ROOT: &str = r#"(import "content" "run" (func $run (param i64) (result i64)))
+pub(crate) const ROOT: &str = r#"(import "content" "run" (func $run (param i64) (result i64)))
     (memory (export "memory") 1)
     (func (export "check") (param $at i32) (param $length i32) (result i32)
         (local $i i32) (local $x i64) (local $root i64)
@@ -695,7 +695,7 @@ const ROOT: &str = r#"(import "content" "run" (func $run (param i64) (result i64
             (br_if $try (local.get $i)))
         (i32.const 1))"#;
 
-const RIGHT: &str = r#"(func (export "run") (param $x i64) (result i64) (local $bit i64) (local $root i64)
+pub(crate) const RIGHT: &str = r#"(func (export "run") (param $x i64) (result i64) (local $bit i64) (local $root i64)
     (local.set $bit (i64.const 524288))
     (loop $next
         (local.set $root (i64.add (local.get $root) (local.get $bit)))
@@ -1291,7 +1291,7 @@ fn a_failed_archive_never_commits_part_of_an_event() {
     std::fs::remove_dir_all(folder).unwrap();
 }
 
-fn saved(ledger: &mut Ledger) -> (Vec<u64>, Vec<u8>) {
+pub(crate) fn saved(ledger: &mut Ledger) -> (Vec<u64>, Vec<u8>) {
     let name = format!("deals-saved-{}-{:?}", std::process::id(), std::thread::current().id());
     let path = std::env::temp_dir().join(name);
     let mut file = std::fs::File::options().read(true).write(true).create_new(true).open(&path).unwrap();

@@ -7,6 +7,8 @@ mod rules;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod verdicts;
+#[cfg(test)]
 mod weigh;
 
 pub use ask::{TOOL, todo};
