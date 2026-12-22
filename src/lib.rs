@@ -13,8 +13,9 @@ pub type Claim = ledger::Claim<lines::Name>;
 pub type ClaimView<'a> = ledger::Claim<&'a str>;
 
 pub use ledger::{
-    Activity, ClaimMarker, DemandChange, DemandMarker, EVENTS, ExactChange, ExactMarker, ExactMatch, Ledger,
-    PaidSources, Phase, PhaseDelta, PhaseIdDelta, PhaseIds, PhaseMarker, Place, Purse, bond, fee, is_proof, least,
+    Activity, ClaimMarker, DemandChange, DemandMarker, EVENTS, ExactChange, ExactMarker, ExactMatch, ExactMatches,
+    Ledger, PaidSources, Phase, PhaseDelta, PhaseIdDelta, PhaseIds, PhaseMarker, Place, Purse, bond, fee, is_proof,
+    least,
 };
 pub use rule::RULES;
 

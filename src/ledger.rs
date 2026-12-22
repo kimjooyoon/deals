@@ -16,6 +16,34 @@ pub struct ExactMatch {
     pub scanned: usize,
 }
 
+type RankedMatch = (std::cmp::Reverse<u64>, (usize, Name, Name, u64));
+
+pub struct ExactMatches(std::vec::IntoIter<RankedMatch>);
+
+impl ExactMatches {
+    pub fn prices(&self) -> impl ExactSizeIterator<Item = (u64, usize)> + '_ {
+        self.0
+            .as_slice()
+            .iter()
+            .map(|(std::cmp::Reverse(earned), (_, source, id, _))| (*earned, source.len() + id.len()))
+    }
+}
+
+impl Iterator for ExactMatches {
+    type Item = ExactMatch;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (std::cmp::Reverse(earned), (scanned, source, id, amount)) = self.0.next()?;
+        Some(ExactMatch { source, id, earned, amount, scanned })
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl ExactSizeIterator for ExactMatches {}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Purse {
     pub free: u64,
@@ -2860,27 +2888,13 @@ impl Ledger {
         self.select_reuse(who, cost, limit, true)
     }
 
-    pub fn exact_matches(
-        &self,
-        who: &str,
-        cost: u64,
-        limit: usize,
-    ) -> (usize, impl ExactSizeIterator<Item = ExactMatch> + use<>) {
+    pub fn exact_matches(&self, who: &str, cost: u64, limit: usize) -> (usize, ExactMatches) {
         let (scanned, best) = self
             .select_values(who, cost, limit, true, usize::MAX, |index, source, id, claim| {
                 (index, source.clone(), Name::from(id), claim.amount)
             })
             .expect("unbounded scan");
-        (
-            scanned,
-            best.into_iter().map(|(std::cmp::Reverse(earned), (scanned, source, id, amount))| ExactMatch {
-                source,
-                id,
-                earned,
-                amount,
-                scanned,
-            }),
-        )
+        (scanned, ExactMatches(best.into_iter()))
     }
 
     fn select_reuse(
@@ -5745,11 +5759,15 @@ fn ranked_proofs_match_a_full_sort_before_and_after_displacements() {
             let (scanned, orders) = ledger.ranked_exact("m", cost, limit);
             assert_eq!(orders.len(), expected.len());
             assert_eq!(orders.collect::<Vec<_>>(), expected, "cost={cost} limit={limit}");
-            let (visited, matches) = ledger.exact_matches("m", cost, limit);
+            let (visited, mut matches) = ledger.exact_matches("m", cost, limit);
             assert_eq!(visited, scanned);
             let views: Vec<_> = ledger.proof_views("m", "").collect();
             assert_eq!(matches.len(), expected.len());
-            for (hit, row) in matches.zip(expected) {
+            for row in expected {
+                let price = matches.prices().next().unwrap();
+                let hit = matches.next().unwrap();
+                assert_eq!(price, (hit.earned, hit.source.len() + hit.id.len()));
+                assert_eq!(matches.prices().len(), matches.len());
                 let (_, id, claim) = &views[hit.scanned - 1];
                 assert!(hit.scanned <= scanned);
                 assert_eq!(hit.id, *id);
