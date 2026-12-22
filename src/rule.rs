@@ -47,7 +47,8 @@ fn holds(rule: &str, content: &str) -> Result<bool, String> {
     let rest = rest.trim();
     let count = |count: usize| {
         let (how, number) = rest.split_at(rest.find(|c| !"<>=".contains(c)).ok_or_else(wrong)?);
-        let number: usize = number.trim().parse().map_err(|_| wrong())?;
+        let number: u64 = number.trim().parse().map_err(|_| wrong())?;
+        let count = count as u64;
         match how {
             ">=" => Ok(count >= number),
             "<=" => Ok(count <= number),

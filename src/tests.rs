@@ -974,6 +974,38 @@ fn rules_in_words_judge_text() {
             Err(error) => assert!(error.contains("isn't a rule") && !is_right, "{rules}: {error}"),
         }
     }
+    let content = "비\r\nRain";
+    for kind in ["bytes", "words", "lines", "each bytes", "each words", "each lines"] {
+        for n in ["4096", "4294967295", "4294967296", "0004294967296", "18446744073709551615"] {
+            for op in ["<=", ">=", "="] {
+                let rule = format!("{kind} {op} {n}");
+                assert_eq!(crate::rule::check(&rule), Ok(()), "{rule}");
+                assert_eq!(crate::rule::accept(&rule, content), Ok(op == "<="), "{rule}");
+            }
+        }
+        for invalid in ["<= 18446744073709551616", ">= -1", "== 9"] {
+            let rule = format!("{kind} {invalid}");
+            assert!(crate::rule::check(&rule).is_err(), "{rule}");
+            assert!(crate::rule::accept(&rule, content).is_err(), "{rule}");
+        }
+    }
+    let rule = "bytes <= 4294967296";
+    let mut replay = ledger();
+    for event in [
+        add(rule),
+        "deposit ann 100".into(),
+        format!("offer o ann 10 check-{}", sha(rule.as_bytes())),
+        format!("prove o bob {}", hex(content.as_bytes())),
+    ] {
+        replay.add(0, &event).unwrap();
+        replay.settle();
+    }
+    assert_eq!(has(&replay, "ann"), (0, 90));
+    assert_eq!(has(&replay, "bob"), (0, 9));
+    let audit = ask(&replay, "audit", "");
+    assert_eq!(audit["issued"], 100);
+    assert_eq!(audit["places"]["fees"], 1);
+    assert_eq!(audit["adds_up"], true);
     for wrong in [
         "",
         ";",
