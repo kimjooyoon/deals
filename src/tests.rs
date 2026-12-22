@@ -1257,9 +1257,12 @@ fn a_failed_archive_never_commits_part_of_an_event() {
         };
         let before = replay(&text);
         let after = replay(&format!("{text}{event}\n"));
-        for at in [1, ends / 2 + 1, ends] {
+        for at in 1..=ends {
             std::fs::write(&file, &text).unwrap();
             let mut store = open();
+            same(store.read().unwrap(), &before);
+            FAIL_ARCHIVE.set(at);
+            assert!(store.add(&format!("deposit ann 1\n{event}\nday")).unwrap_err().ends_with("; nothing was added"));
             same(store.read().unwrap(), &before);
             FAIL_ARCHIVE.set(at);
             assert!(store.add(event).unwrap_err().contains("injected archive error"));
@@ -1279,6 +1282,110 @@ fn a_failed_archive_never_commits_part_of_an_event() {
         }
     }
     std::fs::remove_dir_all(folder).unwrap();
+}
+
+fn saved(ledger: &mut Ledger) -> (Vec<u64>, Vec<u8>) {
+    let name = format!("deals-saved-{}-{:?}", std::process::id(), std::thread::current().id());
+    let path = std::env::temp_dir().join(name);
+    let mut file = std::fs::File::options().read(true).write(true).create_new(true).open(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    ledger.settle();
+    let mut at = 0;
+    let ends = ledger.parts().into_iter().map(|part| {
+        at = part.save(&file, at, false).unwrap();
+        at
+    });
+    let (ends, mut bytes) = (ends.collect(), Vec::new());
+    std::io::Read::read_to_end(&mut file, &mut bytes).unwrap();
+    (ends, bytes)
+}
+
+fn fail_everywhere(ledger: &mut Ledger, line: &str, step: usize, look: bool) -> u64 {
+    use crate::ledger::FAIL_ARCHIVE;
+    let before = look.then(|| saved(ledger));
+    for failures in 0.. {
+        FAIL_ARCHIVE.set(1 + failures * step);
+        let result = ledger.add(0, line);
+        if FAIL_ARCHIVE.replace(0) != 0 {
+            result.unwrap();
+            return failures as u64;
+        }
+        assert_eq!(result.unwrap_err(), "injected archive error");
+        assert!(before.as_ref().is_none_or(|before| *before == saved(ledger)), "{line} {failures}");
+    }
+    unreachable!()
+}
+
+#[test]
+fn a_batch_that_fails_anywhere_leaves_the_saved_bytes_and_can_be_retried() {
+    for (n, event, short, step) in
+        [(6, "day", 0, 1), (6, "season", 6, 1), (6, "season", 3, 1), (1100, "day", 0, 73), (1100, "season", 1100, 73)]
+    {
+        let text = settlement_input(n, event, short);
+        let (mut tried, mut plain) = (run(&text), run(&text));
+        let ends = if event == "day" { n } else { short };
+        assert_eq!(fail_everywhere(&mut tried, event, step, true), ends.div_ceil(step) as u64);
+        saved(&mut plain);
+        plain.add(0, event).unwrap();
+        assert!(saved(&mut tried) == saved(&mut plain), "{event} {n}");
+    }
+}
+
+#[test]
+fn no_order_of_events_lets_a_failed_batch_leave_a_trace() {
+    let [days, seasons, several] = rounds(100, |round, dice| {
+        let [mut days, mut seasons, mut several] = [0; 3];
+        let (mut tried, mut plain) = (ledger(), ledger());
+        let look = round.is_multiple_of(2);
+        for step in 0..150 {
+            let (a, b, c) = (dice.roll(4), dice.roll(4), step - dice.roll(12).min(step));
+            let line = match (step, dice.roll(18)) {
+                (0 | 1, _) => format!("judge u{}", step + 3),
+                (2..6, _) => format!("deposit u{} 5000", step - 2),
+                (_, 0) => format!("grant u{a} {}", 1 + dice.roll(90)),
+                (_, 1..6) => format!("offer c{step} u{a} {}", 1 + dice.roll(40)),
+                (_, 6..12) => format!("claim c{c} u{b}"),
+                (_, 12) => format!("dispute c{c} u{a}"),
+                (_, 13) => format!("refute c{c} u{}", 3 + a % 2),
+                (_, 14) => format!("clear c{c} u{}", 3 + a % 2),
+                (_, 15) => "season".into(),
+                _ => "day".into(),
+            };
+            if line == "day" || line == "season" {
+                let failures = fail_everywhere(&mut tried, &line, 1, look);
+                *if line == "day" { &mut days } else { &mut seasons } += failures;
+                several += u64::from(failures > 1);
+                if look {
+                    saved(&mut plain);
+                }
+                plain.add(0, &line).unwrap();
+                assert!(saved(&mut tried) == saved(&mut plain), "{step} {line}");
+            } else {
+                assert_eq!(tried.add(0, &line), plain.add(0, &line), "{line}");
+            }
+        }
+        [days, seasons, several]
+    });
+    assert!(days > 200 && seasons > 50 && several > 50, "{days} {seasons} {several}");
+}
+
+#[test]
+#[ignore = "a measurement"]
+fn settling() {
+    for (event, short) in [("day", 0), ("season", 10_000)] {
+        let text = settlement_input(10_000, event, short);
+        let mut times: Vec<_> = (0..9)
+            .map(|_| {
+                let mut ledger = run(&text);
+                let start = std::time::Instant::now();
+                add(&mut ledger, event).unwrap();
+                (start.elapsed().as_micros(), saved(&mut ledger).1.len())
+            })
+            .collect();
+        times.sort_unstable();
+        println!("measured settle.{event} {} us", times[4].0);
+        println!("measured settle.{event}.saved {} bytes", times[4].1);
+    }
 }
 
 #[test]
