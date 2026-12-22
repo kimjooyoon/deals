@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use lines::Name;
 
+use crate::ClaimView;
 use crate::ledger::Purse;
 
 /// The offers of one check as one maker can take them. `most` may stay above the dearest one.
@@ -20,12 +21,30 @@ pub struct DemandGroup {
     pub assigned_earned: u64,
 }
 
+/// Some orders of one payer.
 #[derive(Clone, Copy, Default)]
 struct Part {
     orders: usize,
+    most: u64,
     gross: u64,
     fee: u64,
     earned: u64,
+}
+
+impl Part {
+    fn of(reward: Purse) -> Self {
+        let (fee, payout) = reward.split_fee();
+        let gross = reward.sum();
+        Self { orders: 1, most: gross, gross, fee: fee.sum(), earned: payout.earned }
+    }
+
+    fn add(&mut self, n: Self) {
+        self.orders += n.orders;
+        self.most = self.most.max(n.most);
+        self.gross += n.gross;
+        self.fee += n.fee;
+        self.earned += n.earned;
+    }
 }
 
 #[derive(Default)]
@@ -35,38 +54,43 @@ struct Group {
 }
 
 impl Group {
-    fn change(&mut self, payer: &str, reward: Purse, added: bool) {
-        let (fee, payout) = reward.split_fee();
+    fn add(&mut self, payer: &str, n: Part) {
+        let total = &mut self.total;
         if !self.payers.contains_key(payer) {
             self.payers.insert(payer.into(), Part::default());
-            self.total.name_bytes += payer.len();
+            total.name_bytes += payer.len();
+            total.accounts += 1;
         }
         let part = self.payers.get_mut(payer).unwrap();
-        let before = part.earned;
-        let edit = |old: &mut u64, n: u64| *old = if added { *old + n } else { *old - n };
-        let count = |old: &mut usize| *old = if added { *old + 1 } else { *old - 1 };
+        total.paying += usize::from(part.earned == 0 && n.earned > 0);
+        part.add(n);
+        total.orders += n.orders;
+        total.most = total.most.max(n.most);
+        total.gross += n.gross;
+        total.fee += n.fee;
+        total.earned += n.earned;
+        total.largest = total.largest.max(part.earned);
+    }
+
+    fn remove(&mut self, payer: &str, n: Part) {
         let total = &mut self.total;
-        count(&mut part.orders);
-        count(&mut total.orders);
-        for (own, all, n) in [
-            (&mut part.gross, &mut total.gross, reward.sum()),
-            (&mut part.fee, &mut total.fee, fee.sum()),
-            (&mut part.earned, &mut total.earned, payout.earned),
-        ] {
-            edit(own, n);
-            edit(all, n);
-        }
-        let after = *part;
-        total.paying = total.paying + usize::from(after.earned > 0) - usize::from(before > 0);
-        if after.orders == 0 {
+        let part = self.payers.get_mut(payer).unwrap();
+        let before = part.earned;
+        part.orders -= n.orders;
+        part.gross -= n.gross;
+        part.fee -= n.fee;
+        part.earned -= n.earned;
+        total.orders -= n.orders;
+        total.gross -= n.gross;
+        total.fee -= n.fee;
+        total.earned -= n.earned;
+        total.paying -= usize::from(before > 0 && part.earned == 0);
+        if part.orders == 0 {
             self.payers.remove(payer);
             total.name_bytes -= payer.len();
+            total.accounts -= 1;
         }
-        total.accounts = self.payers.len();
-        if added {
-            total.most = total.most.max(reward.sum());
-            total.largest = total.largest.max(after.earned);
-        } else if before == total.largest && after.earned < before {
+        if before == total.largest && n.earned > 0 {
             total.largest = self.payers.values().map(|p| p.earned).max().unwrap_or(0);
         }
     }
@@ -121,33 +145,96 @@ struct Side {
 
 /// Every offer with a proof, counted by the maker it is for ("" is anyone), check and payer.
 #[derive(Default)]
-pub(crate) struct Pool(HashMap<Name, Side>);
+pub(crate) struct Pool {
+    makers: HashMap<Name, Side>,
+    payers: usize,
+}
+
+/// No maker can be answered with more payers in all groups, so far above that nothing is kept.
+const PAYERS: usize = if cfg!(test) { 3000 } else { 1 << 18 };
+const BLOCK: usize = 4096;
+
+/// One count for all makers, from the second question on or when the first maker can take many orders.
+#[derive(Default)]
+pub(crate) enum Shared {
+    #[default]
+    Unasked,
+    Asked,
+    Kept(Box<Pool>),
+    TooMany,
+}
 
 impl Pool {
-    pub(crate) fn change(&mut self, by: &str, proof: &str, payer: &str, reward: Purse, added: bool) {
-        if !self.0.contains_key(by) {
-            self.0.insert(by.into(), Side::default());
+    /// None if there are too many payers.
+    pub(crate) fn read<'a>(offers: impl Iterator<Item = ClaimView<'a>>) -> Option<Self> {
+        let mut pool = Self::default();
+        let mut parts = HashMap::with_capacity(2 * BLOCK);
+        let mut offers = offers.peekable();
+        while let Some(c) = offers.next() {
+            // Equal proofs of a ledger are mostly one text, which is quicker to compare by its place.
+            let key = (c.by, c.proof.as_ptr().addr(), c.payer);
+            parts.entry(key).or_insert((c.proof, Part::default())).1.add(Part::of(c.reward));
+            if parts.len() == BLOCK || offers.peek().is_none() {
+                for ((by, _, payer), (proof, part)) in parts.drain() {
+                    pool.add(by, proof, payer, part);
+                }
+                if pool.is_large() {
+                    return None;
+                }
+            }
         }
-        let side = self.0.get_mut(by).unwrap();
-        side.offers = if added { side.offers + 1 } else { side.offers - 1 };
+        Some(pool)
+    }
+
+    pub(crate) fn is_large(&self) -> bool {
+        self.payers > PAYERS
+    }
+
+    pub(crate) fn change(&mut self, by: &str, proof: &str, payer: &str, reward: Purse, added: bool) {
+        if added {
+            self.add(by, proof, payer, Part::of(reward))
+        } else {
+            self.remove(by, proof, payer, Part::of(reward))
+        }
+    }
+
+    fn add(&mut self, by: &str, proof: &str, payer: &str, part: Part) {
+        if !self.makers.contains_key(by) {
+            self.makers.insert(by.into(), Side::default());
+        }
+        let side = self.makers.get_mut(by).unwrap();
+        side.offers += part.orders;
         if proof.starts_with("check-") {
             if !side.groups.contains_key(proof) {
                 side.groups.insert(proof.into(), Group::default());
             }
             let group = side.groups.get_mut(proof).unwrap();
-            group.change(payer, reward, added);
+            self.payers -= group.total.accounts;
+            group.add(payer, part);
+            self.payers += group.total.accounts;
+        }
+    }
+
+    fn remove(&mut self, by: &str, proof: &str, payer: &str, part: Part) {
+        let side = self.makers.get_mut(by).unwrap();
+        side.offers -= part.orders;
+        if proof.starts_with("check-") {
+            let group = side.groups.get_mut(proof).unwrap();
+            self.payers -= group.total.accounts;
+            group.remove(payer, part);
+            self.payers += group.total.accounts;
             if group.total.orders == 0 {
                 side.groups.remove(proof);
             }
         }
         if side.offers == 0 {
-            self.0.remove(by);
+            self.makers.remove(by);
         }
     }
 
     pub(crate) fn groups(&self, who: &str, assigned_only: bool) -> (usize, Vec<(Name, DemandGroup)>) {
         let (nobody, nothing) = (Side::default(), Group::default());
-        let side = |by: &str| self.0.get(by).unwrap_or(&nobody);
+        let side = |by: &str| self.makers.get(by).unwrap_or(&nobody);
         let (public, own) = (side(""), side(who));
         let open = if assigned_only { &nobody } else { public };
         let shared =
@@ -162,7 +249,7 @@ impl Pool {
         let mut all = BTreeMap::<_, (i64, usize)>::new();
         let makers = ["", who];
         for by in &makers[usize::from(assigned_only)..] {
-            let group = self.0.get(*by).and_then(|side| side.groups.get(proof));
+            let group = self.makers.get(*by).and_then(|side| side.groups.get(proof));
             for (name, part) in group.iter().flat_map(|g| &g.payers).filter(|(name, _)| *name != who) {
                 let (earned, orders) = all.entry(name.clone()).or_default();
                 *earned += part.earned as i64;
@@ -325,5 +412,26 @@ mod tests {
         assert_eq!(visits, 0);
         agrees(&ledger, &mut visits);
         assert_eq!(visits, 1000);
+    }
+
+    #[test]
+    fn too_many_payers_are_neither_kept_nor_read_twice() {
+        let proof = format!("check-{}", check::hash(b"has x"));
+        for before in [2990, 9000] {
+            let mut ledger = Ledger::default();
+            ledger.add(0, "check 6861732078").unwrap();
+            let offer = |ledger: &mut Ledger, i: usize| {
+                ledger.add(0, &format!("deposit p{i} 10")).unwrap();
+                ledger.add(0, &format!("offer j{i} p{i} 10 {proof}")).unwrap();
+            };
+            (0..before).for_each(|i| offer(&mut ledger, i));
+            ledger.settle();
+            let mut visits = 0;
+            let kept = ledger.demand_groups("u0", false, || visits += 1).is_some();
+            assert_eq!((kept, visits < before), (before == 2990, before != 2990));
+            (before..before + 11).for_each(|i| offer(&mut ledger, i));
+            assert!(ledger.demand_groups("u0", false, || visits = 0).is_none());
+            assert!(visits > 0 && matches!(*ledger.demand_pool.lock().unwrap(), Shared::TooMany));
+        }
     }
 }

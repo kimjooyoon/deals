@@ -6,7 +6,7 @@ use lines::{Log, Map, Name, Part, Prior, Signer, Text, Whole, name};
 use serde::{Deserialize, Serialize};
 
 use crate::check;
-use crate::pool::{DemandGroup, Pool};
+use crate::pool::{DemandGroup, Pool, Shared};
 use crate::rules::{BOND_MULTIPLE, FEE_PERCENT, JUDGE_WINDOW, WINDOW};
 
 pub struct ExactMatch {
@@ -2195,7 +2195,7 @@ pub struct Ledger {
     demand_changes: VecDeque<DemandRun>,
     demand_ids: VecDeque<Name>,
     demand_marker: std::sync::Mutex<Option<DemandMarker>>,
-    demand_pool: std::sync::Mutex<(bool, Option<Box<Pool>>)>,
+    pub(crate) demand_pool: std::sync::Mutex<Shared>,
     exact_marker: std::sync::Mutex<Option<ExactMarker>>,
     exact_changes: VecDeque<ExactChange>,
     skipped: std::sync::Mutex<Option<Box<Skipped>>>,
@@ -2647,7 +2647,7 @@ impl Ledger {
     }
 
     /// The offers and groups that `who` can take, from one count kept for all makers.
-    /// None if `who` is the first to ask and can take few of the open orders.
+    /// None if `who` is the first to ask and can take few of the open orders, or there are too many payers.
     pub fn demand_groups(
         &self,
         who: &str,
@@ -2655,28 +2655,31 @@ impl Ledger {
         mut visited: impl FnMut(),
     ) -> Option<(usize, Vec<(Name, DemandGroup)>)> {
         let mut slot = self.demand_pool.lock().unwrap();
-        let (asked, pool) = &mut *slot;
-        if pool.is_none() {
-            if !std::mem::replace(asked, true) && !self.dense_market(who, true, true) {
+        let known = std::mem::replace(&mut *slot, Shared::TooMany);
+        *slot = match known {
+            Shared::Kept(pool) if !pool.is_large() => Shared::Kept(pool),
+            Shared::Kept(_) | Shared::TooMany => return None,
+            Shared::Unasked if !self.dense_market(who, true, true) => {
+                *slot = Shared::Asked;
                 return None;
             }
-            let all = pool.insert(Box::default());
-            for c in self.open.values().filter(|c| c.phase == Phase::Offered && !c.proof.is_empty()) {
-                visited();
-                all.change(c.by, c.proof, c.payer, c.reward, true);
+            Shared::Unasked | Shared::Asked => {
+                let offers = self.open.values().filter(|c| c.phase == Phase::Offered && !c.proof.is_empty());
+                Shared::Kept(Box::new(Pool::read(offers.inspect(|_| visited()))?))
             }
-        }
-        Some(pool.as_ref()?.groups(who, assigned_only))
+        };
+        let Shared::Kept(pool) = &*slot else { return None };
+        Some(pool.groups(who, assigned_only))
     }
 
     /// Earnings and orders of each payer in one of the last answer's groups.
     pub fn demand_payers(&self, who: &str, proof: &str, assigned_only: bool) -> BTreeMap<Name, (i64, usize)> {
         let slot = self.demand_pool.lock().unwrap();
-        slot.1.as_ref().map(|pool| pool.payers(who, proof, assigned_only)).unwrap_or_default()
+        if let Shared::Kept(pool) = &*slot { pool.payers(who, proof, assigned_only) } else { BTreeMap::new() }
     }
 
     fn demand_changed(&mut self, id: &Name, claim: &Claim, added: bool) {
-        if let Some(pool) = &mut self.demand_pool.get_mut().unwrap().1
+        if let Shared::Kept(pool) = self.demand_pool.get_mut().unwrap()
             && !claim.proof.is_empty()
         {
             let proof = self.open.lookup(&claim.proof).unwrap_or(&claim.proof);
@@ -4432,7 +4435,10 @@ impl lines::Document for Ledger {
         self.audited.take();
         if change.expires_rewards {
             *self.demand_marker.get_mut().unwrap() = None;
-            self.demand_pool.get_mut().unwrap().1 = None;
+            let shared = self.demand_pool.get_mut().unwrap();
+            if matches!(shared, Shared::Kept(_)) {
+                *shared = Shared::Asked;
+            }
         }
         let already_removed = change.day
             && ended.len() >= 1024
