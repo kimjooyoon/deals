@@ -2657,8 +2657,8 @@ impl Ledger {
         let mut slot = self.demand_pool.lock().unwrap();
         let known = std::mem::replace(&mut *slot, Shared::TooMany);
         *slot = match known {
-            Shared::Kept(pool) if !pool.is_large() => Shared::Kept(pool),
-            Shared::Kept(_) | Shared::TooMany => return None,
+            Shared::Kept(pool) => Shared::Kept(pool),
+            Shared::TooMany => return None,
             Shared::Unasked if !self.dense_market(who, true, true) => {
                 *slot = Shared::Asked;
                 return None;
@@ -2678,12 +2678,25 @@ impl Ledger {
         if let Shared::Kept(pool) = &*slot { pool.payers(who, proof, assigned_only) } else { BTreeMap::new() }
     }
 
-    fn demand_changed(&mut self, id: &Name, claim: &Claim, added: bool) {
-        if let Shared::Kept(pool) = self.demand_pool.get_mut().unwrap()
+    /// Only after a demand reading. The count is dropped once there are too many payers.
+    #[cold]
+    #[inline(never)]
+    fn pool_changed(&mut self, claim: &Claim, added: bool) {
+        let slot = self.demand_pool.get_mut().unwrap();
+        if let Shared::Kept(pool) = slot
             && !claim.proof.is_empty()
         {
             let proof = self.open.lookup(&claim.proof).unwrap_or(&claim.proof);
             pool.change(&claim.by, proof, &claim.payer, claim.reward, added);
+            if pool.is_large() {
+                *slot = Shared::TooMany;
+            }
+        }
+    }
+
+    fn demand_changed(&mut self, id: &Name, claim: &Claim, added: bool) {
+        if matches!(self.demand_pool.get_mut(), Ok(Shared::Kept(_))) {
+            self.pool_changed(claim, added);
         }
         let slot = self.demand_marker.get_mut().unwrap();
         let Some(current) = slot else { return };

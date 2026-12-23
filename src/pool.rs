@@ -434,4 +434,32 @@ mod tests {
             assert!(visits > 0 && matches!(*ledger.demand_pool.lock().unwrap(), Shared::TooMany));
         }
     }
+
+    #[test]
+    fn nothing_is_counted_before_a_question_nor_above_the_bound() {
+        let proof = format!("check-{}", check::hash(b"has x"));
+        let mut ledger = Ledger::default();
+        ledger.add(0, "check 6861732078").unwrap();
+        let state = |ledger: &Ledger| match &*ledger.demand_pool.lock().unwrap() {
+            Shared::Unasked => "unasked",
+            Shared::Asked => "asked",
+            Shared::Kept(_) => "kept",
+            Shared::TooMany => "too many",
+        };
+        let offer = |ledger: &mut Ledger, i: usize| {
+            ledger.add(0, &format!("deposit p{i} 10")).unwrap();
+            ledger.add(0, &format!("offer j{i} p{i} 10 {proof}")).unwrap();
+        };
+        (0..2999).for_each(|i| offer(&mut ledger, i));
+        for line in ["deposit u0 100", "cancel j0 p0", "offer again p0 10 u0", "claim again u0", "day", "season"] {
+            ledger.add(0, line).unwrap();
+            assert_eq!(state(&ledger), "unasked", "{line}");
+        }
+        ledger.settle();
+        assert!(ledger.demand_groups("u0", false, || ()).is_some());
+        (2999..3001).for_each(|i| offer(&mut ledger, i));
+        assert_eq!(state(&ledger), "kept");
+        offer(&mut ledger, 3001);
+        assert_eq!(state(&ledger), "too many");
+    }
 }
