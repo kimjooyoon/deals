@@ -324,7 +324,61 @@ mod tests {
         }
     }
 
-    fn round(_: u64, dice: &mut Dice) -> [u64; 3] {
+    /// A line that moves an offer into a fund, a fund to its maker, or pays an offer that is reserved.
+    fn fund_line(ledger: &Ledger, dice: &mut Dice, i: u64) -> Option<String> {
+        let name = format!("f{}", i / 40 * 4 + dice.roll(4));
+        let there = ledger.fund(&name);
+        let kind = dice.roll(7);
+        if kind == 4 {
+            return Some(format!("reserve {name} {} r{i}", MAKERS[dice.roll(3) as usize]));
+        }
+        let fits = |id: &str, c: &crate::Claim| match (kind, &there) {
+            (6, _) => c.phase == Phase::Funding,
+            _ if c.phase != Phase::Offered || c.proof.is_empty() => false,
+            (5, _) => ledger.fund_of(id).is_some(),
+            (_, Some(there)) => ledger.fund_of(id).is_none() && c.proof == there.proof && c.by == there.by,
+            (_, None) => ledger.fund_of(id).is_none(),
+        };
+        let mut offers: Vec<_> = ledger.claims().into_iter().filter(|(id, c)| fits(id, c)).collect();
+        if offers.is_empty() {
+            return None;
+        }
+        let (id, c) = offers.swap_remove(dice.roll(offers.len() as u64) as usize);
+        if kind == 5 {
+            return Some(format!("prove {id} {} 7820", c.by));
+        }
+        if kind == 6 {
+            return Some(format!("cancel {id} {}", c.payer));
+        }
+        let [target, closes, due] = there.map_or_else(
+            || [1 + dice.roll(90), ledger.day + 1 + dice.roll(3), ledger.day + 4 + dice.roll(3)],
+            |there| [there.target, there.closes, there.due],
+        );
+        Some(format!("join {id} {} {name} {target} {closes} {due} {}", c.payer, c.reward.earned))
+    }
+
+    /// Joined, reserved, left, ended short, reserved and paid, reserved and late, and kept by a season with less.
+    fn moved<K: Ord>(before: &BTreeMap<K, crate::Claim>, after: &BTreeMap<K, crate::Claim>, line: &str) -> [u64; 7] {
+        let mut n = [0; 7];
+        for (id, was) in before {
+            let is = &after[id];
+            let was_reserved = was.phase == Phase::Offered && !was.by.is_empty();
+            let kind = match (was.phase, is.phase) {
+                (Phase::Offered, Phase::Funding) => 0,
+                (Phase::Funding, Phase::Offered) => 1,
+                (Phase::Funding, Phase::Cancelled) if line.starts_with("cancel") => 2,
+                (Phase::Funding, Phase::Cancelled) if line == "day" => 3,
+                (Phase::Offered, Phase::Paid) if was_reserved => 4,
+                (Phase::Offered, Phase::Ignored) if was_reserved => 5,
+                (Phase::Offered, Phase::Offered) if was.amount > is.amount => 6,
+                _ => continue,
+            };
+            n[kind] += 1;
+        }
+        n
+    }
+
+    fn round(_: u64, dice: &mut Dice) -> [u64; 10] {
         let mut ledger = Ledger::default();
         let mut proofs = vec![String::new(), format!("sha256-{}", check::hash(b"x"))];
         for rule in ["has x", "has y"] {
@@ -335,10 +389,14 @@ mod tests {
             ledger.add(0, &format!("deposit u{p} 100000")).unwrap();
             ledger.add(0, &format!("grant u{p} 60")).unwrap();
         }
-        let (mut visits, mut built, mut done) = (0, None, [0; 3]);
+        let (mut visits, mut built, mut done) = (0, None, [0; 10]);
         for i in 0..160 {
             let old = dice.roll(i + 1);
-            let line = match dice.roll(12) {
+            let line = match dice.roll(20) {
+                12.. => match fund_line(&ledger, dice, i) {
+                    Some(line) => line,
+                    None => continue,
+                },
                 0..7 => {
                     let by = ["", "u0", "u1", "u2"][dice.roll(4) as usize];
                     let proof = &proofs[dice.roll(4) as usize];
@@ -348,12 +406,15 @@ mod tests {
                 9 => format!("prove j{old} u{} 7820", dice.roll(3)),
                 10 => "day".into(),
                 _ if dice.roll(4) == 0 => "season".into(),
-                _ => continue,
+                _ => format!("grant u{} {}", dice.roll(5), 1 + dice.roll(30)),
             };
             let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
             let kind = usize::from(!line.starts_with("offer")) + usize::from(line == "season");
+            let before = ledger.claims();
             if ledger.add(0, &line).is_ok() {
                 done[kind] += 1;
+                let moves = moved(&before, &ledger.claims(), &line);
+                done[3..].iter_mut().zip(moves).for_each(|(n, more)| *n += more);
                 built = built.filter(|_| line != "season");
             }
             if i > 20 && dice.roll(8) == 0 {
@@ -367,8 +428,8 @@ mod tests {
 
     #[test]
     fn shared_demand_equals_a_walk_for_every_maker_after_any_events() {
-        let done = rounds(200, round);
-        assert!(done.iter().all(|&n| n > 200), "{done:?}");
+        let done = rounds(1000, round);
+        assert!(done[..3].iter().all(|&n| n > 200) && done[3..].iter().all(|&n| n > 30), "{done:?}");
     }
 
     #[test]

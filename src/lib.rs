@@ -1,5 +1,8 @@
 mod ask;
 mod check;
+mod fund;
+#[cfg(test)]
+mod funding;
 mod ledger;
 mod pool;
 mod rule;
@@ -16,6 +19,7 @@ mod weigh;
 
 pub use ask::{TOOL, todo};
 pub use check::hash;
+pub use fund::{Fund, Right, counted};
 pub type Claim = ledger::Claim<lines::Name>;
 pub type ClaimView<'a> = ledger::Claim<&'a str>;
 

@@ -1,5 +1,6 @@
 use lines::{Question, Tool, Value, json};
 
+use crate::fund::{Fund, Right, counted};
 use crate::ledger::{Claim, EVENTS, Ledger, Phase, Place, Purse, bond, fee};
 use crate::rules::WINDOW;
 use lines::Document;
@@ -36,6 +37,18 @@ pub const TOOL: Tool<Ledger> = Tool {
             "",
             "the rewards that nobody has claimed yet; `offers PLACE` goes on from there",
             |ledger, from| Ok(list(ledger, "offers", "offers", from)),
+        ),
+        Question::new(
+            "funds",
+            "",
+            "the funds that are open or reserved, those that end first first; `funds PLACE` goes on from there",
+            funds,
+        ),
+        Question::new(
+            "fund",
+            "name",
+            "its terms, its state (open, reserved, or closed or ended, when nothing is held any more), what it counts and its offers; `fund NAME OFFER` goes on from there",
+            fund,
         ),
         Question::new(
             "usage",
@@ -93,6 +106,7 @@ impl Phase {
             Phase::Refuted => "refuted",
             Phase::Lapsed => "lapsed",
             Phase::Given => "given",
+            Phase::Funding => "funding",
         }
     }
 }
@@ -134,6 +148,47 @@ fn list(ledger: &Ledger, question: &str, list: &str, from: &str) -> Value {
     let shown: Vec<Value> = rest.by_ref().take(SHOWN).map(|(_, id, claim)| json!(claim.answer(&id, None))).collect();
     let more = rest.next().map(|(place, ..)| json!({"more": format!("{question} {place}")}));
     shown.into_iter().chain(more).collect()
+}
+
+fn terms(ledger: &Ledger, name: &str, fund: &Fund) -> Value {
+    let (orders, counted) = match &fund.right {
+        Some(right) => (right.orders, right.counted),
+        None => ledger.raised(name),
+    };
+    let mut shown = json!({
+        "fund": name, "state": fund.state(ledger.day), "proof": fund.proof, "target": fund.target, "counted": counted,
+        "orders": orders, "closes": fund.closes, "due": fund.due, "today": ledger.day,
+        "for": (!fund.by.is_empty()).then_some(&fund.by),
+    });
+    if let Some(Right { maker, request, day, .. }) = &fund.right {
+        shown["reserved"] = json!({"by": maker, "request": request, "day": day});
+    }
+    shown
+}
+
+fn funds(ledger: &Ledger, from: &str) -> Result<Value, String> {
+    let mut rest = ledger.live_funds(from);
+    let shown = rest.by_ref().take(SHOWN).filter_map(|(_, name)| Some(terms(ledger, &name, &ledger.fund(&name)?)));
+    let shown: Vec<Value> = shown.collect();
+    let more = rest.next().map(|(place, _)| json!({"more": format!("funds {place}")}));
+    Ok(shown.into_iter().chain(more).collect())
+}
+
+fn fund(ledger: &Ledger, argument: &str) -> Result<Value, String> {
+    let (name, from) = argument.split_once(' ').unwrap_or((argument, ""));
+    let there = ledger.fund(name).ok_or_else(|| format!("fund_unknown: there is no fund {name}"))?;
+    let mut rest = ledger.fund_orders(name, from.trim());
+    let shown = rest.by_ref().take(SHOWN).map(|(id, claim)| {
+        json!({"offer": id, "payer": claim.payer, "phase": claim.phase_name(), "amount": claim.amount,
+            "free": claim.reward.free, "earned": claim.reward.earned, "counted": counted(claim.reward)})
+    });
+    let shown: Vec<Value> = shown.collect();
+    let mut answer = terms(ledger, name, &there);
+    answer["offers"] = shown.into();
+    if let Some((id, _)) = rest.next() {
+        answer["more"] = json!(format!("fund {name} {id}"));
+    }
+    Ok(answer)
 }
 
 fn balance(ledger: &Ledger, argument: &str) -> Result<Value, String> {
