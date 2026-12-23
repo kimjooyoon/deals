@@ -69,8 +69,9 @@ impl Ledger {
 
     /// The funds that are open or reserved, as `DAY FUND` in the order in which they end.
     pub fn live_funds(&self, from: &str) -> impl Iterator<Item = (Name, Name)> {
-        let places = self.fund_lists.from(&format!("due {from}"));
-        places.map_while(|(key, _)| {
+        // Every day and season asks this, mostly of a ledger without funds.
+        let places = (!self.funds.is_empty()).then(|| self.fund_lists.from(&format!("due {from}")));
+        places.into_iter().flatten().map_while(|(key, _)| {
             let place = key.strip_prefix("due ")?;
             Some((place.into(), place.split_once(' ')?.1.into()))
         })

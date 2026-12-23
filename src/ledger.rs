@@ -4362,6 +4362,8 @@ impl lines::Document for Ledger {
             };
             Ok::<_, String>((id, ending))
         };
+        // Most ledgers have none, and pay nothing for them when a day or a season ends.
+        let has_funds = (change.day || change.expires_rewards) && !self.funds.is_empty();
         let mut ended: Vec<_> = if change.day {
             let day = self.day + 1;
             let prefix = format!("due {day:010} ");
@@ -4394,25 +4396,31 @@ impl lines::Document for Ledger {
             }
         } else if change.expires_rewards {
             self.settle();
-            let offers = self.list("offers", "").map(|(_, id, claim)| (id, claim));
-            let offers = offers.filter(|(id, _)| self.fund_of(id).is_none()).chain(self.funded(LAST_DAY));
-            offers
-                .filter(|(_, claim)| claim.reward.earned < claim.amount)
-                .map(|(id, mut claim)| {
+            self.list("offers", "")
+                .filter(|(_, id, claim)| {
+                    claim.reward.earned < claim.amount && !(has_funds && self.fund_of(id).is_some())
+                })
+                .map(|(_, id, mut claim)| {
                     claim.reward.free = 0;
-                    let is_reserved = claim.phase == Phase::Offered && self.fund_of(&id).is_some();
-                    if is_reserved {
-                        claim.amount = claim.reward.earned;
-                    } else {
-                        claim = claim.ending(self.day);
-                    }
-                    prepare(id, claim)
+                    prepare(id, claim.ending(self.day))
                 })
                 .collect::<Result<_, _>>()?
         } else {
             Vec::new()
         };
-        if change.day {
+        if change.expires_rewards && has_funds {
+            for (id, mut claim) in self.funded(LAST_DAY).filter(|(_, claim)| claim.reward.free > 0) {
+                claim.reward.free = 0;
+                if claim.phase == Phase::Offered {
+                    claim.amount = claim.reward.earned;
+                } else {
+                    claim = claim.ending(self.day);
+                }
+                ended.push(prepare(id, claim)?);
+            }
+        }
+        let ends_funds = change.day && has_funds;
+        if ends_funds {
             let day = self.day + 1;
             for (id, mut claim) in self.funded(day) {
                 claim.since = day;
@@ -4484,7 +4492,7 @@ impl lines::Document for Ledger {
                 if ids.plain() { keep(raw) } else { keep(ids.decode(std::str::from_utf8(raw).unwrap()).as_bytes()) }
             });
         }
-        if change.day {
+        if ends_funds {
             self.end_funds(self.day + 1);
         }
         self.apply(change, Archived::Single(archive));
