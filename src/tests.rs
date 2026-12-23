@@ -9,17 +9,17 @@ fn all(places: impl Iterator<Item = (Place, Purse)>) -> Vec<(Place, Purse)> {
     places.collect()
 }
 
-fn ledger() -> Ledger {
+pub(crate) fn ledger() -> Ledger {
     Ledger::new(Text::Memory(String::new()))
 }
 
-fn add(ledger: &mut Ledger, line: &str) -> Result<(), String> {
+pub(crate) fn add(ledger: &mut Ledger, line: &str) -> Result<(), String> {
     ledger.add(0, line)?;
     ledger.settle();
     Ok(())
 }
 
-fn run(text: &str) -> Ledger {
+pub(crate) fn run(text: &str) -> Ledger {
     let mut ledger = ledger();
     _ = ["judge carl", "deposit dan 1000"].map(|line| add(&mut ledger, line).unwrap());
     text.lines().for_each(|line| add(&mut ledger, line.trim()).unwrap_or_else(|e| panic!("{line}: {e}")));
@@ -30,12 +30,12 @@ fn refused(ledger: &Ledger, line: &str) {
     assert!(ledger.check(line).is_err(), "{line}");
 }
 
-fn has(ledger: &Ledger, who: &str) -> (u64, u64) {
+pub(crate) fn has(ledger: &Ledger, who: &str) -> (u64, u64) {
     let purse = ledger.purse(&Place::Person(who.into()));
     (purse.free, purse.earned)
 }
 
-fn ask(ledger: &Ledger, name: &str, argument: &str) -> Value {
+pub(crate) fn ask(ledger: &Ledger, name: &str, argument: &str) -> Value {
     (TOOL.questions.iter().find(|question| question.name == name).unwrap().answer)(ledger, argument).unwrap()
 }
 
@@ -840,7 +840,7 @@ fn many_offers_hide_nothing() {
     }
 }
 
-fn lists_are_right(ledger: &Ledger, line: &str) {
+pub(crate) fn lists_are_right(ledger: &Ledger, line: &str) {
     let claims = ledger.claims();
     let same = |list: &str, wanted: &dyn Fn(&crate::Claim) -> bool| {
         let mut there: Vec<_> = ledger.list(list, "").map(|(_, id, _)| id).collect();
@@ -872,9 +872,9 @@ fn lists_are_right(ledger: &Ledger, line: &str) {
         assert_eq!(ledger.lost(who), claims.values().filter(lost).count() as u64, "{who} after {line}");
     }
     assert!(
-        claims
-            .values()
-            .all(|claim| claim.phase.is_over() || ledger.day < Ledger::due(claim) || claim.phase == Phase::Offered),
+        claims.values().all(|claim| claim.phase.is_over()
+            || ledger.day < Ledger::due(claim)
+            || is(claim, &[Phase::Offered, Phase::Funding])),
         "{line}"
     );
 }
@@ -1307,7 +1307,7 @@ pub(crate) fn saved(ledger: &mut Ledger) -> (Vec<u64>, Vec<u8>) {
     (ends, bytes)
 }
 
-fn fail_everywhere(ledger: &mut Ledger, line: &str, step: usize, look: bool) -> u64 {
+pub(crate) fn fail_everywhere(ledger: &mut Ledger, line: &str, step: usize, look: bool) -> u64 {
     use crate::ledger::FAIL_ARCHIVE;
     let before = look.then(|| saved(ledger));
     for failures in 0.. {

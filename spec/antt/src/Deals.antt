@@ -47,6 +47,21 @@ splitting_saves_nothing a b = omega
 pub rounding_down_is_free : (19 * 5) / 100 ≡ 0
 rounding_down_is_free = refl
 
+-- What an offer counts for the target of a fund: only what isn't free, less the fee on that.
+abbrev pub counted : ℕ → ℕ
+counted earned = earned - fee earned
+
+pub two_of_sixty_miss_a_target_of_150 : counted 60 + counted 60 ≡ 114
+two_of_sixty_miss_a_target_of_150 = refl
+
+pub three_of_sixty_reach_it : counted 60 + counted 60 + counted 60 ≡ 171
+three_of_sixty_reach_it = refl
+
+-- The fee takes free tokens first. So whatever free tokens an offer has as well, and also once a season ended them,
+-- its maker gets at least what it counted in tokens that aren't free.
+pub a_maker_gets_what_was_counted : (free earned : ℕ) → counted earned ≤ earned - (fee (free + earned) - free)
+a_maker_gets_what_was_counted free earned = omega
+
 -- Who judges a dispute gets as much as the fee on the reward, out of the fee that the loser pays: on a stake as large as
 -- the reward, or on the bond, which is larger. So it is the same whoever is right.
 pub a_bond_pays_the_judge : (reward : ℕ) → fee reward ≤ fee (reward * bond_multiple)

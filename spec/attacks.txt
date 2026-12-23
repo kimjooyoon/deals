@@ -4,6 +4,9 @@ attack spec/antt/src/Deals.antt: round the fee down
 attack spec/antt/src/Deals.antt: turn free tokens into others
 - free = p.free + part.free; earned = p.earned + part.earned
 + free = p.free; earned = p.earned + part.earned + part.free
+attack spec/antt/src/Deals.antt: count an offer in a fund before its fee
+- counted earned = earned - fee earned
++ counted earned = earned
 attack src/rules.rs: shorten the window in the program only
 - WINDOW: u64 = 7
 + WINDOW: u64 = 1

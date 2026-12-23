@@ -6,6 +6,7 @@ use lines::{Log, Map, Name, Part, Prior, Signer, Text, Whole, name};
 use serde::{Deserialize, Serialize};
 
 use crate::check;
+use crate::fund::{Fund, Funded, LAST_DAY};
 use crate::rules::{BOND_MULTIPLE, FEE_PERCENT, JUDGE_WINDOW, WINDOW};
 
 pub struct ExactMatch {
@@ -91,10 +92,11 @@ pub enum Phase {
     Refuted,
     Lapsed,
     Given,
+    Funding,
 }
 
 impl Phase {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Offered,
         Self::Cancelled,
         Self::Ignored,
@@ -104,6 +106,7 @@ impl Phase {
         Self::Refuted,
         Self::Lapsed,
         Self::Given,
+        Self::Funding,
     ];
 
     fn bucket(self, doubted: bool) -> usize {
@@ -111,7 +114,7 @@ impl Phase {
     }
 
     pub fn is_over(self) -> bool {
-        !matches!(self, Phase::Offered | Phase::Open | Phase::Disputed)
+        !matches!(self, Phase::Offered | Phase::Funding | Phase::Open | Phase::Disputed)
     }
 }
 
@@ -2217,6 +2220,8 @@ pub struct Ledger {
     committed: Map<u64>,
     sources: lines::Table,
     source_rows: lines::Array<u32>,
+    pub(crate) funds: Map<Fund>,
+    pub(crate) fund_lists: Map<Name>,
 }
 
 #[derive(Clone, Debug)]
@@ -2788,7 +2793,8 @@ impl Ledger {
 
     fn edit_offers(slot: &mut Option<Box<OfferWatch>>, id: &Name, added: bool) {
         let Some(watch) = slot else { return };
-        if !added && watch.added.remove(id) {
+        let opposite = if added { &mut watch.removed } else { &mut watch.added };
+        if opposite.remove(id) {
             return;
         }
         if watch.added.len() + watch.removed.len() == 1024 {
@@ -3114,6 +3120,7 @@ struct Change {
     check: Option<(String, String)>,
     day: bool,
     expires_rewards: bool,
+    fund: Option<Funded>,
 }
 
 impl<N> Claim<N> {
@@ -3216,7 +3223,7 @@ impl Claim {
     fn ending(mut self, day: u64) -> Self {
         self.since = day;
         self.phase = match self.phase {
-            Phase::Offered => Phase::Cancelled,
+            Phase::Offered | Phase::Funding => Phase::Cancelled,
             _ if self.is_doubted => Phase::Refuted,
             Phase::Disputed if self.disputed_by != self.payer => {
                 self.judged_by = Name::default();
@@ -3797,14 +3804,19 @@ impl Ledger {
     }
 
     fn change(&self, line: &str, buffer: &mut Name) -> Result<Change, String> {
-        let mut fields = [""; 6];
+        let mut fields = [""; 8];
         let words = events::words_in(&EVENTS, line, &mut fields)?;
         let mut existing = |id: &str, wanted: Phase| {
             let claim = self.find_into(id, buffer).ok_or_else(|| format!("there is no claim {id}"))?;
             if matches!(words.first(), Some(&"prove" | &"reuse")) && claim.proof.is_empty() {
                 return Err(format!("{id} has no hash, so people have to judge it: claim it"));
             }
-            if claim.phase == wanted { Ok(claim) } else { Err(format!("{id} is {:?}, not {wanted:?}", claim.phase)) }
+            let leaves = claim.phase == Phase::Funding && words.first() == Some(&"cancel");
+            if claim.phase == wanted || leaves {
+                Ok(claim)
+            } else {
+                Err(format!("{id} is {:?}, not {wanted:?}", claim.phase))
+            }
         };
         let person = |who: &str| Place::Person(who.into());
         let debit = |who: &str, amount: u64| {
@@ -3888,7 +3900,11 @@ impl Ledger {
                     let payer = claim.payer;
                     return Err(format!("only {payer} can cancel {id}, or whom it is for if they lack the bond"));
                 }
-                let is_late = !claim.by.is_empty() && !may_refuse && self.day > claim.since;
+                let is_offered = claim.phase == Phase::Offered;
+                if let Some(fund) = self.fund_of(id).filter(|_| is_offered) {
+                    return Err(format!("order_reserved: {} reserved {id} with {fund}", claim.by));
+                }
+                let is_late = is_offered && !claim.by.is_empty() && !may_refuse && self.day > claim.since;
                 (claim.phase, claim.since) = (if is_late { Phase::Ignored } else { Phase::Cancelled }, self.day);
                 change.moves = vec![(Place::Reward(id.into()), person(&claim.payer), claim.reward)];
                 change.claim = Some((id.into(), claim));
@@ -4006,6 +4022,10 @@ impl Ledger {
                 change = Self::end(id, Claim { phase: Phase::Open, ..claim }.ending(self.day));
                 change.moves.extend(is_objected.then_some(back));
             }
+            ["join", id, who, fund, target, closes, due, earned] => {
+                change.fund = Some(self.join(id, who, fund, [target, closes, due, earned])?);
+            }
+            ["reserve", fund, who, request] => change.fund = Some(self.reserve(fund, who, request)?),
             ["day"] => change.day = true,
             ["season"] => {
                 if self.issued.free == self.expired.free {
@@ -4142,7 +4162,10 @@ impl Ledger {
 
     fn end(id: &str, claim: Claim) -> Change {
         let moves = match claim.phase {
-            Phase::Cancelled => vec![(Place::Reward(id.into()), Place::Person(claim.payer.clone()), claim.reward)],
+            Phase::Offered => Vec::new(),
+            Phase::Cancelled | Phase::Ignored => {
+                vec![(Place::Reward(id.into()), Place::Person(claim.payer.clone()), claim.reward)]
+            }
             Phase::Refuted => refute(id, &claim, &[&claim.judged_by]),
             Phase::Open => vec![(Place::Stake(id.into()), Place::Person(claim.disputed_by.clone()), claim.stake)],
             Phase::Lapsed => claim
@@ -4302,6 +4325,8 @@ impl lines::Document for Ledger {
         parts.extend(self.committed.parts());
         parts.extend(self.sources.parts());
         parts.push(&mut self.source_rows);
+        parts.extend(self.funds.parts());
+        parts.extend(self.fund_lists.parts());
         parts.extend(self.undecided.parts());
         parts.extend(self.lost.parts());
         parts.extend(self.open.rows.parts());
@@ -4337,7 +4362,7 @@ impl lines::Document for Ledger {
             };
             Ok::<_, String>((id, ending))
         };
-        let ended: Vec<_> = if change.day {
+        let mut ended: Vec<_> = if change.day {
             let day = self.day + 1;
             let prefix = format!("due {day:010} ");
             let due = self.lists.prefix_len(&prefix, usize::MAX);
@@ -4369,32 +4394,53 @@ impl lines::Document for Ledger {
             }
         } else if change.expires_rewards {
             self.settle();
-            self.list("offers", "")
-                .filter(|(.., claim)| claim.reward.earned < claim.amount)
-                .map(|(_, id, mut claim)| {
+            let offers = self.list("offers", "").map(|(_, id, claim)| (id, claim));
+            let offers = offers.filter(|(id, _)| self.fund_of(id).is_none()).chain(self.funded(LAST_DAY));
+            offers
+                .filter(|(_, claim)| claim.reward.earned < claim.amount)
+                .map(|(id, mut claim)| {
                     claim.reward.free = 0;
-                    prepare(id, claim.ending(self.day))
+                    let is_reserved = claim.phase == Phase::Offered && self.fund_of(&id).is_some();
+                    if is_reserved {
+                        claim.amount = claim.reward.earned;
+                    } else {
+                        claim = claim.ending(self.day);
+                    }
+                    prepare(id, claim)
                 })
                 .collect::<Result<_, _>>()?
         } else {
             Vec::new()
         };
+        if change.day {
+            let day = self.day + 1;
+            for (id, mut claim) in self.funded(day) {
+                claim.since = day;
+                claim.phase = if claim.phase == Phase::Funding { Phase::Cancelled } else { Phase::Ignored };
+                ended.push(prepare(id, claim)?);
+            }
+        }
         let mut ready = batch.ready(kept)?;
         let archive = match &mut change.claim {
             Some((_, claim)) => claim.archive(|claim| self.over.prepare_next(claim))?,
             None => None,
         };
+        let (fund, funded) = change.fund.take().map(|(name, fund, orders)| ((name, fund), orders)).unzip();
+        let funded = funded.unwrap_or_default();
         self.track_edits(
             change
                 .claim
                 .as_ref()
                 .map(|(id, _)| (id, change.proof_target.take()))
                 .into_iter()
-                .chain(ended.iter().map(|(id, _)| (id, None))),
+                .chain(ended.iter().map(|(id, _)| (id, None)))
+                .chain(funded.iter().map(|(id, _)| (id, None))),
         );
         self.audited.take();
         if change.expires_rewards {
             *self.demand_marker.get_mut().unwrap() = None;
+            *self.exact_marker.get_mut().unwrap() = None;
+            *self.skipped.get_mut().unwrap() = None;
         }
         let already_removed = change.day
             && ended.len() >= 1024
@@ -4438,7 +4484,16 @@ impl lines::Document for Ledger {
                 if ids.plain() { keep(raw) } else { keep(ids.decode(std::str::from_utf8(raw).unwrap()).as_bytes()) }
             });
         }
+        if change.day {
+            self.end_funds(self.day + 1);
+        }
         self.apply(change, Archived::Single(archive));
+        if let Some((name, fund)) = fund {
+            self.put_fund(name, fund, &funded);
+        }
+        for order in funded {
+            self.apply(Change { claim: Some(order), ..Change::default() }, Archived::Single(None));
+        }
         let mut ended = ended.into_iter();
         while let Some((id, ending)) = ended.next() {
             match ending {
@@ -4446,7 +4501,17 @@ impl lines::Document for Ledger {
                     let rest = already_removed.then_some(&mut ended);
                     self.pay(id, payment, Archived::Next(&mut ready), rest);
                 }
-                Ending::Other(claim) => self.apply(Self::end(&id, *claim), Archived::Next(&mut ready)),
+                Ending::Other(claim) => {
+                    if claim.phase == Phase::Offered {
+                        // A reserved order goes on with less: it leaves every list of offers, and enters them anew.
+                        let out = Claim { phase: Phase::Funding, ..(*claim).clone() };
+                        self.apply(
+                            Change { claim: Some((id.clone(), out)), ..Change::default() },
+                            Archived::Single(None),
+                        );
+                    }
+                    self.apply(Self::end(&id, *claim), Archived::Next(&mut ready))
+                }
             }
         }
         Ok(())
@@ -4483,7 +4548,7 @@ impl Ledger {
         self.put(&Place::Person(by), &mut None, |purse| add(purse, credit));
         self.record_purchases(payer, prior, totals);
         if !removed {
-            self.update_open(id, Phase::Paid, None);
+            self.update_open(id, Phase::Paid, None, false);
         }
     }
 
@@ -4523,6 +4588,7 @@ impl Ledger {
     }
 
     fn apply(&mut self, mut change: Change, mut archived: Archived) {
+        let is_new = change.remaining.is_some();
         if let Some((place, part)) = change.issued {
             add(&mut self.state.issued, part);
             self.put(&place, &mut None, |purse| add(purse, part));
@@ -4582,12 +4648,15 @@ impl Ledger {
                 self.exact_offer_changed(&claim, true);
                 self.offer_changed(&id, true);
                 self.inserted_offer(&id, &claim);
+            }
+            let is_new = is_new && phase == Phase::Offered;
+            if is_new {
                 let charge = if claim.proof.is_empty() { claim.amount.saturating_mul(2) } else { claim.amount };
                 self.committed.update(claim.payer.clone(), |total| {
                     *total = Some(total.unwrap_or(0).saturating_add(charge));
                 });
             }
-            if self.rebuild && phase == Phase::Offered {
+            if self.rebuild && is_new {
                 let stored = self.open.pack(claim);
                 self.open.rows.insert(id, OpenRow(stored));
                 return;
@@ -4606,11 +4675,11 @@ impl Ledger {
                     self.lost.update(name, |count| *count = Some(count.unwrap_or(0) + 1));
                 }
             }
-            self.update_open(id, phase, Some(claim));
+            self.update_open(id, phase, Some(claim), is_new);
         }
     }
 
-    fn update_open(&mut self, id: Name, phase: Phase, claim: Option<Claim>) {
+    fn update_open(&mut self, id: Name, phase: Phase, claim: Option<Claim>, is_new: bool) {
         debug_assert_eq!(claim.is_none(), phase == Phase::Paid);
         let is_undecided =
             |claim: &Claim| matches!(claim.phase, Phase::Disputed | Phase::Lapsed) && claim.disputed_by == claim.payer;
@@ -4621,7 +4690,7 @@ impl Ledger {
         if is_over && !self.ids.ranges.is_empty() {
             self.ids.dictionary.retired += 1;
         }
-        let short = if phase == Phase::Offered { None } else { self.ids.encode(&id) };
+        let short = if is_new { None } else { self.ids.encode(&id) };
         let key = short.as_deref().unwrap_or(&id);
         let is_due = claim.as_ref().and_then(|claim| claim.due(key));
         let next = claim.filter(|_| !is_over).map(|c| self.open.pack(c));
@@ -4635,8 +4704,10 @@ impl Ledger {
         if let Some(old) = before.as_ref().filter(|c| c.phase == Phase::Offered) {
             self.demand_changed(&id, old, false);
             self.exact_offer_changed(old, false);
-            self.open.release(old);
             self.offer_changed(&id, false);
+        }
+        if let Some(old) = before.as_ref().filter(|c| matches!(c.phase, Phase::Offered | Phase::Funding)) {
+            self.open.release(old);
         }
         if let Some(prefix) = self.skipped.get_mut().unwrap()
             && before.as_ref().is_some_and(|c| prefix.contains(&id, c))
@@ -4822,7 +4893,7 @@ fn first(id: &str) -> &str {
     id.split('.').next().unwrap_or_default()
 }
 
-pub const EVENTS: [Event; 17] = [
+pub const EVENTS: [Event; 19] = [
     Event("grant WHO N", By::Admin, "free tokens, which end with the season"),
     Event("deposit WHO N [NAME]", By::Admin, "tokens from outside"),
     Event(
@@ -4857,6 +4928,19 @@ pub const EVENTS: [Event; 17] = [
         "reuse NAME WHO NAME",
         By::Word(2),
         "delivers the same maker’s paid content from the last NAME under an identical proof",
+    ),
+    Event(
+        "join NAME WHO NAME N N N N",
+        By::Word(2),
+        "lets an offer with a hash wait in a fund, the second NAME, for others with the same hash and maker: the fund's target, \
+         the day it closes, the day the work is due, and the tokens in this offer that aren't free; until somebody reserves the \
+         fund, `cancel` takes the offer back, and if nobody does, it ends when the fund closes",
+    ),
+    Event(
+        "reserve NAME WHO NAME",
+        By::Word(2),
+        "if what isn't free in a fund, less the fee on each offer, reaches its target, only WHO can prove its offers, until the \
+         work is due; what isn't proved then goes back; the last NAME is of this request, which happens only once",
     ),
     Event("judge WHO", By::Admin, "they may decide disputes from now on"),
     Event(
@@ -4940,7 +5024,7 @@ fn add(purse: &mut Purse, part: Purse) {
     *purse = Purse { free: purse.free + part.free, earned: purse.earned + part.earned };
 }
 
-fn amount(digits: &str) -> Result<u64, String> {
+pub(crate) fn amount(digits: &str) -> Result<u64, String> {
     let wrong = || format!("{digits} isn't a whole number from 1 to 1000000000");
     digits.parse().ok().filter(|n| (1..=1_000_000_000).contains(n)).ok_or_else(wrong)
 }
