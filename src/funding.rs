@@ -466,7 +466,8 @@ fn taking_many_orders_at_once_leaves_what_taking_each_by_itself_leaves() {
                             l
                         });
                         ONE_BY_ONE.set(false);
-                        let case = format!("{ends} {joined} {is_reserved} {kept} {event:?} {is_packed} {}", later.len());
+                        let case =
+                            format!("{ends} {joined} {is_reserved} {kept} {event:?} {is_packed} {}", later.len());
                         for ((name, many), (_, each)) in many.fields().into_iter().zip(each.fields()) {
                             assert!(many == each, "{case}: {name}");
                         }
