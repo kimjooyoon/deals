@@ -12,7 +12,7 @@ use crate::weigh::heap;
 type Changes<T> = BTreeMap<&'static str, Vec<T>>;
 
 #[derive(Debug, Clone)]
-enum By {
+pub(crate) enum By {
     Ids,
     Block,
     Numbers { digits: usize, first: u32, step: u32 },
@@ -20,7 +20,7 @@ enum By {
 }
 
 #[derive(Debug, Clone)]
-struct Setup {
+pub(crate) struct Setup {
     prefix: String,
     ids: Vec<String>,
     repeat: usize,
@@ -28,10 +28,10 @@ struct Setup {
     quiet: bool,
 }
 
-struct Plain {
+pub(crate) struct Plain {
     ids: Vec<String>,
     last: Vec<&'static str>,
-    token: String,
+    pub(crate) token: String,
 }
 
 fn label(ledger: &Ledger, id: &str) -> &'static str {
@@ -81,7 +81,7 @@ fn same<T: PartialEq + std::fmt::Debug>(what: &str, got: T, want: T) -> Result<(
     if got == want { Ok(()) } else { Err(format!("{what}: {got:?}, plainly {want:?}")) }
 }
 
-fn register(ledger: &Ledger, setup: &Setup, revision: &str) -> Result<Plain, String> {
+pub(crate) fn register(ledger: &Ledger, setup: &Setup, revision: &str) -> Result<Plain, String> {
     let plain = Plain::new(ledger, setup, revision);
     let ids: Vec<_> = setup.ids.iter().map(String::as_str).collect();
     let mut labels = Vec::new();
@@ -220,7 +220,7 @@ fn shrink<T: Clone>(mut events: Vec<T>, fails: impl Fn(&[T]) -> bool) -> Vec<T> 
     events
 }
 
-fn shape(dice: &mut Dice, big: Option<usize>) -> (Setup, Vec<String>, usize) {
+pub(crate) fn shape(dice: &mut Dice, big: Option<usize>) -> (Setup, Vec<String>, usize) {
     let n = if big.is_some() { 1100 } else { [1, 2, 5, 127, 128, 129, 130, 256, 257][dice.roll(9) as usize] };
     let kind = big.unwrap_or(dice.roll(8) as usize);
     let digits = 1 + dice.roll(5) as usize;

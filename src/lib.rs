@@ -5,6 +5,8 @@ mod fund;
 mod funding;
 mod ledger;
 mod pool;
+#[cfg(test)]
+mod resuming;
 mod rule;
 #[rustfmt::skip]
 mod rules;

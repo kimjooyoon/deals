@@ -795,6 +795,9 @@ impl Ledger {
     }
 
     fn track_edits<'a>(&mut self, ids: impl Iterator<Item = (&'a Name, Option<Name>)>) {
+        let append = self.append();
+        let outgrown = &mut self.outgrown_claims;
+        let mut end = |slot: &mut Option<Box<TrackedClaims>>| *outgrown = append.zip(slot.take());
         let slot = self.tracked.get_mut().unwrap();
         let Some(tracked) = slot else { return };
         for (id, target) in ids {
@@ -804,7 +807,7 @@ impl Ledger {
             if let Some(edits) = &mut tracked.scattered {
                 if !edits.contains(i) {
                     let Some(code) = edits.code(original()) else {
-                        *slot = None;
+                        end(slot);
                         break;
                     };
                     edits.mark(tracked.count, i..i + 1, code);
@@ -826,12 +829,13 @@ impl Ledger {
                 runs[at].start = i;
             } else if runs.len() == 64 {
                 if tracked.count > 32768 {
-                    *slot = None;
+                    end(slot);
                     break;
                 }
                 let mut edits = ScatteredClaims::from_runs(tracked.count, std::mem::take(runs));
                 let Some(code) = edits.code(prior) else {
-                    *slot = None;
+                    tracked.scattered = Some(Box::new(edits));
+                    end(slot);
                     break;
                 };
                 edits.mark(tracked.count, i as usize..i as usize + 1, code);
@@ -1170,6 +1174,52 @@ impl PhaseWatch {
             self.pending.push(i);
         }
         slot.next = Some((phase, doubted));
+    }
+
+    /// What the reader was told of the claim at this place.
+    fn told(&self, i: usize) -> WatchedPhase {
+        let Some(range) = &self.range else { return self.slots[i].state.last };
+        let page = (i / WATCH_PAGE).checked_sub(range.offset).and_then(|page| range.pages.get(page));
+        page.map_or(range.base, |page| page.get(i % WATCH_PAGE, range.high.get(i / WATCH_PAGE)))
+    }
+
+    fn forget_news(&mut self) {
+        let Some(range) = &mut self.range else {
+            self.pending.drain(..).for_each(|i| self.slots[i].state.next = None);
+            return;
+        };
+        let (pages, offset) = (&mut range.pages, range.offset);
+        self.pending.retain(|&i| {
+            let page = &mut pages[i - offset];
+            match std::mem::replace(page, WatchPage::Same(None)) {
+                WatchPage::Few { original, .. } => *page = *original,
+                WatchPage::UniformEdit(state) => *page = WatchPage::Same(state.last),
+                WatchPage::Dirty(mut rows) => {
+                    rows.iter_mut().for_each(|state| state.next = None);
+                    *page = WatchPage::Dirty(rows);
+                    return true;
+                }
+                _ => unreachable!("only an edited page is pending"),
+            }
+            false
+        });
+    }
+
+    /// The news is what `ledger` says now where it differs from what the reader was told.
+    fn resume(&mut self, ledger: &Ledger) {
+        self.forget_news();
+        let mut id = self.prefix.clone();
+        let mut inverse = Vec::new();
+        let mut read = ledger.phase_views();
+        for i in 0..self.range.as_ref().map_or(self.slots.len(), |r| r.len) {
+            id.truncate(self.prefix.len());
+            self.append_id(&mut id, i, &mut inverse);
+            if let Some((phase, doubt)) = read(&id)
+                && self.told(i) != Some((phase, doubt))
+            {
+                self.record_at(i, phase, doubt);
+            }
+        }
     }
 }
 
@@ -2207,6 +2257,9 @@ pub struct Ledger {
     tracked: std::sync::Mutex<Option<Box<TrackedClaims>>>,
     activity_watch: std::sync::Mutex<Option<Box<ActivityWatch>>>,
     offers_since: std::sync::Mutex<Option<Box<OfferWatch>>>,
+    /// Watches that ended since an append had too much news for them. If it fails, they go on.
+    outgrown_offers: Option<Box<OfferWatch>>,
+    outgrown_claims: Option<(u64, Box<TrackedClaims>)>,
     text: Option<Text>,
     state: Whole<State>,
     people: Map<Purse>,
@@ -2321,6 +2374,7 @@ struct Watches {
     phases: Option<Box<PhaseWatch>>,
     activity: Option<Box<ActivityWatch>>,
     offers: Option<Box<OfferWatch>>,
+    outgrown: Option<Box<OfferWatch>>,
 }
 
 pub struct PhaseMarker(std::sync::Arc<()>, u64);
@@ -2355,6 +2409,8 @@ struct WatchSessions {
     phases: bool,
     activity: bool,
     offers: bool,
+    /// The append that the last offer edits are from, and the first of them.
+    append: Option<(u64, usize)>,
 }
 
 #[derive(Clone, Copy)]
@@ -2374,8 +2430,8 @@ fn numbered_tail(id: &str) -> Option<(&str, u32)> {
 }
 
 impl Watches {
-    fn catch_up(&mut self, edits: &[(Name, WatchEdit)]) {
-        for (id, edit) in &edits[self.cursor..] {
+    fn catch_up(&mut self, edits: &[(Name, WatchEdit)], append: Option<(u64, usize)>) {
+        for (at, (id, edit)) in edits.iter().enumerate().skip(self.cursor) {
             match *edit {
                 WatchEdit::Phase(phase, doubted, count) => {
                     if let Some(watch) = &mut self.phases {
@@ -2387,10 +2443,35 @@ impl Watches {
                         watch.mark(id);
                     }
                 }
-                WatchEdit::Offer(added) => Ledger::edit_offers(&mut self.offers, id, added),
+                WatchEdit::Offer(added) => {
+                    let append = append.filter(|(_, first)| at >= *first).map(|(end, _)| end);
+                    Ledger::edit_offers(&mut self.offers, &mut self.outgrown, id, added, append);
+                }
             }
         }
         self.cursor = 0;
+    }
+
+    /// Goes on in `ledger`, which has read further, or which has the lines before an append that
+    /// failed: `append` is where they end, and what the watches took in from there on never was.
+    fn resume(&mut self, ledger: &Ledger, append: Option<u64>) {
+        if let Some(watch) = &mut self.phases {
+            watch.resume(ledger);
+        }
+        if let Some(activity) = &mut self.activity {
+            activity.pending.clear();
+            for (i, slot) in activity.slots.iter_mut().enumerate() {
+                slot.pending = true;
+                activity.pending.push(i);
+            }
+        }
+        let outgrown = self.outgrown.take();
+        if let Some(end) = append {
+            self.offers = self.offers.take().or(outgrown.filter(|watch| watch.append == end));
+            if let Some(watch) = &mut self.offers {
+                watch.resume(ledger, end);
+            }
+        }
     }
 }
 
@@ -2405,14 +2486,14 @@ impl WatchSessions {
         self.activity |= activity.is_some();
         self.offers |= offers.is_some();
         let cursor = self.edits.len();
-        self.others.insert(self.current, Watches { cursor, phases, activity, offers });
+        self.others.insert(self.current, Watches { cursor, phases, activity, offers, outgrown: None });
     }
 
     fn take(&mut self, slot: u8, reset: bool) -> Watches {
         let Some(mut set) = self.others.remove(&slot) else { return Watches::default() };
         if set.cursor < self.edits.len() {
             if !reset {
-                set.catch_up(&self.edits);
+                set.catch_up(&self.edits, self.append);
             }
             self.unread -= 1;
             if self.unread == 0 {
@@ -2459,11 +2540,12 @@ impl WatchSessions {
         self.activity = false;
         self.offers = false;
         for set in self.others.values_mut() {
-            set.catch_up(&self.edits);
+            set.catch_up(&self.edits, self.append);
             self.phases |= set.phases.is_some();
             self.activity |= set.activity.is_some();
             self.offers |= set.offers.is_some();
         }
+        self.append = self.append.map(|(end, _)| (end, 0));
         self.edits.clear();
         self.events = 0;
         self.bytes = 0;
@@ -2572,6 +2654,35 @@ struct OfferWatch {
     revision: String,
     added: BTreeSet<Name>,
     removed: BTreeSet<Name>,
+    /// What an append took out of `added`, and with true out of `removed`, in case it fails.
+    undone: Vec<(Name, bool)>,
+    /// Where the lines before that append end.
+    append: u64,
+}
+
+impl OfferWatch {
+    fn begin(&mut self, append: u64) {
+        if self.append != append {
+            self.undone.clear();
+            self.append = append;
+        }
+    }
+
+    /// The news of an append that failed: `ledger` has the lines before it, which end at `append`.
+    /// Whether the reader was told of an offer has not changed. So what the ledger has decides.
+    fn resume(&mut self, ledger: &Ledger, append: u64) {
+        self.begin(append);
+        let added = std::mem::take(&mut self.added).into_iter().map(|id| (id, false));
+        let removed = std::mem::take(&mut self.removed).into_iter().map(|id| (id, true));
+        for (id, is_told) in added.chain(removed).chain(std::mem::take(&mut self.undone)) {
+            let is_there = ledger.open.view(&id).is_some_and(|claim| claim.phase == Phase::Offered);
+            match (is_told, is_there) {
+                (false, true) => _ = self.added.insert(id),
+                (true, false) => _ = self.removed.insert(id),
+                _ => {}
+            }
+        }
+    }
 }
 
 impl Ledger {
@@ -2835,28 +2946,58 @@ impl Ledger {
         if let Some(expected) = since {
             let watch = guard.as_mut().filter(|w| w.revision == expected)?;
             current.clone_into(&mut watch.revision);
+            watch.undone = Vec::new();
             return Some((std::mem::take(&mut watch.added), std::mem::take(&mut watch.removed)));
         }
         *guard = Some(Box::new(OfferWatch {
             revision: current.to_owned(),
             added: BTreeSet::new(),
             removed: BTreeSet::new(),
+            undone: Vec::new(),
+            append: u64::MAX,
         }));
         Some(Default::default())
     }
 
-    fn offer_changed(&mut self, id: &Name, added: bool) {
-        Self::edit_offers(self.offers_since.get_mut().unwrap(), id, added);
-        self.sessions.get_mut().unwrap().push(id, WatchEdit::Offer(added));
+    /// Where the lines before the append end that is being tried.
+    fn append(&self) -> Option<u64> {
+        if let Some(Text::Supposed(_, end, _)) = &self.text { Some(*end) } else { None }
     }
 
-    fn edit_offers(slot: &mut Option<Box<OfferWatch>>, id: &Name, added: bool) {
+    fn offer_changed(&mut self, id: &Name, added: bool) {
+        let append = self.append();
+        if self.outgrown_offers.as_ref().is_some_and(|watch| Some(watch.append) != append) {
+            self.outgrown_offers = None;
+        }
+        Self::edit_offers(self.offers_since.get_mut().unwrap(), &mut self.outgrown_offers, id, added, append);
+        let sessions = self.sessions.get_mut().unwrap();
+        if sessions.append.map(|(end, _)| end) != append {
+            sessions.append = append.map(|end| (end, sessions.edits.len()));
+        }
+        sessions.push(id, WatchEdit::Offer(added));
+    }
+
+    fn edit_offers(
+        slot: &mut Option<Box<OfferWatch>>,
+        outgrown: &mut Option<Box<OfferWatch>>,
+        id: &Name,
+        added: bool,
+        append: Option<u64>,
+    ) {
         let Some(watch) = slot else { return };
         let opposite = if added { &mut watch.removed } else { &mut watch.added };
-        if opposite.remove(id) {
+        if let Some(id) = opposite.take(id) {
+            if let Some(end) = append {
+                watch.begin(end);
+                watch.undone.push((id, added));
+            }
             return;
         }
         if watch.added.len() + watch.removed.len() == 1024 {
+            if let Some(end) = append {
+                watch.begin(end);
+                *outgrown = slot.take();
+            }
             *slot = None;
         } else if added {
             watch.added.insert(id.clone());
@@ -4268,33 +4409,36 @@ impl lines::Document for Ledger {
     }
 
     fn resume_from(&mut self, previous: &mut Self) -> bool {
+        // Only after an append that failed is it known which lines `previous` has and `self` has not.
+        let append = previous.append();
         let sessions = previous.sessions.get_mut().unwrap();
-        if !sessions.others.is_empty() || previous.offers_since.get_mut().unwrap().is_some() {
+        let offers = previous.offers_since.get_mut().unwrap();
+        if append.is_none() && (!sessions.others.is_empty() || offers.is_some()) {
             return false;
         }
-        self.sessions.get_mut().unwrap().current = sessions.current;
-        if let Some(mut watch) = previous.watch.get_mut().unwrap().take() {
-            let mut id = watch.prefix.clone();
-            let mut inverse = Vec::new();
-            {
-                let mut read = self.phase_views();
-                for i in 0..watch.range.as_ref().map_or(watch.slots.len(), |r| r.len) {
-                    id.truncate(watch.prefix.len());
-                    watch.append_id(&mut id, i, &mut inverse);
-                    if let Some((phase, doubt)) = read(&id) {
-                        watch.record_at(i, phase, doubt);
-                    }
-                }
-            }
-            *self.watch.get_mut().unwrap() = Some(watch);
+        sessions.flush();
+        let mut others = std::mem::take(&mut sessions.others);
+        let mut active = Watches {
+            cursor: 0,
+            phases: previous.watch.get_mut().unwrap().take(),
+            activity: previous.activity_watch.get_mut().unwrap().take(),
+            offers: offers.take(),
+            outgrown: previous.outgrown_offers.take(),
+        };
+        for watches in others.values_mut().chain([&mut active]) {
+            watches.resume(self, append);
         }
-        if let Some(mut activity) = previous.activity_watch.get_mut().unwrap().take() {
-            activity.pending.clear();
-            for (i, slot) in activity.slots.iter_mut().enumerate() {
-                slot.pending = true;
-                activity.pending.push(i);
-            }
-            *self.activity_watch.get_mut().unwrap() = Some(activity);
+        let current = sessions.current;
+        let sessions = self.sessions.get_mut().unwrap();
+        (sessions.current, sessions.others) = (current, others);
+        sessions.flush();
+        *self.watch.get_mut().unwrap() = active.phases;
+        *self.activity_watch.get_mut().unwrap() = active.activity;
+        *self.offers_since.get_mut().unwrap() = active.offers;
+        if let Some(end) = append {
+            // A claim that only the failed append changed is visited too, and is found as it was.
+            let outgrown = previous.outgrown_claims.take().filter(|(at, _)| *at == end).map(|(_, claims)| claims);
+            *self.tracked.get_mut().unwrap() = previous.tracked.get_mut().unwrap().take().or(outgrown);
         }
         true
     }
@@ -4772,6 +4916,7 @@ impl Ledger {
             self.state.phase_totals[old.phase.bucket(old.is_doubted)] -= 1;
         }
         if let Some(old) = before.as_ref().filter(|c| c.phase == Phase::Offered) {
+            debug_assert_ne!(phase, Phase::Offered, "{id} would be told as added, which it was");
             self.demand_changed(&id, old, false);
             self.exact_offer_changed(old, false);
             self.offer_changed(&id, false);
