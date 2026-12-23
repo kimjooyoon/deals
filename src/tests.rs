@@ -1292,13 +1292,17 @@ fn a_failed_archive_never_commits_part_of_an_event() {
 }
 
 pub(crate) fn saved(ledger: &mut Ledger) -> (Vec<u64>, Vec<u8>) {
+    ledger.settle();
+    written(ledger.parts())
+}
+
+pub(crate) fn written(parts: Vec<&mut dyn lines::Part>) -> (Vec<u64>, Vec<u8>) {
     let name = format!("deals-saved-{}-{:?}", std::process::id(), std::thread::current().id());
     let path = std::env::temp_dir().join(name);
     let mut file = std::fs::File::options().read(true).write(true).create_new(true).open(&path).unwrap();
     std::fs::remove_file(path).unwrap();
-    ledger.settle();
     let mut at = 0;
-    let ends = ledger.parts().into_iter().map(|part| {
+    let ends = parts.into_iter().map(|part| {
         at = part.save(&file, at, false).unwrap();
         at
     });

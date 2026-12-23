@@ -2216,6 +2216,12 @@ pub struct Ledger {
     lists: Map<()>,
     ids: ListIds,
     changed: HashMap<Name, Vec<Name>>,
+    /// How many keys were put into the lists one by one since they were last built or packed.
+    listed: usize,
+    /// Whether keys left the lists in one sweep since then.
+    is_swept: bool,
+    /// Whether the orders that end now have left the lists already.
+    is_sweeping: bool,
     rebuild: bool,
     over: Log<Receipt>,
     purchases: Map<Purchases>,
@@ -4336,7 +4342,7 @@ impl lines::Document for Ledger {
             let (ids, ranks) = ListIds::choose(&self.open.rows, count);
             self.ids = ids;
             let lists = if self.ids.dictionary.prefixes.len() > 1 { 5 } else { 4 };
-            self.lists = Map::build_set(count * lists, |add| {
+            let lists = Map::build_set(count * lists, |add| {
                 let mut n = 0;
                 for (id, OpenRow(claim)) in self.open.rows.from("") {
                     let short = if ranks {
@@ -4357,6 +4363,7 @@ impl lines::Document for Ledger {
                     claim.each_list(id, add);
                 }
             });
+            self.replace_lists(lists);
             return;
         }
         for (id, before) in std::mem::take(&mut self.changed) {
@@ -4365,13 +4372,18 @@ impl lines::Document for Ledger {
                 .get(&id)
                 .map_or(Vec::new(), |claim| claim.lists(self.ids.encode(&id).as_deref().unwrap_or(&id)));
             before.iter().filter(|place| !after.contains(place)).for_each(|place| self.lists.remove(place));
-            after.into_iter().filter(|place| !before.contains(place)).for_each(|place| self.lists.insert(place, ()));
+            after.into_iter().filter(|place| !before.contains(place)).for_each(|place| self.list_place(place));
         }
     }
 
     fn parts(&mut self) -> Vec<&mut dyn Part> {
         self.audited.take();
         self.prepare_lists();
+        if std::mem::take(&mut self.is_swept) {
+            // As if the keys that were swept out had only been marked, and left with this packing.
+            self.lists.retain_keys(|_| true);
+        }
+        self.listed = 0;
         let mut parts = self.over.parts();
         parts.extend(self.people.parts());
         parts.extend(self.purchases.parts());
@@ -4493,15 +4505,6 @@ impl lines::Document for Ledger {
                 *shared = Shared::Asked;
             }
         }
-        // Building the lists anew costs less than moving at least half of the open orders in them one by one.
-        let most = ended.len() * 2;
-        if (change.expires_rewards || has_funds)
-            && ended.len() >= 1024
-            && self.open.rows.prefix_len("", most + 1) <= most
-        {
-            self.changed = HashMap::new();
-            self.rebuild = true;
-        }
         let already_removed = change.day
             && ended.len() >= 1024
             && self.changed.is_empty()
@@ -4544,6 +4547,11 @@ impl lines::Document for Ledger {
                 if ids.plain() { keep(raw) } else { keep(ids.decode(std::str::from_utf8(raw).unwrap()).as_bytes()) }
             });
         }
+        if already_removed {
+            (self.listed, self.is_swept) = (0, false);
+        } else {
+            self.is_sweeping = self.sweep(&ended);
+        }
         if change.day && has_funds {
             self.end_funds(self.day + 1);
         }
@@ -4575,6 +4583,7 @@ impl lines::Document for Ledger {
                 }
             }
         }
+        self.is_sweeping = false;
         Ok(())
     }
 }
@@ -4790,10 +4799,12 @@ impl Ledger {
         let was_due = before.as_ref().and_then(|claim| claim.due(key));
         if was_due != is_due {
             was_due.into_iter().for_each(|place| self.lists.remove_owned(place));
-            is_due.into_iter().for_each(|place| self.lists.insert(place, ()));
+            is_due.into_iter().for_each(|place| self.list_place(place));
         }
         if !self.rebuild {
-            if is_over {
+            if is_over && self.is_sweeping {
+                debug_assert!(!self.changed.contains_key(&id));
+            } else if is_over {
                 if let Some(places) = self.changed.remove(&id) {
                     for place in places {
                         self.lists.remove_owned(place);
@@ -4811,6 +4822,45 @@ impl Ledger {
                 }
             }
         }
+    }
+
+    fn list_place(&mut self, place: Name) {
+        self.listed += 1;
+        self.lists.insert(place, ());
+    }
+
+    fn replace_lists(&mut self, lists: Map<()>) {
+        (self.lists, self.listed, self.is_swept) = (lists, 0, false);
+    }
+
+    /// Takes the keys of all orders that end out of the lists in one pass, if they are many.
+    /// Taking them one by one marks them, and marked keys leave at the next packing, which then sorts what is there.
+    /// So the saved bytes are the same if at least one key would be marked and not only taken from those that were
+    /// put in since the last packing: hence more keys have to leave than were put in.
+    fn sweep(&mut self, ended: &[(Name, Ending)]) -> bool {
+        #[cfg(test)]
+        if ONE_BY_ONE.get() {
+            return false;
+        }
+        if ended.len() < 1024 || self.rebuild || !self.changed.is_empty() {
+            return false;
+        }
+        let is_over = |end: &Ending| !matches!(end, Ending::Other(claim) if !claim.phase.is_over());
+        let gone: HashSet<&[u8]> = ended.iter().filter(|(_, end)| is_over(end)).map(|(id, _)| id.as_bytes()).collect();
+        let most = gone.len() * 32;
+        if gone.len() < 1024 || gone.len() <= self.listed || self.lists.prefix_len("", most + 1) > most {
+            return false;
+        }
+        let ids = &self.ids;
+        let mut buffer = String::new();
+        self.lists.retain_keys(|key| {
+            let raw = key.rsplit(|b| *b == b' ').next().unwrap();
+            !gone.contains(ids.expand_into(std::str::from_utf8(raw).unwrap(), &mut buffer).as_bytes())
+        });
+        self.is_swept = true;
+        #[cfg(test)]
+        SWEPT.set(SWEPT.get() + 1);
+        true
     }
 }
 
@@ -5091,10 +5141,56 @@ pub(crate) fn amount(digits: &str) -> Result<u64, String> {
 }
 
 #[cfg(test)]
-thread_local! { pub(crate) static FAIL_ARCHIVE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+thread_local! {
+    pub(crate) static FAIL_ARCHIVE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Takes each key from the lists by itself, as the reference for taking many at once.
+    pub(crate) static ONE_BY_ONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How often many keys were taken from the lists at once.
+    pub(crate) static SWEPT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[cfg(test)]
 impl Ledger {
+    /// The saved bytes of each field.
+    pub(crate) fn fields(&mut self) -> Vec<(&'static str, Vec<u8>)> {
+        lines::Document::settle(self);
+        // Packs what is saved, and picks the ids.
+        lines::Document::parts(self);
+        fn all<'a>(parts: impl IntoIterator<Item = &'a mut dyn Part>) -> Vec<&'a mut dyn Part> {
+            parts.into_iter().collect()
+        }
+        let fields = [
+            ("over", all(self.over.parts())),
+            ("people", all(self.people.parts())),
+            ("purchases", all(self.purchases.parts())),
+            ("committed", all(self.committed.parts())),
+            ("sources", all(self.sources.parts())),
+            ("source_rows", vec![&mut self.source_rows]),
+            ("funds", all(self.funds.parts())),
+            ("fund_lists", all(self.fund_lists.parts())),
+            ("undecided", all(self.undecided.parts())),
+            ("lost", all(self.lost.parts())),
+            ("open.rows", all(self.open.rows.parts())),
+            ("open.proofs", vec![&mut self.open.proofs]),
+            ("open.counts", vec![&mut self.open.counts]),
+            ("lists", all(self.lists.parts())),
+            ("ids.dictionary", vec![&mut self.ids.dictionary]),
+            ("ids.ranges", vec![&mut self.ids.ranges]),
+            ("ids.bytes", vec![&mut self.ids.bytes]),
+            ("state", vec![&mut self.state]),
+        ];
+        fields.into_iter().map(|(name, parts)| (name, crate::tests::written(parts).1)).collect()
+    }
+
+    /// The keys of the lists with the ids they stand for.
+    pub(crate) fn listed(&self) -> Vec<String> {
+        let full = |key: &str| {
+            let (list, raw) = key.rsplit_once(' ').unwrap();
+            format!("{list} {}", self.ids.decode(raw))
+        };
+        self.lists.from("").map(|(key, ())| full(key)).collect()
+    }
+
     fn edits(&self, marker: &mut ClaimMarker) -> Option<BTreeMap<Name, Option<(Phase, Name)>>> {
         let mut edits = BTreeMap::new();
         self.visit_claim_changes(marker, |_, id, prior| {

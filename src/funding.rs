@@ -391,7 +391,7 @@ fn cost_input(n: usize, joined: usize, is_reserved: bool) -> String {
     // Spread over all offers, so that those in funds don't lie next to each other.
     for at in 0..joined {
         let i = at * (n / joined);
-        text += &format!("join o{i} u{i} f{} 900 2 3 10\n", at / 100);
+        text += &format!("join o{i} u{i} f{} 9 2 3 10\n", at / 100);
     }
     let funds = if is_reserved { joined.div_ceil(100) } else { 0 };
     (0..funds).for_each(|f| text += &format!("reserve f{f} m r{f}\n"));
@@ -426,6 +426,80 @@ fn lists_stay_right_when_a_season_or_a_day_ends_most_offers_at_once() {
                 lists_are_right(&l, line);
             }
         }
+    }
+}
+
+#[test]
+fn taking_many_orders_at_once_leaves_what_taking_each_by_itself_leaves() {
+    use crate::ledger::{ONE_BY_ONE, SWEPT};
+    for ends in [50, 1023, 1024, 1025] {
+        for (joined, is_reserved) in [(0, false), (ends / 2, false), (ends, false), (ends / 2, true), (ends, true)] {
+            for kept in [0, 100, ends - 1, ends, ends + 1] {
+                let mut text = cost_input(ends, joined, is_reserved);
+                (0..kept).for_each(|i| text += &format!("deposit v{i} 9\noffer k{i} v{i} 9\n"));
+                // With the lists as they are after the events, and as a snapshot packs them.
+                for (event, is_packed) in [("season", false), ("season", true), ("day\nday\nday", false)] {
+                    let gone = match event {
+                        "season" if is_reserved => ends - joined,
+                        "season" => ends,
+                        _ => joined,
+                    };
+                    let after = |one_by_one: bool| {
+                        ONE_BY_ONE.set(one_by_one);
+                        SWEPT.set(0);
+                        let mut l = ledger();
+                        text.lines().for_each(|line| l.add(0, line).unwrap());
+                        l.settle();
+                        if is_packed {
+                            l.fields();
+                        }
+                        event.lines().for_each(|line| l.add(0, line).unwrap());
+                        let swept = usize::from(!one_by_one && gone >= 1024);
+                        assert_eq!(SWEPT.get(), swept, "{ends} {joined} {is_reserved} {kept} {event:?}");
+                        l
+                    };
+                    // What comes later is the same too, whether or not something was saved in between.
+                    for later in ["", "deposit x 99\noffer a0 x 5\noffer z x 4\nday\ncancel k2 v2\noffer k x 9"] {
+                        let [mut many, mut each] = [false, true].map(|one_by_one| {
+                            let mut l = after(one_by_one);
+                            later.lines().filter(|_| kept > 99).for_each(|line| l.add(0, line).unwrap());
+                            l
+                        });
+                        ONE_BY_ONE.set(false);
+                        let case = format!("{ends} {joined} {is_reserved} {kept} {event:?} {is_packed} {}", later.len());
+                        for ((name, many), (_, each)) in many.fields().into_iter().zip(each.fields()) {
+                            assert!(many == each, "{case}: {name}");
+                        }
+                        assert!(many.listed() == each.listed(), "{case}");
+                        assert!(all_of(&many) == all_of(&each), "{case}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_failed_batch_that_takes_many_orders_at_once_leaves_the_saved_bytes_and_can_be_retried() {
+    use crate::ledger::{ONE_BY_ONE, SWEPT};
+    for (joined, before, event) in [(0, "", "season"), (1100, "", "season"), (1100, "day", "day")] {
+        let mut text = cost_input(1100, joined, false);
+        (0..300).for_each(|i| text += &format!("deposit v{i} 9\noffer k{i} v{i} 9\n"));
+        text += before;
+        let [mut tried, mut plain] = [(); 2].map(|()| {
+            let mut l = ledger();
+            text.lines().for_each(|line| l.add(0, line).unwrap());
+            l
+        });
+        SWEPT.set(0);
+        assert_eq!(fail_everywhere(&mut tried, event, 73, true), 1100_u64.div_ceil(73), "{joined} {event}");
+        assert_eq!(SWEPT.get(), 1, "{joined} {event}");
+        saved(&mut plain);
+        ONE_BY_ONE.set(true);
+        plain.add(0, event).unwrap();
+        ONE_BY_ONE.set(false);
+        assert!(saved(&mut tried) == saved(&mut plain), "{joined} {event}");
+        assert!(all_of(&tried) == all_of(&plain), "{joined} {event}");
     }
 }
 
