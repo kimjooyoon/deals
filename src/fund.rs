@@ -186,6 +186,36 @@ impl Ledger {
             .filter(|(_, claim)| !claim.phase.is_over())
     }
 
+    /// What the next day makes of the orders in funds.
+    #[cold]
+    pub(crate) fn day_endings(&self) -> Box<dyn Iterator<Item = (Name, Claim)> + '_> {
+        let day = self.day + 1;
+        Box::new(self.funded(day).map(move |(id, mut claim)| {
+            claim.since = day;
+            claim.phase = if claim.phase == Phase::Funding { Phase::Cancelled } else { Phase::Ignored };
+            (id, claim)
+        }))
+    }
+
+    /// What the end of a season makes of all offers of a ledger with funds. A ledger without any ends them in a loop
+    /// of its own: looking there whether each is in a fund cost it 75 instructions per offer, also if nobody looked.
+    #[cold]
+    pub(crate) fn season_endings(&self) -> Box<dyn Iterator<Item = (Name, Claim)> + '_> {
+        let others = self.list("offers", "").map(|(_, id, claim)| (id, claim));
+        let others = others.filter(|(id, claim)| claim.reward.free > 0 && self.fund_of(id).is_none());
+        let funded = self.funded(LAST_DAY).filter(|(_, claim)| claim.reward.free > 0);
+        let ended = others.map(|order| (order, false)).chain(funded.map(|order| (order, true)));
+        Box::new(ended.map(move |((id, mut claim), is_funded)| {
+            claim.reward.free = 0;
+            if is_funded && claim.phase == Phase::Offered {
+                claim.amount = claim.reward.earned;
+            } else {
+                claim = claim.ending(self.day);
+            }
+            (id, claim)
+        }))
+    }
+
     pub(crate) fn end_funds(&mut self, day: u64) {
         for (place, _) in Vec::from_iter(self.funds_until(day)) {
             self.fund_lists.remove(&format!("due {place}"));

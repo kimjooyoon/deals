@@ -59,10 +59,38 @@ pub fn us(work: impl FnOnce()) -> f64 {
     start.elapsed().as_nanos() as f64 / 1000.0
 }
 
+/// Instructions this process has retired, which other programs on the machine hardly change. None without a counter.
+pub fn instructions() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
+        let status = libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V4, usage.as_mut_ptr().cast());
+        assert_eq!(status, 0);
+        Some(usage.assume_init().ri_instructions).filter(|count| *count > 0)
+    }
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
+pub type Row = (&'static str, f64, &'static str);
+
+/// The time of this work, and its instructions where they are counted.
+pub fn cost<T>(row: &mut Vec<Row>, [time, count]: [&'static str; 2], work: impl FnOnce() -> T) -> T {
+    let mut made = None;
+    let before = instructions();
+    let took = us(|| made = Some(work()));
+    let after = instructions();
+    row.push((time, took, "us"));
+    if let Some((before, after)) = before.zip(after) {
+        row.push((count, (after - before) as f64 / 1000.0, "kinstr"));
+    }
+    made.unwrap()
+}
+
 const CASE: &str = "DEALS_CASE";
 pub const PROCESSES: usize = 7;
 
-pub fn alone(test: &str, cases: &[String], work: impl Fn(&str) -> Vec<(&'static str, f64, &'static str)>) {
+pub fn alone(test: &str, cases: &[String], work: impl Fn(&str) -> Vec<Row>) {
     if let Ok(case) = std::env::var(CASE) {
         work(&case).iter().for_each(|(name, value, unit)| println!("\nalone {name} {value} {unit}"));
         return;

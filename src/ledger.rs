@@ -6,7 +6,7 @@ use lines::{Log, Map, Name, Part, Prior, Signer, Text, Whole, name};
 use serde::{Deserialize, Serialize};
 
 use crate::check;
-use crate::fund::{Fund, Funded, LAST_DAY};
+use crate::fund::{Fund, Funded};
 use crate::pool::{DemandGroup, Pool, Shared};
 use crate::rules::{BOND_MULTIPLE, FEE_PERCENT, JUDGE_WINDOW, WINDOW};
 
@@ -3173,7 +3173,7 @@ struct Change {
     check: Option<(String, String)>,
     day: bool,
     expires_rewards: bool,
-    fund: Option<Funded>,
+    fund: Option<Box<Funded>>,
 }
 
 impl<N> Claim<N> {
@@ -3273,7 +3273,7 @@ impl Claim {
         record.map(Some)
     }
 
-    fn ending(mut self, day: u64) -> Self {
+    pub(crate) fn ending(mut self, day: u64) -> Self {
         self.since = day;
         self.phase = match self.phase {
             Phase::Offered | Phase::Funding => Phase::Cancelled,
@@ -4076,9 +4076,9 @@ impl Ledger {
                 change.moves.extend(is_objected.then_some(back));
             }
             ["join", id, who, fund, target, closes, due, earned] => {
-                change.fund = Some(self.join(id, who, fund, [target, closes, due, earned])?);
+                change.fund = Some(self.join(id, who, fund, [target, closes, due, earned])?.into());
             }
-            ["reserve", fund, who, request] => change.fund = Some(self.reserve(fund, who, request)?),
+            ["reserve", fund, who, request] => change.fund = Some(self.reserve(fund, who, request)?.into()),
             ["day"] => change.day = true,
             ["season"] => {
                 if self.issued.free == self.expired.free {
@@ -4447,12 +4447,10 @@ impl lines::Document for Ledger {
                 }
                 ended
             }
-        } else if change.expires_rewards {
+        } else if change.expires_rewards && !has_funds {
             self.settle();
             self.list("offers", "")
-                .filter(|(_, id, claim)| {
-                    claim.reward.earned < claim.amount && !(has_funds && self.fund_of(id).is_some())
-                })
+                .filter(|(.., claim)| claim.reward.earned < claim.amount)
                 .map(|(_, id, mut claim)| {
                     claim.reward.free = 0;
                     prepare(id, claim.ending(self.day))
@@ -4461,23 +4459,11 @@ impl lines::Document for Ledger {
         } else {
             Vec::new()
         };
-        if change.expires_rewards && has_funds {
-            for (id, mut claim) in self.funded(LAST_DAY).filter(|(_, claim)| claim.reward.free > 0) {
-                claim.reward.free = 0;
-                if claim.phase == Phase::Offered {
-                    claim.amount = claim.reward.earned;
-                } else {
-                    claim = claim.ending(self.day);
-                }
-                ended.push(prepare(id, claim)?);
+        if has_funds {
+            if change.expires_rewards {
+                self.settle();
             }
-        }
-        let ends_funds = change.day && has_funds;
-        if ends_funds {
-            let day = self.day + 1;
-            for (id, mut claim) in self.funded(day) {
-                claim.since = day;
-                claim.phase = if claim.phase == Phase::Funding { Phase::Cancelled } else { Phase::Ignored };
+            for (id, claim) in if change.day { self.day_endings() } else { self.season_endings() } {
                 ended.push(prepare(id, claim)?);
             }
         }
@@ -4486,8 +4472,8 @@ impl lines::Document for Ledger {
             Some((_, claim)) => claim.archive(|claim| self.over.prepare_next(claim))?,
             None => None,
         };
-        let (fund, funded) = change.fund.take().map(|(name, fund, orders)| ((name, fund), orders)).unzip();
-        let funded = funded.unwrap_or_default();
+        let fund = change.fund.take();
+        let funded = fund.as_ref().map_or(&[][..], |fund| &fund.2);
         self.track_edits(
             change
                 .claim
@@ -4506,6 +4492,15 @@ impl lines::Document for Ledger {
             if matches!(shared, Shared::Kept(_)) {
                 *shared = Shared::Asked;
             }
+        }
+        // Building the lists anew costs less than moving at least half of the open orders in them one by one.
+        let most = ended.len() * 2;
+        if (change.expires_rewards || has_funds)
+            && ended.len() >= 1024
+            && self.open.rows.prefix_len("", most + 1) <= most
+        {
+            self.changed = HashMap::new();
+            self.rebuild = true;
         }
         let already_removed = change.day
             && ended.len() >= 1024
@@ -4549,15 +4544,16 @@ impl lines::Document for Ledger {
                 if ids.plain() { keep(raw) } else { keep(ids.decode(std::str::from_utf8(raw).unwrap()).as_bytes()) }
             });
         }
-        if ends_funds {
+        if change.day && has_funds {
             self.end_funds(self.day + 1);
         }
         self.apply(change, Archived::Single(archive));
-        if let Some((name, fund)) = fund {
-            self.put_fund(name, fund, &funded);
-        }
-        for order in funded {
-            self.apply(Change { claim: Some(order), ..Change::default() }, Archived::Single(None));
+        if let Some(fund) = fund {
+            let (name, fund, orders) = *fund;
+            self.put_fund(name, fund, &orders);
+            for order in orders {
+                self.apply(Change { claim: Some(order), ..Change::default() }, Archived::Single(None));
+            }
         }
         let mut ended = ended.into_iter();
         while let Some((id, ending)) = ended.next() {

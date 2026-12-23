@@ -381,6 +381,236 @@ fn replay_fund_round() {
     lines::dice::replay("DEALS_FUND_ROUND", ROUNDS, fund_round);
 }
 
+/// Offers of 1 free token and 10 others, each of its own payer. `joined` of them are in funds of 100.
+fn cost_input(n: usize, joined: usize, is_reserved: bool) -> String {
+    let proof = sha(b"x");
+    let mut text = String::new();
+    for i in 0..n {
+        text += &format!("deposit u{i} 10\ngrant u{i} 1\noffer o{i} u{i} 11 sha256-{proof}\n");
+    }
+    // Spread over all offers, so that those in funds don't lie next to each other.
+    for at in 0..joined {
+        let i = at * (n / joined);
+        text += &format!("join o{i} u{i} f{} 900 2 3 10\n", at / 100);
+    }
+    let funds = if is_reserved { joined.div_ceil(100) } else { 0 };
+    (0..funds).for_each(|f| text += &format!("reserve f{f} m r{f}\n"));
+    text
+}
+
+#[test]
+fn lists_stay_right_when_a_season_or_a_day_ends_most_offers_at_once() {
+    for (joined, is_reserved) in [(0, false), (100, false), (1100, false), (100, true), (1100, true)] {
+        // Some offers outlive it, as they hold no free tokens or are in no fund.
+        let mut text = cost_input(1100, joined, is_reserved);
+        (0..300).for_each(|i| text += &format!("deposit v{i} 9\noffer k{i} v{i} 9\n"));
+        for event in ["season", "day\nday\nday"] {
+            let mut l = ledger();
+            text.lines().for_each(|line| l.add(0, line).unwrap());
+            l.settle();
+            // A change that the lists don't show yet.
+            l.add(0, "cancel k7 v7").unwrap();
+            event.lines().for_each(|line| l.add(0, line).unwrap());
+            l.settle();
+            lists_are_right(&l, event);
+            earned_and_free_kept(&l, event);
+            let open = l.claims().values().filter(|claim| claim.phase == Phase::Offered).count();
+            let expected = match event {
+                "season" if is_reserved => 299 + joined,
+                "season" => 299,
+                _ => 299 + 1100 - joined,
+            };
+            assert_eq!(open, expected, "{joined} {is_reserved} {event}");
+            for line in ["offer z v7 5", "deposit m 100", "claim k8 m", "day", "cancel k9 v9"] {
+                add(&mut l, line).unwrap();
+                lists_are_right(&l, line);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "a measurement"]
+fn fund_cost() {
+    use crate::ledger::FAIL_ARCHIVE;
+    use crate::weigh::{Row, alone, cost, heap};
+    let states = ["0.none", "10.waiting", "100.waiting", "10.reserved", "100.reserved"];
+    let cases: Vec<_> = [1000, 100_000].iter().flat_map(|n| states.map(|state| format!("{n}.{state}"))).collect();
+    fn spent<T>(row: &mut Vec<Row>, name: &'static str, work: impl FnOnce() -> T) -> T {
+        let names = ["work", "allocations", "held"].map(|what| &*format!("{name}.{what}").leak());
+        row.reserve(4);
+        let (made, [held, _, allocations]) = heap(|| cost(row, [name, names[0]], work));
+        row.extend([(names[1], allocations as f64, "allocations"), (names[2], held as f64, "bytes")]);
+        made
+    }
+    alone("funding::fund_cost", &cases, |case| {
+        let [n, share, state] = case.split('.').collect::<Vec<_>>()[..] else { panic!("{case}") };
+        let (n, is_reserved) = (n.parse::<usize>().unwrap(), state == "reserved");
+        let joined = n * share.parse::<usize>().unwrap() / 100;
+        let text = cost_input(n, joined, is_reserved);
+        let built = || {
+            let mut market = ledger();
+            text.lines().for_each(|line| market.add(0, line).unwrap_or_else(|e| panic!("{line}: {e}")));
+            market.settle();
+            market
+        };
+        let mut row = Vec::new();
+        let mut seasoned = spent(&mut row, "build", built);
+        let mut ended = built();
+        spent(&mut row, "season", || add(&mut seasoned, "season").unwrap());
+        spent(&mut row, "day", || add(&mut ended, "day").unwrap());
+        (0..usize::from(is_reserved)).for_each(|_| add(&mut ended, "day").unwrap());
+        let reserved = if is_reserved { joined } else { 0 };
+        for (event, archived, names) in
+            [("season", n - reserved, ["season.fail", "season.retry"]), ("day", joined, ["end.fail", "end.retry"])]
+        {
+            if archived == 0 {
+                continue;
+            }
+            let mut again = (event == "season").then(built);
+            let failed = again.as_mut().unwrap_or(&mut ended);
+            FAIL_ARCHIVE.set(archived);
+            spent(&mut row, names[0], || failed.add(0, event).unwrap_err());
+            assert_eq!(FAIL_ARCHIVE.get(), 0);
+            spent(&mut row, names[1], || add(failed, event).unwrap());
+            if let Some(mut again) = again {
+                assert_eq!(saved(&mut again), saved(&mut seasoned));
+            }
+        }
+        if !is_reserved {
+            assert!(seasoned.claims().values().all(|claim| claim.phase == Phase::Cancelled));
+        }
+        assert_eq!(ended.claims().values().filter(|claim| claim.phase.is_over()).count(), joined);
+
+        let folder = Folder::new("fund-cost");
+        std::fs::write(folder.0.join("a.deals"), &text).unwrap();
+        spent(&mut row, "replay", || _ = folder.open("a.deals").read().unwrap());
+        let mut store = folder.open("a.deals");
+        spent(&mut row, "reopen", || _ = store.read().unwrap());
+        spent(&mut row, "write", || _ = store.add("deposit m 1").unwrap());
+        // What was applied before the refusal goes, and with it the ledger in memory.
+        spent(&mut row, "write.fail", || _ = store.add("deposit m 1\nreserve none m r").unwrap_err());
+        spent(&mut row, "write.retry", || _ = store.add("deposit m 1").unwrap());
+        assert_eq!(has(store.read().unwrap(), "m"), (0, 2));
+        row
+    });
+}
+
+/// Two programs with one type name, which read and save a ledger each in its own way.
+macro_rules! version {
+    ($source:expr, $has_funds:expr) => {{
+        struct Version(Ledger);
+
+        impl Document for Version {
+            const SOURCE: &'static str = $source;
+            const VALIDATES_ON_ADD: bool = Ledger::VALIDATES_ON_ADD;
+
+            fn new(text: lines::Text) -> Self {
+                Version(Ledger::new(text))
+            }
+
+            fn text(&mut self) -> &mut lines::Text {
+                self.0.text()
+            }
+
+            fn check(&self, line: &str) -> Result<(), String> {
+                self.0.check(line)
+            }
+
+            fn add(&mut self, at: u64, line: &str) -> Result<(), String> {
+                REPLAYED.set(REPLAYED.get() + 1);
+                self.0.add(at, line)
+            }
+
+            fn settle(&mut self) {
+                self.0.settle()
+            }
+
+            fn parts(&mut self) -> Vec<&mut dyn lines::Part> {
+                let place = |part: &&mut dyn lines::Part| std::ptr::from_ref(&**part).addr();
+                let mut funds: Vec<_> = self.0.funds.parts().iter().map(place).collect();
+                funds.extend(self.0.fund_lists.parts().iter().map(place));
+                let mut parts = self.0.parts();
+                parts.retain(|part| $has_funds || !funds.contains(&place(part)));
+                parts
+            }
+
+            fn signer<'a>(&self, line: &'a str) -> lines::Signer<'a> {
+                self.0.signer(line)
+            }
+        }
+
+        let name = std::any::type_name::<Version>();
+        (
+            name,
+            |folder: &Folder| {
+                let file = folder.0.join("a.deals");
+                Store::<Version>::with_keys(file.to_str().unwrap(), folder.0.join("keys"))
+                    .with_cache(folder.0.join("cache"))
+            },
+            |version: &Version| all_of(&version.0),
+        )
+    }};
+}
+
+thread_local! { static REPLAYED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+fn all_of(ledger: &Ledger) -> impl PartialEq + std::fmt::Debug + use<> {
+    let funds: Vec<_> = ledger.live_funds("").map(|(_, name)| (ledger.fund(&name), ledger.raised(&name))).collect();
+    let lists = ["offers", "proof", "work", "mine", "due", "of"].map(|list| ledger.list(list, "").collect::<Vec<_>>());
+    let told = ["audit", "funds"].map(|question| ask(ledger, question, ""));
+    (ledger.claims(), ledger.places().collect::<Vec<_>>(), ledger.phase_totals(), funds, lists, told)
+}
+
+#[test]
+fn a_snapshot_from_before_funds_is_rebuilt_once_and_then_answers_like_a_replay() {
+    let folder = Folder::new("fund-upgrade");
+    let proof = sha(b"x");
+    let mut text = "deposit p 9000\ndeposit q 9000\ndeposit m 9000\ngrant p 300\n".to_string();
+    for i in 0..600 {
+        let payer = ["p", "q"][i % 2];
+        text += &format!("offer o{i} {payer} 10 sha256-{proof}\noffer w{i} {payer} 9\n");
+    }
+    text += "claim w1 m\nclaim w2 m\nprove o7 m 78\ncancel o9 q\nseason\nday\n";
+    std::fs::write(folder.0.join("a.deals"), &text).unwrap();
+    let count = text.lines().count();
+    let snapshots = || {
+        let files = std::fs::read_dir(folder.0.join("cache")).unwrap().map(|file| file.unwrap().path());
+        files.filter(|path| path.extension().is_some_and(|kind| kind == "lines")).count()
+    };
+    let (before, open_before, answers_before) = version!("the program before funds", false);
+    let (after, open, answers) = version!(Ledger::SOURCE, true);
+    assert_eq!(before, after, "only their sources tell their snapshots apart");
+    let replayed = |lines: usize, what: &str| assert_eq!(REPLAYED.replace(0), lines, "{what}");
+    let old = answers_before(open_before(&folder).read().unwrap());
+    replayed(count, "the old program read all");
+    assert!(answers_before(open_before(&folder).read().unwrap()) == old);
+    replayed(0, "it kept a snapshot");
+    assert_eq!(snapshots(), 1);
+
+    let replay = |text: &str| {
+        let mut plain = ledger();
+        let mut at = 0;
+        for line in text.lines() {
+            plain.add(at, line).unwrap();
+            plain.settle();
+            at += line.len() as u64 + 1;
+        }
+        all_of(&plain)
+    };
+    assert!(answers(open(&folder).read().unwrap()) == replay(&text));
+    replayed(count, "the new program doesn't take the old snapshot");
+    assert_eq!(snapshots(), 2);
+    let mut store = open(&folder);
+    assert!(answers(store.read().unwrap()) == replay(&text));
+    replayed(0, "it rebuilt only once");
+    let more = "join o11 q f 9 3 5 10\nreserve f m r\njoin o13 q g 90 3 5 10\nday\nprove o11 m 78\nday\n";
+    store.add(more).unwrap();
+    text += more;
+    assert!(answers(store.read().unwrap()) == replay(&text));
+    assert!(answers(open(&folder).read().unwrap()) == replay(&text));
+}
+
 #[test]
 fn large_funds_keep_the_lists_through_bulk_changes_and_a_restart() {
     let folder = Folder::new("fund-large");

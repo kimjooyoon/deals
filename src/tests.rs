@@ -1382,20 +1382,30 @@ fn settling() {
     let cases = ["day.1", "day.1000", "day.10000", "season.0", "season.50", "season.100"].map(String::from);
     crate::weigh::alone("tests::settling", &cases, |case| {
         use crate::ledger::FAIL_ARCHIVE;
-        use crate::weigh::{peak, us};
+        use crate::weigh::{cost, peak};
         let (event, size) = case.split_once('.').unwrap();
         let size: usize = size.parse().unwrap();
         let (n, short, ends) = if event == "day" { (size, 0, size) } else { (10_000, size * 100, size * 100) };
         let text = settlement_input(n, event, short);
         let mut ledger = run(&text);
         let before = peak();
-        let settled = us(|| add(&mut ledger, event).unwrap());
-        let mut row = vec![("settle", settled, "us"), ("rss", peak(), "MB"), ("rss.added", peak() - before, "MB")];
+        let mut row = Vec::new();
+        cost(&mut row, ["settle", "settle.work"], || add(&mut ledger, event).unwrap());
+        row.extend([("rss", peak(), "MB"), ("rss.added", peak() - before, "MB")]);
         if ends > 0 {
             let mut failed = run(&text);
-            FAIL_ARCHIVE.set(ends);
-            row.push(("fail", us(|| assert!(failed.add(0, event).is_err())), "us"));
-            row.push(("retry", us(|| add(&mut failed, event).unwrap()), "us"));
+            let mut fail = |ledger: &mut Ledger, names| {
+                FAIL_ARCHIVE.set(ends);
+                cost(&mut row, names, || assert!(ledger.add(0, event).is_err()));
+            };
+            fail(&mut failed, ["fail", "fail.work"]);
+            // The first one also fetches code that nothing ran before.
+            (0..20_000).step_by(ends).for_each(|_| {
+                FAIL_ARCHIVE.set(ends);
+                failed.add(0, event).unwrap_err();
+            });
+            fail(&mut failed, ["fail.again", "fail.again.work"]);
+            cost(&mut row, ["retry", "retry.work"], || add(&mut failed, event).unwrap());
             assert_eq!(saved(&mut failed), saved(&mut ledger));
             let folder = std::env::temp_dir().join(format!("deals-settling-{}", std::process::id()));
             std::fs::create_dir(&folder).unwrap();
@@ -1406,7 +1416,7 @@ fn settling() {
             FAIL_ARCHIVE.set(ends);
             store.add(event).unwrap_err();
             let mut fresh = Store::<Ledger>::with_keys(&file, folder.join("keys"));
-            row.push(("reopen", us(|| _ = fresh.add(event).unwrap()), "us"));
+            cost(&mut row, ["reopen", "reopen.work"], || _ = fresh.add(event).unwrap());
             std::fs::remove_dir_all(folder).unwrap();
         }
         row
@@ -2911,7 +2921,7 @@ fn batch_settlement_cost() {
         .collect();
     crate::weigh::alone("tests::batch_settlement_cost", &cases, |case| {
         use crate::ledger::FAIL_ARCHIVE;
-        use crate::weigh::{heap, peak, us};
+        use crate::weigh::{cost, heap, peak};
         let words: Vec<&str> = case.split('.').collect();
         let (event, n, share): (_, usize, usize) = (words[0], words[1].parse().unwrap(), words[2].parse().unwrap());
         let text = batch_input(n, event, share);
@@ -2923,8 +2933,9 @@ fn batch_settlement_cost() {
         };
         let mut market = built();
         let before = peak();
-        let mut settled = 0.0;
-        let ((), [_, _, allocations]) = heap(|| settled = us(|| market.add(0, event).unwrap()));
+        let mut row = Vec::with_capacity(8);
+        let ((), [_, _, allocations]) =
+            heap(|| cost(&mut row, ["settle", "settle.work"], || market.add(0, event).unwrap()));
         let after = peak();
         market.settle();
         let done = saved(&mut market);
@@ -2953,12 +2964,12 @@ fn batch_settlement_cost() {
         same(open().read().unwrap());
         std::fs::remove_dir_all(folder).unwrap();
         let digest = u64::from_str_radix(&sha(&done.1)[..12], 16).unwrap();
-        vec![
-            ("settle", settled, "us"),
+        row.extend([
             ("allocations", allocations as f64, "allocations"),
             ("rss", after, "MB"),
             ("rss.added", after - before, "MB"),
             ("saved", digest as f64, "digest"),
-        ]
+        ]);
+        row
     });
 }
