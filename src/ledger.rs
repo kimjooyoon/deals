@@ -58,6 +58,11 @@ impl Purse {
         self.free + self.earned
     }
 
+    /// Nothing if it is more than a ledger can count, at which the ledger itself stops.
+    pub(crate) fn plus(self, other: Purse) -> Option<Purse> {
+        Some(Purse { free: self.free.checked_add(other.free)?, earned: self.earned.checked_add(other.earned)? })
+    }
+
     pub fn split_fee(mut self) -> (Purse, Purse) {
         let charge = self.take(fee(self.sum())).unwrap_or_default();
         (charge, self)
@@ -5334,6 +5339,12 @@ thread_local! {
 
 #[cfg(test)]
 impl Ledger {
+    /// As after so many lines that nobody can wait for them: this is with somebody, and this was withdrawn.
+    pub(crate) fn hold(&mut self, who: &str, purse: Purse, withdrawn: Purse) {
+        self.people.update(who.into(), |there| *there = Some(purse));
+        (self.state.issued, self.state.withdrawn) = (purse.plus(withdrawn).unwrap(), withdrawn);
+    }
+
     /// The saved bytes of each field.
     pub(crate) fn fields(&mut self) -> Vec<(&'static str, Vec<u8>)> {
         lines::Document::settle(self);

@@ -12,6 +12,7 @@ on:
       - src/check.rs
       - src/fund.rs
       - src/tree.rs
+      - src/waytests.rs
   pull_request:
     paths: *paths
   workflow_dispatch:

@@ -15,7 +15,8 @@ deriving instance Hashable for Purse, Phase, Order, Right, Fund, About, Value, K
 def toy : Hashing UInt64 where
   hash
     | .nothing => 7
-    | .leaf k v => mixHash (hash k) (hash v)
+    | .content k v => mixHash (hash k) (hash v)
+    | .leaf p x => mixHash (hash p) (mixHash x 13)
     | .node a s b t => mixHash (mixHash a (hash s)) (mixHash b (mixHash (hash t) 11))
   path k := (List.range 4).foldl (fun path n => path * 2 ^ 64 + (mixHash (hash k) (hash n)).toNat) 0
 

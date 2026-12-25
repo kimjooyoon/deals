@@ -38,7 +38,7 @@ theorem twice {H : Type} (outputs : List H) (f : Nat → H) (h : ∀ n, f n ∈ 
 
 theorem somewhereSaysNothing : SomewhereSaysNothing := by
   intro H outputs h c
-  obtain ⟨i, j, hn, he⟩ := twice outputs (fun n => c.hash (.leaf (.order "") { first := ⟨n, 0⟩ })) fun _ => h _
+  obtain ⟨i, j, hn, he⟩ := twice outputs (fun n => c.hash (.content (.order "") { first := ⟨n, 0⟩ })) fun _ => h _
   exact ⟨_, _, by simpa using hn, he⟩
 
 /-! ## A hash with few outputs that a proof can run -/
@@ -54,8 +54,9 @@ def keyNumber : Key → Nat
 def few : Hashing (Fin 1000003) where
   hash
     | .nothing => 1
-    | .leaf k v => Fin.ofNat _ (keyNumber k * 31337 + v.first.sum * 7919 + v.bond.sum * 104729 + v.stake.sum * 17 +
+    | .content k v => Fin.ofNat _ (keyNumber k * 31337 + v.first.sum * 7919 + v.bond.sum * 104729 + v.stake.sum * 17 +
         (v.ends.getD 0) * 31 + 5)
+    | .leaf p x => Fin.ofNat _ (p / 2 ^ 249 * 577 + x.val * 4099 + 11)
     | .node l s r t => Fin.ofNat _ (l.val * 7001 + r.val * 60013 + s.all.sum * 13 + t.all.sum * 29 + 3)
   -- By the last letter of the name: first 0 for all, and next whether it comes after `o`.
   path k := (keyNumber k % 64) * 2 ^ 249
@@ -91,7 +92,7 @@ theorem bites : Bites := by
         .ok (State.checkpoint few { tree := after }) := by decide +kernel
     exact unsound s _ _ ⟨⟨trivial, trivial⟩, trivial⟩ hc (by decide +kernel) (by decide +kernel)
   · intro h
-    rcases h {} {} (.done ()) trivial rfl with h | h
+    rcases h [] {} {} (.done ()) rfl rfl with h | h
     · cases h
     · exact absurd h (by decide +kernel)
   · intro h
@@ -132,11 +133,6 @@ theorem one_ends {leaves : List (Key × Value)} {day : Nat} (h : (leaves.any fun
   obtain ⟨e, he, h⟩ := List.any_eq_true.1 h
   obtain ⟨last, hl, h⟩ := (Option.any_eq_true _ _).1 h
   exact ⟨e, he, last, hl, of_decide_eq_true h⟩
-
-theorem stays_whole {H : Type} {c : Hashing H} {steps : List (Program Unit)} {s : State H}
-    (h : replay c {} steps = .ok s) : s.tree.IsWhole :=
-  have start : (Tree.empty : Tree H).IsWhole := trivial
-  replay_keeps (s := {}) (P := Tree.IsWhole) put_whole del_whole start h
 
 theorem replayed : replay few {} steps = .ok last := by
   unfold last

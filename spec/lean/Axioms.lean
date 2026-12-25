@@ -9,6 +9,7 @@ open Lean Elab Command
 def claims : List (Name × Name) := [
   (`Deals.sound, `Deals.Claims.Sound),
   (`Deals.complete, `Deals.Claims.Complete),
+  (`Deals.small, `Deals.Claims.Small),
   (`Deals.oneState, `Deals.Claims.OneState),
   (`Deals.found, `Deals.Claims.Found),
   (`Deals.conserved, `Deals.Claims.Conserved),

@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use lines::dice::Dice;
 
 use crate::check;
-use crate::localtests::{LINES, Pair, TEXT_RULES, line};
+use crate::localtests::{LINES, Names, Pair, TEXT_RULES, line};
 use crate::tests::{hex, sha};
 use crate::tree::{Key, Value};
 
@@ -95,7 +95,7 @@ fn cases(rounds: Range<u64>) -> (String, String) {
             cases += &format!("accepts {} {}\n", sha(program), hex(content));
         }
     }
-    let mut said = String::new();
+    let (names, mut said) = (Names::few(), String::new());
     for round in rounds {
         let (mut dice, mut pair, mut verdicts) = (Dice::for_round(1_000_000 + round), Pair::new(), String::new());
         cases += &format!("round {round}\n");
@@ -105,7 +105,7 @@ fn cases(rounds: Range<u64>) -> (String, String) {
             cases += &format!("do {line}\n");
         }
         for _ in 0..LINES {
-            for line in line(&mut dice, &pair.whole).split('\n') {
+            for line in line(&mut dice, &pair.whole, &names).split('\n') {
                 verdicts.push(if pair.add(line) { '1' } else { '0' });
                 cases += &format!("do {line}\n");
             }

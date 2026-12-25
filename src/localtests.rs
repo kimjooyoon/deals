@@ -8,7 +8,7 @@ use crate::ledger::{EVENTS, Ledger, Phase, Purse};
 use crate::local::{Checkpoint, Code, Holder, LINE_BYTES, Refusal, Step, WITNESS_BYTES};
 use crate::rules::{JUDGE_WINDOW, WINDOW};
 use crate::tests::{hex, ledger, sha};
-use crate::tree::{Hash, Key, MOST, Person, Reader, Tree, Value, write_number};
+use crate::tree::{Hash, Key, MOST, Person, Reader, Touched, Tree, Value, write_number};
 
 /// A ledger that is read as a whole, and beside it one of which each step is checked by itself.
 pub struct Pair {
@@ -67,21 +67,74 @@ impl Pair {
 pub const TEXT_RULES: &str = "has 1";
 pub const LINES: u64 = 90;
 
+/// Who and what a random ledger is about. The last three people judge most.
+pub struct Names {
+    people: Vec<String>,
+    orders: Vec<String>,
+    funds: Vec<String>,
+}
+
+fn pick(dice: &mut Dice, from: &[String]) -> String {
+    from[dice.roll(from.len() as u64) as usize].clone()
+}
+
+impl Names {
+    pub fn few() -> Self {
+        let named = |letter: &str, count: u64| (0..count).map(|n| format!("{letter}{n}")).collect();
+        Self { people: named("u", 5), orders: named("c", 60), funds: named("f", 4) }
+    }
+
+    /// Names whose paths in this ledger share their first 12 bits in two groups, beside names that share nothing: leaves
+    /// are taken out deep in the tree, beside leaves that move up far and beside branches that stay.
+    pub fn deep(ledger: &Hash) -> Self {
+        let top = |key: Key| {
+            let path = key.path(ledger);
+            u16::from(path[0]) << 4 | u16::from(path[1] >> 4)
+        };
+        let mut groups = BTreeMap::<u16, Vec<String>>::new();
+        for name in (0..1 << 16).map(|n| format!("p{n}")) {
+            groups.entry(top(Key::Person(name.as_str().into()))).or_default().push(name);
+        }
+        let mut largest: Vec<_> = groups.into_iter().collect();
+        largest.sort_by_key(|(_, names)| std::cmp::Reverse(names.len()));
+        let tops = [largest[0].0, largest[1].0];
+        let near = |kind: fn(Name) -> Key, letter: &str, count: usize| {
+            let names = (0..).map(|n| format!("{letter}{n}"));
+            names.filter(|name| tops.contains(&top(kind(name.as_str().into())))).take(count).collect::<Vec<_>>()
+        };
+        let far = |letter: &str, count: usize| (0..count).map(|n| format!("{letter}{n}")).collect::<Vec<_>>();
+        let people = [&far("q", 2)[..], &largest[1].1[..3], &largest[0].1[..5]].concat();
+        let orders = [near(Key::Order, "c", 24), far("d", 24)].concat();
+        Self { people, orders, funds: [near(Key::Fund, "f", 2), far("g", 2)].concat() }
+    }
+
+    pub fn judges(&self) -> &[String] {
+        &self.people[self.people.len() - 3..]
+    }
+
+    fn keys(&self) -> Vec<Key> {
+        let of = |names: &[String], kind: fn(Name) -> Key| -> Vec<Key> {
+            names.iter().map(|name| kind(name.as_str().into())).collect()
+        };
+        [of(&self.people, Key::Person), of(&self.orders, Key::Order), of(&self.funds, Key::Fund)].concat()
+    }
+}
+
 /// A line that is often right: names from few, amounts from the edges and between, all statements.
-pub fn line(dice: &mut Dice, ledger: &Ledger) -> String {
+pub fn line(dice: &mut Dice, ledger: &Ledger, names: &Names) -> String {
     let known = ledger.claims();
     let ids: Vec<&String> = known.keys().collect();
-    let who = |dice: &mut Dice| format!("u{}", dice.roll(5));
+    let who = |dice: &mut Dice| pick(dice, &names.people);
     let (a, b) = (who(dice), who(dice));
     let (id, about) = match dice.roll(8) {
-        0 => (format!("c{}", dice.roll(60)), None),
-        _ if ids.is_empty() => ("c0".to_string(), None),
+        0 => (pick(dice, &names.orders), None),
+        _ if ids.is_empty() => (names.orders[0].clone(), None),
         _ => {
             let id = ids[dice.roll(ids.len() as u64) as usize];
             (id.clone(), known.get(id))
         }
     };
-    let new = format!("c{}", dice.roll(60));
+    let new = pick(dice, &names.orders);
     let n = match dice.roll(12) {
         0 => [0, 1, 2, 3, 19, 20, 21, 1_000_000_000, 1_000_000_001][dice.roll(9) as usize],
         1 => 1 + dice.roll(1_000_000_000),
@@ -97,7 +150,7 @@ pub fn line(dice: &mut Dice, ledger: &Ledger) -> String {
         0 => format!("check-{}", sha(TEXT_RULES.as_bytes())),
         _ => format!("sha256-{}", sha(format!("{}", dice.roll(3)).as_bytes())),
     };
-    let judge = format!("u{}", 2 + dice.roll(3));
+    let judge = pick(dice, names.judges());
     if let Some(claim) = about.filter(|_| dice.roll(2) == 0) {
         match (claim.phase, dice.roll(4)) {
             (Phase::Offered, 0..=2) if claim.proof.is_empty() => return format!("claim {id} {maker}"),
@@ -113,16 +166,16 @@ pub fn line(dice: &mut Dice, ledger: &Ledger) -> String {
         }
     }
     match dice.roll(46) {
-        40..=43 => return join(dice, ledger, &known),
+        40..=43 => return join(dice, ledger, &known, names),
         44..=45 => {
             // Mostly one that can be reserved, if there is one.
-            let is_ready = |name: &String| {
+            let is_ready = |name: &&String| {
                 ledger
                     .fund(name)
                     .is_some_and(|fund| fund.state(ledger.day) == "open" && ledger.raised(name).1 >= fund.target)
             };
-            let ready = (0..4).map(|n| format!("f{n}")).find(is_ready).filter(|_| dice.roll(4) > 0);
-            let fund = ready.unwrap_or_else(|| format!("f{}", dice.roll(4)));
+            let ready = names.funds.iter().find(is_ready).filter(|_| dice.roll(4) > 0);
+            let fund = ready.cloned().unwrap_or_else(|| pick(dice, &names.funds));
             let by = ledger.fund(&fund).map_or(Name::default(), |fund| fund.by);
             return format!("reserve {fund} {} r{}", party(dice, Some(&*by)), dice.roll(40));
         }
@@ -182,21 +235,21 @@ pub fn line(dice: &mut Dice, ledger: &Ledger) -> String {
 }
 
 /// An offer with a proof joins a fund, mostly on the terms that the fund has.
-fn join(dice: &mut Dice, ledger: &Ledger, known: &BTreeMap<String, Claim>) -> String {
+fn join(dice: &mut Dice, ledger: &Ledger, known: &BTreeMap<String, Claim>, names: &Names) -> String {
     let fits = |claim: &Claim| claim.phase == Phase::Offered && !claim.proof.is_empty() && claim.reward.earned > 0;
     let offers: Vec<_> = known.iter().filter(|(_, claim)| fits(claim)).collect();
     if offers.is_empty() {
-        return format!("offer c{} u{} 30 sha256-{}", dice.roll(60), dice.roll(5), sha(b"1"));
+        return format!("offer {} {} 30 sha256-{}", pick(dice, &names.orders), pick(dice, &names.people), sha(b"1"));
     }
     let (id, claim) = offers[dice.roll(offers.len() as u64) as usize];
-    let funds = (0..4).map(|n| format!("f{n}")).filter_map(|name| Some((ledger.fund(&name)?, name)));
+    let funds = names.funds.iter().filter_map(|name| Some((ledger.fund(name)?, name)));
     let same = funds
         .filter(|(fund, _)| fund.state(ledger.day) == "open" && (&fund.proof, &fund.by) == (&claim.proof, &claim.by));
     let (mut terms, fund) = match same.last().filter(|_| dice.roll(6) > 0) {
-        Some((fund, name)) => ([fund.target, fund.closes, fund.due], name),
+        Some((fund, name)) => ([fund.target, fund.closes, fund.due], name.clone()),
         None => {
             let closes = ledger.day + 1 + dice.roll(4);
-            ([dice.roll(60), closes, closes + 1 + dice.roll(4)], format!("f{}", dice.roll(4)))
+            ([dice.roll(60), closes, closes + 1 + dice.roll(4)], pick(dice, &names.funds))
         }
     };
     if dice.roll(12) == 0 {
@@ -211,9 +264,9 @@ fn round(round: u64, dice: &mut Dice) -> [u64; COUNTS] {
     for judge in ["u3", "u4", "u2"].iter().take(dice.roll(4) as usize) {
         assert!(pair.add(&format!("judge {judge}")));
     }
-    let mut counts = [0; COUNTS];
+    let (names, mut counts) = (Names::few(), [0; COUNTS]);
     for _ in 0..LINES {
-        for line in line(dice, &pair.whole).split('\n') {
+        for line in line(dice, &pair.whole, &names).split('\n') {
             let steps = pair.shown.len();
             let taken = pair.add(line);
             let first = line.split_whitespace().next();
@@ -268,16 +321,24 @@ fn replay_local_round() {
     lines::dice::replay("DEALS_LOCAL_ROUND", ROUNDS, round);
 }
 
+/// Whether all of them are there after a step, or none.
+fn touching(mut paths: Vec<Hash>, stay: bool) -> Vec<Touched> {
+    paths.sort_unstable();
+    paths.into_iter().map(|path| (path, stay)).collect()
+}
+
 fn hostile_round(round: u64, dice: &mut Dice) -> [u64; 6] {
-    let mut pair = Pair::new();
+    let (mut pair, names) = (Pair::new(), Names::few());
     while pair.shown.len() < 60 {
-        for line in line(dice, &pair.whole).split('\n').take(1 + round as usize % 8) {
+        for line in line(dice, &pair.whole, &names).split('\n').take(1 + round as usize % 8) {
             pair.add(line);
         }
     }
-    let people = (0..5).map(|n| Key::Person(format!("u{n}").into()));
-    let orders = (0..60).map(|n| Key::Order(format!("c{n}").into()));
-    let keys: Vec<Key> = people.chain(orders).chain((0..4).map(|n| Key::Fund(format!("f{n}").into()))).collect();
+    lie(&pair, dice, &names)
+}
+
+/// Shows something else for every step of this ledger, and says how often that was refused.
+pub fn lie(pair: &Pair, dice: &mut Dice, names: &Names) -> [u64; 6] {
     let mut counts = [0; 6];
     let mut attack = |kind: usize, at: &Checkpoint, step: &Step, witness: &[u8], right: &Checkpoint| {
         // Whatever the witness, there is one next state or none.
@@ -302,38 +363,48 @@ fn hostile_round(round: u64, dice: &mut Dice) -> [u64; 6] {
         let (_, _, other) = &pair.shown[dice.roll(pair.shown.len() as u64) as usize];
         attack(2, at, step, other, right);
         // Two people change places, or two branches.
-        let text = |name: &str| [&[1, 2][..], name.as_bytes()].concat();
-        let (a, b) = (text(&format!("u{}", dice.roll(5))), text(&format!("u{}", dice.roll(5))));
+        let text = |name: &str| [&[1, name.len() as u8][..], name.as_bytes()].concat();
+        let (a, b) = (text(&pick(dice, &names.people)), text(&pick(dice, &names.people)));
         let mut swapped = witness.clone();
-        for place in 0..swapped.len().saturating_sub(3) {
-            if swapped[place..].starts_with(&a) {
-                swapped[place..place + 4].copy_from_slice(&b);
-            } else if swapped[place..].starts_with(&b) {
-                swapped[place..place + 4].copy_from_slice(&a);
+        for place in 0..if a.len() == b.len() { swapped.len() } else { 0 } {
+            for (one, other) in [(&a, &b), (&b, &a)] {
+                if witness[place..].starts_with(one) {
+                    swapped[place..place + one.len()].copy_from_slice(other);
+                }
             }
         }
         attack(3, at, step, &swapped, right);
         let mut from = Reader(witness);
         let length = from.number().unwrap() as usize;
         let program = from.bytes(length).unwrap();
-        let tree = Tree::read(&mut Reader(from.0), 0).unwrap();
+        let tree = Tree::read(&mut Reader(from.0), &at.first, 0).unwrap();
         if from.byte() == Ok(2) {
             let both = from.0;
-            Tree::read(&mut from, 1).unwrap();
+            Tree::read(&mut from, &at.first, 1).unwrap();
             let (left, right_side) = both.split_at(both.len() - from.0.len());
             attack(4, at, step, &[&[0, 2][..], right_side, left].concat(), right);
         }
-        // One thing that is shown, or shown not to be there, is cut off: the hash is right, and nobody may take it for
-        // nothing. That matters most for what is only read, like whether somebody judges.
-        let shown: Vec<Hash> = keys.iter().filter(|key| tree.get(key).is_ok()).map(Key::path).collect();
+        // One thing that is shown, or shown not to be there, is cut off, or shown as a leaf that is only beside the way: the
+        // hash is right, and nobody may take it for nothing. That matters most for what is only read, like whether
+        // somebody judges.
+        let mut keys = names.keys();
+        tree.each(&mut |key, _| keys.push(key.clone()));
+        keys.sort_unstable();
+        keys.dedup();
+        let is_shown = |key: &&Key| tree.get(&at.first, key).is_ok();
+        let shown: Vec<Hash> = keys.iter().filter(is_shown).map(|key| key.path(&at.first)).collect();
         for hidden in 0..shown.len() {
-            let mut rest = [&shown[..hidden], &shown[hidden + 1..]].concat();
-            rest.sort_unstable();
-            let mut lean = Vec::new();
-            write_number(&mut lean, length as u64);
-            lean.extend(program);
-            tree.show(&rest, false, 0, &mut lean);
-            attack(5, at, step, &lean, right);
+            let rest = [&shown[..hidden], &shown[hidden + 1..]].concat();
+            let mut beside = shown[hidden];
+            beside[31] ^= 1;
+            for (paths, stay) in [(rest.clone(), true), (rest.clone(), false), ([&rest[..], &[beside]].concat(), true)]
+            {
+                let mut lean = Vec::new();
+                write_number(&mut lean, length as u64);
+                lean.extend(program);
+                tree.show(&touching(paths, stay), 0, &mut lean);
+                attack(5, at, step, &lean, right);
+            }
         }
     }
     counts
@@ -366,9 +437,9 @@ fn a_reader_of_bytes_from_anybody_only_ever_refuses() {
                 _ = at.check(step, witness);
             }
         } else {
-            let tree = Tree::read(&mut Reader(any.get(1..).unwrap_or_default()), 0);
-            let root = tree.as_ref().map_or(Tree::Empty.root(), Tree::root);
             let mut at = pair.shown[3].0.clone();
+            let tree = Tree::read(&mut Reader(any.get(1..).unwrap_or_default()), &at.first, 0);
+            let root = tree.as_ref().map_or(Tree::Empty.root(), Tree::root);
             at.root = root;
             _ = at.check(&pair.shown[3].1, &any);
         }
@@ -482,24 +553,28 @@ fn whole(people: &[(&str, u64)]) -> (Tree, Vec<u8>) {
     let mut tree = Tree::default();
     for (who, earned) in people {
         let purse = Purse { free: 0, earned: *earned };
-        tree.set(Key::Person((*who).into()), Some(Value::Person(Person { purse, ..Person::default() }))).unwrap();
+        let person = Value::Person(Person { purse, ..Person::default() });
+        tree.set(&SOME, Key::Person((*who).into()), Some(person)).unwrap();
     }
-    let mut paths: Vec<Hash> = people.iter().map(|(who, _)| Key::Person((*who).into()).path()).collect();
-    paths.sort_unstable();
+    let paths = people.iter().map(|(who, _)| Key::Person((*who).into()).path(&SOME)).collect();
     let mut witness = vec![0];
-    tree.show(&paths, true, 0, &mut witness);
+    tree.show(&touching(paths, true), 0, &mut witness);
     (tree, witness)
 }
+
+/// The first line of some ledger.
+const SOME: Hash = [7; 32];
 
 fn branches(witness: &[u8]) -> [&[u8]; 2] {
     let mut from = Reader(witness.strip_prefix(&[0, 2]).unwrap());
     let both = from.0;
-    Tree::read(&mut from, 1).unwrap();
+    Tree::read(&mut from, &SOME, 1).unwrap();
     both.split_at(both.len() - from.0.len()).into()
 }
 
 fn holding(people: &[(&str, u64)]) -> Checkpoint {
     let mut at = Checkpoint::default();
+    (at.first, at.length) = (SOME, 1);
     (at.root, at.issued.earned) = (whole(people).0.root(), people.iter().map(|person| person.1).sum());
     at
 }
@@ -533,7 +608,7 @@ fn a_witness_is_of_one_state_and_has_each_leaf_once() {
     assert_eq!(code(&holding(&people[..1]), &[&[2], &one[1..], &one[1..]]), Err(Code::OtherState), "a leaf twice");
     // The totals of a branch that isn't shown are part of the hash above it.
     let cut = |change: u64| {
-        let mut root = Tree::read(&mut Reader(right), 1).unwrap().root();
+        let mut root = Tree::read(&mut Reader(right), &SOME, 1).unwrap().root();
         root.sums.held.earned += change;
         let mut bytes = vec![3];
         root.write(&mut bytes);
@@ -598,21 +673,95 @@ fn nothing_overflows_and_what_is_too_much_is_refused() {
             assert!(!pair.add(&line.replace('N', &n)), "{line} {n}");
         }
     }
-    // More than fits is refused, and not less by one.
-    let most = [("u0", MOST - 5)];
-    let code = |line: &str| {
-        let after = holding(&most).check(&Step::Line(line.into()), &whole(&most).1);
-        after.map(|at| at.root.sums.held.earned).map_err(|refusal| refusal.code)
-    };
-    assert_eq!(code("deposit u0 5"), Ok(MOST));
-    assert_eq!(code("deposit u0 6"), Err(Code::TooLarge));
-    assert_eq!(code("deposit u1 6"), Err(Code::TooLarge));
-    assert_eq!(code("pay u0 u1 1000000000"), Ok(MOST - 5 - 50_000_000));
     // From a commitment in which something is missing already, nobody goes on.
     let mut wrong = holding(&[("u0", 900)]);
     wrong.issued.earned += 1;
     let after = wrong.check(&Step::Line("pay u0 u1 100".into()), &whole(&[("u0", 900)]).1);
     assert_eq!(after.unwrap_err().code, Code::Unbalanced);
+    // A count is one for each line at most, and no text is that long. Also then nobody makes a checkpoint that can't be read.
+    for (line, code) in [("day", Code::TooLarge), ("season", Code::TooLarge), ("deposit u0 1", Code::TooLarge)] {
+        let mut late = holding(&[("u0", 900)]);
+        (late.day, late.seasons, late.length) = (MOST, MOST, MOST - 2);
+        let late = Checkpoint::read(&late.bytes()).unwrap();
+        let after = late.check(&Step::Line(line.into()), &whole(&[("u0", 900)]).1);
+        assert_eq!(after.unwrap_err().code, code, "{line}");
+    }
+}
+
+/// What was issued, what people have and what they took out go as far as the ledger itself can count. Where it stops, the
+/// check refuses, and every checkpoint before that reads.
+#[test]
+fn totals_go_as_far_as_those_of_the_ledger() {
+    let text = "# a ledger\n";
+    let earned = |earned| Purse { free: 0, earned };
+    let most = u64::MAX;
+    let cases = [
+        (earned(20), earned(MOST - 20)),
+        (earned(MOST), earned(MOST)),
+        (earned(1000), earned(most - 1005)),
+        (earned(most - 5), earned(0)),
+        (Purse { free: 3, earned: most - 8 }, earned(0)),
+        (Purse { free: most - 1005, earned: 1000 }, earned(0)),
+    ];
+    let lines =
+        ["deposit u0 1", "deposit u0 5", "deposit u0 6", "deposit u1 5", "deposit u1 6", "grant u0 5", "grant u0 6"];
+    let more = ["grant u1 6", "pay u0 u1 1000", "withdraw u0 20", "withdraw u0 1000", "offer c0 u0 1000", "judge u0"];
+    let mut counts = [0; 3];
+    for (purse, withdrawn) in cases {
+        for line in lines.into_iter().chain(more) {
+            let real = std::panic::catch_unwind(|| {
+                let mut whole = ledger();
+                whole.hold("u0", purse, withdrawn);
+                whole.add(text.len() as u64, line)?;
+                whole.settle();
+                Ok::<_, String>(whole)
+            });
+            let mut whole = ledger();
+            whole.hold("u0", purse, withdrawn);
+            let mut holder = Holder::of(&whole, text).unwrap();
+            assert!(Checkpoint::read(&holder.checkpoint().bytes()).unwrap() == *holder.checkpoint());
+            let mine = holder.step(&Step::Line(line.into())).map_err(|refusal| refusal.code);
+            match real {
+                Ok(Ok(whole)) => {
+                    assert_eq!(mine.map(|_| ()), Ok(()), "{purse:?} {withdrawn:?} {line}");
+                    let after = Holder::of(&whole, &format!("{text}{line}\n")).unwrap();
+                    assert!(after.checkpoint() == holder.checkpoint(), "{line}");
+                    assert!(Checkpoint::read(&holder.checkpoint().bytes()).unwrap() == *holder.checkpoint());
+                    counts[0] += 1;
+                }
+                Ok(Err(_)) => {
+                    assert_eq!(mine, Err(Code::Rule), "{purse:?} {line}");
+                    counts[1] += 1;
+                }
+                Err(_) => {
+                    assert_eq!(mine, Err(Code::TooLarge), "{purse:?} {withdrawn:?} {line}");
+                    counts[2] += 1;
+                }
+            }
+        }
+    }
+    println!("taken, refused, more than the ledger can count: {counts:?}");
+    assert!(counts.iter().all(|count| *count > 2), "{counts:?}");
+}
+
+#[test]
+fn a_number_is_written_in_one_way() {
+    for n in [0, 1, 127, 128, 1 << 14, MOST - 1, MOST, MOST + 1, 1 << 63, u64::MAX - 1, u64::MAX] {
+        let mut bytes = Vec::new();
+        write_number(&mut bytes, n);
+        let mut from = Reader(&bytes);
+        assert_eq!((from.total(), from.0.len()), (Ok(n), 0));
+        assert_eq!(Reader(&bytes).number().is_ok(), n <= MOST, "{n}");
+        // The same with a byte of nothing at the end.
+        *bytes.last_mut().unwrap() |= 128;
+        bytes.push(0);
+        assert!(Reader(&bytes).total().is_err(), "{n}");
+    }
+    let nine = [255; 9];
+    assert_eq!(Reader(&[&nine[..], &[1]].concat()).total(), Ok(u64::MAX));
+    for more in [&[2][..], &[127], &[129, 0], &[128, 1]] {
+        assert!(Reader(&[&nine[..], more].concat()).total().is_err(), "{more:?}");
+    }
 }
 
 #[test]
@@ -620,7 +769,8 @@ fn parts_that_touch_nothing_in_common_can_change_places() {
     let ours = ["deposit u0 900", "offer c0 u0 50 u1", "deposit u1 400", "claim c0 u1", "accept c0 u0", "pay u1 u0 30"];
     let theirs = ["grant u2 177", "deposit u3 400", "offer c1 u2 60", "claim c1 u3", "dispute c1 u2", "pay u3 u2 90"];
     let end = |lines: Vec<&str>| {
-        let pair = Pair::of(&lines);
+        // Whose ledger it is shows in the root.
+        let pair = Pair::of(&[&["# ours"], &lines[..]].concat());
         let at = pair.holder.checkpoint();
         (at.root, at.fees, at.issued)
     };
@@ -641,13 +791,13 @@ fn a_tree_depends_on_its_leaves_alone_and_shows_what_is_not_in_it() {
             let new = (dice.roll(2) == 0).then(|| value(1 + dice.roll(9)));
             // As a holder shows it, for this key alone.
             let mut shown = Vec::new();
-            tree.show(&[key.path()], true, 0, &mut shown);
-            let mut part = Tree::read(&mut Reader(&shown), 0).unwrap();
+            tree.show(&[(key.path(&SOME), new.is_some())], 0, &mut shown);
+            let mut part = Tree::read(&mut Reader(&shown), &SOME, 0).unwrap();
             assert_eq!(part.root(), tree.root());
-            assert_eq!(part.get(&key).unwrap(), wanted.get(&key));
+            assert_eq!(part.get(&SOME, &key).unwrap(), wanted.get(&key));
             if new.is_some() || wanted.contains_key(&key) {
-                part.set(key.clone(), new.clone()).unwrap();
-                tree.set(key.clone(), new.clone()).unwrap();
+                part.set(&SOME, key.clone(), new.clone()).unwrap();
+                tree.set(&SOME, key.clone(), new.clone()).unwrap();
             }
             assert_eq!(part.root(), tree.root());
             match new {
@@ -655,7 +805,7 @@ fn a_tree_depends_on_its_leaves_alone_and_shows_what_is_not_in_it() {
                 None => _ = wanted.remove(&key),
             }
             let mut other = Tree::default();
-            wanted.iter().rev().for_each(|(key, value)| other.set(key.clone(), Some(value.clone())).unwrap());
+            wanted.iter().rev().for_each(|(key, value)| other.set(&SOME, key.clone(), Some(value.clone())).unwrap());
             assert_eq!(other.root(), tree.root());
         }
     }
@@ -666,20 +816,20 @@ fn an_empty_branch_cannot_be_passed_off_as_one_that_is_not_shown() {
     let value = |n: u64| Some(Value::Person(Person { undecided: n, ..Person::default() }));
     let key = |n: u64| Key::Person(format!("{n}").into());
     // Two leaves that share the first bit of their paths: beside them there is nothing.
-    let first = key(0).path()[0] >> 7;
-    let other = (1..).find(|n| key(*n).path()[0] >> 7 == first).unwrap();
+    let first = key(0).path(&SOME)[0] >> 7;
+    let other = (1..).find(|n| key(*n).path(&SOME)[0] >> 7 == first).unwrap();
     let mut tree = Tree::default();
-    tree.set(key(0), value(1)).unwrap();
-    tree.set(key(other), value(2)).unwrap();
+    tree.set(&SOME, key(0), value(1)).unwrap();
+    tree.set(&SOME, key(other), value(2)).unwrap();
     let mut shown = Vec::new();
-    tree.show(&[key(0).path(), key(other).path()], true, 0, &mut shown);
+    tree.show(&touching([0, other].map(|n| key(n).path(&SOME)).into(), true), 0, &mut shown);
     let at = if first == 0 { shown.len() - 1 } else { 1 };
     assert_eq!(shown[at], 0, "nothing is there");
     let mut lie = vec![3];
     Tree::Empty.root().write(&mut lie);
     let hidden = [&shown[..at], &lie, &shown[at + 1..]].concat();
     // It has the right hash, and without the other leaf it would have made a tree that is no ledger's.
-    assert!(Tree::read(&mut Reader(&hidden), 0).is_err());
+    assert!(Tree::read(&mut Reader(&hidden), &SOME, 0).is_err());
 }
 
 #[test]
@@ -781,7 +931,8 @@ fn the_key_that_counts_is_the_one_in_the_state() {
     let last = text.lines().count() - 1;
     let holder = Holder::of(store_at(&text, last), &text_at(&text, last)).unwrap();
     let step = Step::Line(text.lines().last().unwrap().into());
-    let person = |tree: &Tree, who: &str| match tree.get(&Key::Person(who.into())) {
+    let first = holder.checkpoint().first;
+    let person = |tree: &Tree, who: &str| match tree.get(&first, &Key::Person(who.into())) {
         Ok(Some(Value::Person(person))) => person.clone(),
         other => panic!("{other:?}"),
     };
@@ -789,12 +940,12 @@ fn the_key_that_counts_is_the_one_in_the_state() {
     let code = |key: Option<Hash>| {
         let Holder { mut tree, .. } = Holder::of(store_at(&text, last), &text_at(&text, last)).unwrap();
         let mut at = holder.checkpoint().clone();
-        tree.set(Key::Person("ann".into()), Some(Value::Person(Person { key, ..person(&tree, "ann") }))).unwrap();
+        let ann = Value::Person(Person { key, ..person(&tree, "ann") });
+        tree.set(&first, Key::Person("ann".into()), Some(ann)).unwrap();
         at.root = tree.root();
-        let mut paths = ["ann", "bob"].map(|who| Key::Person(who.into()).path());
-        paths.sort_unstable();
+        let paths = ["ann", "bob"].map(|who| Key::Person(who.into()).path(&first));
         let mut witness = vec![0];
-        tree.show(&paths, false, 0, &mut witness);
+        tree.show(&touching(paths.into(), true), 0, &mut witness);
         at.check(&step, &witness).map(|_| ()).map_err(|refusal| refusal.code)
     };
     assert_eq!(code(keys[0]), Ok(()));

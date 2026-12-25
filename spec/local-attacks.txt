@@ -23,20 +23,58 @@ attack src/tree.rs: keep the branch when one leaf is left
 + [Self::Empty, leaf @ Self::Leaf(_)] => leaf,
 
 attack src/tree.rs: take a leaf with another key for the one that was asked for
-- Self::Leaf(leaf) if leaf.key == *key => return Ok(Some(&leaf.value)),
-+ Self::Leaf(leaf) if leaf.path[0] == path[0] => return Ok(Some(&leaf.value)),
+- Self::Leaf(leaf) if leaf.path == path => return leaf.open(key).map(Some),
++ Self::Leaf(leaf) if leaf.path[0] == path[0] => return Ok(leaf.shown.as_ref().map(|(_, value)| value)),
 
-attack src/tree.rs: let totals grow without an end
-- if [free, earned, set_free, set_earned, judges].iter().any(|value| *value > MOST) {
-+ if [free, earned, set_free, set_earned, judges].iter().any(|value| *value > 8 * MOST) {
+attack src/tree.rs: take a closed leaf of this very key for one that is not there
+- Self::Leaf(leaf) if leaf.path == path => return leaf.open(key).map(Some),
++ Self::Leaf(leaf) if leaf.path == path && leaf.shown.is_some() => return leaf.open(key).map(Some),
+
+attack src/tree.rs: leave the path of a leaf out of its hash
+- new_with_prefix(b"L").chain_update(path).chain_update(content)
++ new_with_prefix(b"L").chain_update(content)
+
+attack src/tree.rs: leave what a leaf says out of its hash
+- new_with_prefix(b"L").chain_update(path).chain_update(content)
++ new_with_prefix(b"L").chain_update(path)
+
+attack src/tree.rs: let work against one ledger be of use against all
+- bytes.extend(ledger);
++ _ = ledger;
+
+attack src/tree.rs: do not ask what is beside a leaf that goes
+- [Self::Empty, Self::Cut(_)] | [Self::Cut(_), Self::Empty] => return Err(Fault::Missing),
++ [Self::Cut(_), Self::Empty] => return Err(Fault::Missing),
+
+attack src/tree.rs: do not show what is beside a leaf that goes
+- if mine.is_empty() && beside.is_emptied(others, depth + 1) {
++ if false {
+
+attack src/tree.rs: show each leaf beside a way in full
+- if mine.is_empty() && beside.is_emptied(others, depth + 1) {
+-                         branch.show_kind(out);
++ if let (true, Self::Leaf(leaf)) = (mine.is_empty(), branch) {
++                         leaf.write(true, out);
+
+attack src/tree.rs: read a number with a room that it does not need
+- let is_right = (shift < 63 || byte < 2) && (shift == 0 || byte > 0);
++ let is_right = shift < 63 || byte < 2;
+
+attack src/tree.rs: read a number that is too large as another
+- let is_right = (shift < 63 || byte < 2) && (shift == 0 || byte > 0);
++ let is_right = shift == 0 || byte > 0;
+
+attack src/tree.rs: let totals go on after they were too large
+- held: self.held.plus(other.held).ok_or(Fault::TooLarge)?,
++ held: self.held.plus(other.held).unwrap_or(self.held),
 
 attack src/tree.rs: forget what is set aside as a stake
 - [&c.reward, &c.bond, &c.stake].map(part)
 + [&c.reward, &c.bond].map(part)
 
 attack src/tree.rs: take the later of two days for the first
-- let ends = [self.ends, other.ends].into_iter().flatten().min();
-+ let ends = [self.ends, other.ends].into_iter().flatten().max();
+- ends: [self.ends, other.ends].into_iter().flatten().min(),
++ ends: [self.ends, other.ends].into_iter().flatten().max(),
 
 attack src/tree.rs: forget that a reserved order ends
 - Phase::Offered | Phase::Funding if !self.fund.is_empty() => Some(self.fund_ends),
@@ -107,10 +145,31 @@ attack src/local.rs: pay out twice
 + let (charge, part) = claim.reward.split_fee();
 
 attack src/local.rs: burn the fee
-- add(&mut self.next.fees, charge);
+- add(&mut self.next.fees, charge)?;
 -         self.give(to, part)
 + _ = charge;
 +         self.give(to, part)
+
+attack src/local.rs: take leaves out before others are put in
+- for (key, value) in stay.into_iter().chain(gone) {
++ for (key, value) in gone.into_iter().chain(stay) {
+
+attack src/local.rs: give out a checkpoint that nobody can read
+- if [next.length, next.day, next.seasons].iter().any(|count| *count > MOST) {
++ if false {
+
+attack src/local.rs: do not read what was issued if it is more than one order can hold
+- [from.totals()?, from.totals()?, from.totals()?, from.totals()?];
++ [from.purse()?, from.totals()?, from.totals()?, from.totals()?];
+
+attack src/local.rs: give somebody more than the ledger can count
+- add(&mut person.purse, part)?;
+-         sum(person.purse)?;
++ add(&mut person.purse, part)?;
+
+attack src/local.rs: refuse a witness that others have made long
+- pub const WITNESS_BYTES: usize = NUMBER_BYTES + PROOF_BYTES as usize + WAYS * WAY_BYTES;
++ pub const WITNESS_BYTES: usize = NUMBER_BYTES + PROOF_BYTES as usize + (WAYS - 2) * WAY_BYTES;
 
 attack src/local.rs: do not compare what was issued with where it is
 - if next.is_balanced() { Ok(next) } else { no(Code::Unbalanced, "what was issued isn't all there") }

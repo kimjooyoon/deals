@@ -124,11 +124,14 @@ inductive Tree (H : Type)
   | node (left right : Tree H)
   /-- A branch that isn't shown: its hash and what it holds in all. -/
   | cut (hash : H) (sums : Sums)
+  /-- A leaf that is only beside a way: where it is, the hash of what it says, and what it holds. -/
+  | closed (path : Nat) (content : H) (sums : Sums)
 
-/-- What is hashed. -/
+/-- What is hashed. A leaf is hashed twice, so that it can be shown where it is and not what it says. -/
 inductive Input (H : Type)
   | nothing
-  | leaf (key : Key) (value : Value)
+  | content (key : Key) (value : Value)
+  | leaf (path : Nat) (content : H)
   | node (left : H) (leftSums : Sums) (right : H) (rightSums : Sums)
 deriving DecidableEq
 
@@ -157,23 +160,24 @@ def sums : Tree H → Sums
   | empty => {}
   | leaf _ v => v.sums
   | node l r => l.sums.plus r.sums
-  | cut _ s => s
+  | cut _ s | closed _ _ s => s
 
 def hash (c : Hashing H) : Tree H → H
   | empty => c.hash .nothing
-  | leaf k v => c.hash (.leaf k v)
+  | leaf k v => c.hash (.leaf (c.path k) (c.hash (.content k v)))
   | node l r => c.hash (.node (l.hash c) l.sums (r.hash c) r.sums)
   | cut h _ => h
+  | closed p x _ => c.hash (.leaf p x)
 
 def leaves : Tree H → List (Key × Value)
   | leaf k v => [(k, v)]
   | node l r => l.leaves ++ r.leaves
   | _ => []
 
-/-- Nothing is cut off: who keeps the state has this one. -/
+/-- Nothing is cut off or closed: who keeps the state has this one. -/
 def IsWhole : Tree H → Prop
   | node l r => l.IsWhole ∧ r.IsWhole
-  | cut _ _ => False
+  | cut _ _ | closed _ _ _ => False
   | _ => True
 
 def get (c : Hashing H) : Tree H → Key → Nat → Except Fault (Option Value)
@@ -181,28 +185,33 @@ def get (c : Hashing H) : Tree H → Key → Nat → Except Fault (Option Value)
   | leaf k' v, k, _ => if k' = k then .ok (some v) else if c.path k' = c.path k then .error .collision else .ok none
   | node l r, k, d => if bit (c.path k) d then r.get c k (d + 1) else l.get c k (d + 1)
   | cut _ _, _, _ => .error .missing
+  | closed p _ _, k, _ => if p = c.path k then .error .missing else .ok none
 
 /-- Two leaves at one place go down until their paths part. -/
-def split (c : Hashing H) (k : Key) (v : Value) (k' : Key) (v' : Value) : Nat → Nat → Except Fault (Tree H)
+def split (one : Tree H) (p : Nat) (other : Tree H) (q : Nat) : Nat → Nat → Except Fault (Tree H)
   | 0, _ => .error .collision
   | n + 1, d =>
-    match bit (c.path k) d, bit (c.path k') d with
-    | false, true => .ok (node (leaf k v) (leaf k' v'))
-    | true, false => .ok (node (leaf k' v') (leaf k v))
-    | false, false => do .ok (node (← split c k v k' v' n (d + 1)) empty)
-    | true, true => do .ok (node empty (← split c k v k' v' n (d + 1)))
+    match bit p d, bit q d with
+    | false, true => .ok (node one other)
+    | true, false => .ok (node other one)
+    | false, false => do .ok (node (← split one p other q n (d + 1)) empty)
+    | true, true => do .ok (node empty (← split one p other q n (d + 1)))
 
 def put (c : Hashing H) : Tree H → Key → Value → Nat → Except Fault (Tree H)
   | empty, k, v, _ => .ok (leaf k v)
-  | leaf k' v', k, v, d => if k' = k then .ok (leaf k v) else split c k v k' v' (256 - d) d
+  | leaf k' v', k, v, d =>
+    if k' = k then .ok (leaf k v) else split (leaf k v) (c.path k) (leaf k' v') (c.path k') (256 - d) d
   | node l r, k, v, d =>
     if bit (c.path k) d then do .ok (node l (← r.put c k v (d + 1))) else do .ok (node (← l.put c k v (d + 1)) r)
   | cut _ _, _, _, _ => .error .missing
+  | closed p x s, k, v, d =>
+    if p = c.path k then .error .missing else split (leaf k v) (c.path k) (closed p x s) p (256 - d) d
 
 /-- A branch with one leaf is that leaf. If it isn't shown what is there, nobody can tell. -/
 def join : Tree H → Tree H → Except Fault (Tree H)
   | empty, cut _ _ | cut _ _, empty => .error .missing
   | empty, leaf k v | leaf k v, empty => .ok (leaf k v)
+  | empty, closed p x s | closed p x s, empty => .ok (closed p x s)
   | l, r => .ok (node l r)
 
 def del (c : Hashing H) : Tree H → Key → Nat → Except Fault (Tree H)
@@ -211,6 +220,7 @@ def del (c : Hashing H) : Tree H → Key → Nat → Except Fault (Tree H)
   | node l r, k, d =>
     if bit (c.path k) d then do join l (← r.del c k (d + 1)) else do join (← l.del c k (d + 1)) r
   | cut _ _, _, _ => .error .missing
+  | closed p x s, k, _ => if p = c.path k then .error .missing else .ok (closed p x s)
 
 /-- No branch that isn't shown has the hash of an empty one. Every reader checks this. -/
 def isRead [DecidableEq H] (c : Hashing H) : Tree H → Bool
@@ -218,7 +228,8 @@ def isRead [DecidableEq H] (c : Hashing H) : Tree H → Bool
   | cut h _ => h != c.hash .nothing
   | _ => true
 
-/-- The witness: what is on the way to these keys, what is beside that way, and of the rest its hash and sums. -/
+/-- The witness: what is on the way to these keys, what kind of tree is beside that way, and of the rest its hash and
+sums. A leaf is shown with what it says only if one of the ways ends there. -/
 def show_ (c : Hashing H) : Tree H → List Key → Nat → Tree H
   | node l r, ks, d =>
     let side (t : Tree H) (shown : Tree H) (mine others : List Key) : Tree H :=
@@ -230,7 +241,20 @@ def show_ (c : Hashing H) : Tree H → List Key → Nat → Tree H
     let right := ks.filter fun k => bit (c.path k) d
     let left := ks.filter fun k => !bit (c.path k) d
     node (side l (l.show_ c left (d + 1)) left right) (side r (r.show_ c right (d + 1)) right left)
+  | leaf k v, ks, _ =>
+    if ks.any fun k' => c.path k' = c.path k then leaf k v else closed (c.path k) (c.hash (.content k v)) v.sums
   | t, _, _ => t
+
+/-- Of how many pieces a tree is written. All but the open leaves take a room that has a bound: hashes and totals. -/
+def pieces : Tree H → Nat
+  | node l r => 1 + l.pieces + r.pieces
+  | _ => 1
+
+/-- How many leaves are shown with what they say. -/
+def opened : Tree H → Nat
+  | node l r => l.opened + r.opened
+  | leaf _ _ => 1
+  | _ => 0
 
 end Tree
 

@@ -1,7 +1,7 @@
 //! Checks one step of a ledger against a checkpoint, without the ledger: with a witness of what the step touches.
-//! What a step may cost has a bound, but for the length of a path in the tree. So `day` and `season` only open the day
-//! or the season; each claim that ends and everybody whose tokens end is a step of its own, and the totals at the root
-//! say when none is left.
+//! What a step may cost has a bound, however large the ledger is and whatever names others choose. So `day` and `season`
+//! only open the day or the season; each claim that ends and everybody whose tokens end is a step of its own, and the
+//! totals at the root say when none is left.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -12,11 +12,15 @@ use sha2::{Digest, Sha256};
 use crate::check;
 use crate::fund::{Fund, Right, counted};
 use crate::ledger::{Claim, EVENTS, Ledger, Phase, Place, Purse, amount, bond, fee, is_proof};
-use crate::tree::{Fault, Hash, Key, Order, Person, Pot, Reader, Root, Sums, Tree, Value};
-use crate::tree::{write_number, write_text};
+use crate::rules::PROOF_BYTES;
+use crate::tree::{Fault, Hash, Key, MOST, Order, Person, Pot, Reader, Root, Sums, Touched, Tree, Value};
+use crate::tree::{NUMBER_BYTES, WAY_BYTES, write_number, write_text};
 
-/// No step that is right needs as much: ten paths of 60 nodes, with the longest names.
-pub const WITNESS_BYTES: usize = 1 << 17;
+/// The most keys that one step touches: with a `refute` an order, its payer, its maker, who disputed it, and two judges.
+pub(crate) const WAYS: usize = 6;
+/// No step that is right needs more, whatever others have put beside its ways: this has room for all levels that a way can
+/// have, and for the program of a proof.
+pub const WITNESS_BYTES: usize = NUMBER_BYTES + PROOF_BYTES as usize + WAYS * WAY_BYTES;
 /// The longest statement is a `check` of 4096 bytes in hexadecimal digits.
 pub const LINE_BYTES: usize = 1 << 14;
 
@@ -88,9 +92,9 @@ pub enum Step {
 #[derive(Debug, Clone)]
 pub struct Checkpoint {
     /// The hash of the first line: whose ledger it is.
-    first: Hash,
+    pub(crate) first: Hash,
     text: Sha256,
-    length: u64,
+    pub(crate) length: u64,
     keys: Keys,
     pub day: u64,
     /// How many seasons have ended.
@@ -181,7 +185,7 @@ impl Checkpoint {
         let reserved = (from.text()?, from.number()?);
         let [length, day, seasons] = [from.number()?, from.number()?, from.number()?];
         let is_season = from.number()? == 1;
-        let [issued, fees, expired, withdrawn] = [from.purse()?, from.purse()?, from.purse()?, from.purse()?];
+        let [issued, fees, expired, withdrawn] = [from.totals()?, from.totals()?, from.totals()?, from.totals()?];
         let root = Root::read(&mut from)?;
         let purses = Self { issued, fees, expired, withdrawn, root, ..Self::default() };
         let read = Self { first, text, length, keys, day, seasons, is_season, reserved, ..purses };
@@ -203,7 +207,7 @@ impl Checkpoint {
         let mut from = Reader(witness);
         let length = from.number()?.min(u64::from(u32::MAX)) as usize;
         let program = from.bytes(length)?;
-        let mut tree = Tree::read(&mut from, 0)?;
+        let mut tree = Tree::read(&mut from, &self.first, 0)?;
         if !from.0.is_empty() {
             return Err(Fault::Malformed.into());
         }
@@ -214,16 +218,11 @@ impl Checkpoint {
         after.commit(&mut tree)
     }
 
-    fn free(&self) -> u64 {
-        self.root.sums.held.free + self.root.sums.escrow.free
-    }
-
     /// Everything that was issued is with somebody, set aside, or gone: counted from both sides.
     fn is_balanced(&self) -> bool {
         let Sums { held, escrow, .. } = self.root.sums;
-        let places = [held, escrow, self.fees, self.expired, self.withdrawn];
-        let sum = |part: fn(&Purse) -> u64| places.iter().map(part).sum::<u64>();
-        (sum(|p| p.free), sum(|p| p.earned)) == (self.issued.free, self.issued.earned)
+        let places = [escrow, self.fees, self.expired, self.withdrawn];
+        places.into_iter().try_fold(held, Purse::plus) == Some(self.issued)
     }
 }
 
@@ -234,7 +233,7 @@ struct Book<'a> {
     next: Checkpoint,
 }
 
-struct Edits {
+pub(crate) struct Edits {
     seen: BTreeMap<Key, Option<Value>>,
     next: Checkpoint,
 }
@@ -242,14 +241,26 @@ struct Edits {
 impl Edits {
     fn commit(self, tree: &mut Tree) -> Result<Checkpoint, Refusal> {
         let Self { seen, mut next } = self;
-        for (key, value) in seen {
-            if tree.get(&key)? != value.as_ref() {
-                tree.set(key, value)?;
+        // What is taken out comes last: `Tree::show` counts on it.
+        let (stay, gone): (Vec<_>, Vec<_>) = seen.into_iter().partition(|(_, value)| value.is_some());
+        for (key, value) in stay.into_iter().chain(gone) {
+            if tree.get(&next.first, &key)? != value.as_ref() {
+                tree.set(&next.first, key, value)?;
             }
         }
         next.root = tree.root();
-        next.is_season &= next.free() > 0;
+        next.is_season &= next.root.sums.has_free();
+        if [next.length, next.day, next.seasons].iter().any(|count| *count > MOST) {
+            return Err(Fault::TooLarge.into());
+        }
         if next.is_balanced() { Ok(next) } else { no(Code::Unbalanced, "what was issued isn't all there") }
+    }
+
+    pub(crate) fn touched(&self) -> Vec<Touched> {
+        let ledger = &self.next.first;
+        let mut touched: Vec<_> = self.seen.iter().map(|(key, value)| (key.path(ledger), value.is_some())).collect();
+        touched.sort_unstable();
+        touched
     }
 }
 
@@ -271,7 +282,7 @@ impl<'a> Book<'a> {
         Ok(match self.seen.entry(key) {
             Entry::Occupied(there) => there.into_mut(),
             Entry::Vacant(place) => {
-                let value = self.tree.get(place.key())?.cloned();
+                let value = self.tree.get(&self.next.first, place.key())?.cloned();
                 place.insert(value)
             }
         })
@@ -330,11 +341,14 @@ impl<'a> Book<'a> {
     }
 
     fn wait(&mut self, fund: &Name, payer: &Name, counts: u64, is_in: bool) -> Result<(), Refusal> {
-        let change = |n: u64, by: u64| if is_in { n + by } else { n.saturating_sub(by) };
+        let change = |n: u64, by: u64| {
+            let changed = if is_in { n.checked_add(by) } else { Some(n.saturating_sub(by)) };
+            changed.ok_or(Fault::TooLarge)
+        };
         let mut pot = self.pot(fund)?.unwrap_or_default();
-        (pot.waiting, pot.counted) = (change(pot.waiting, 1), change(pot.counted, counts));
+        (pot.waiting, pot.counted) = (change(pot.waiting, 1)?, change(pot.counted, counts)?);
         *self.see(Key::Fund(fund.clone()))? = Some(Value::Fund(Box::new(pot)));
-        let orders = change(self.waiting(fund, payer)?, 1);
+        let orders = change(self.waiting(fund, payer)?, 1)?;
         *self.see(Key::Backer(fund.clone(), payer.clone()))? = (orders > 0).then_some(Value::Backer(orders));
         Ok(())
     }
@@ -354,18 +368,19 @@ impl<'a> Book<'a> {
     }
 
     fn give(&mut self, who: &str, part: Purse) -> Result<(), Refusal> {
-        if part.sum() == 0 {
+        if part == Purse::default() {
             return Ok(());
         }
         let mut person = self.person(who)?;
-        add(&mut person.purse, part);
+        add(&mut person.purse, part)?;
+        sum(person.purse)?;
         self.put_person(who, person)
     }
 
     /// The free tokens go first.
     fn take(&mut self, who: &str, amount: u64) -> Result<Purse, Refusal> {
         let mut person = self.person(who)?;
-        let has = person.purse.sum();
+        let has = sum(person.purse)?;
         let Some(part) = person.purse.take(amount) else {
             return no(Code::Rule, format!("{who} has only {has} of {amount}"));
         };
@@ -458,13 +473,13 @@ impl<'a> Book<'a> {
             [] => {}
             ["grant", who, n] => {
                 let part = Purse { free: number(n)?, earned: 0 };
-                add(&mut self.next.issued, part);
+                add(&mut self.next.issued, part)?;
                 self.give(who, part)?;
             }
             ["deposit", who, n, ref name @ ..] => {
                 let part = Purse { free: 0, earned: number(n)? };
                 self.once(name, new("", who, part.earned))?;
-                add(&mut self.next.issued, part);
+                add(&mut self.next.issued, part)?;
                 self.give(who, part)?;
             }
             ["pay", from, to, n, ref name @ ..] => {
@@ -485,7 +500,7 @@ impl<'a> Book<'a> {
                 }
                 person.purse.earned -= part.earned;
                 self.put_person(who, person)?;
-                add(&mut self.next.withdrawn, part);
+                add(&mut self.next.withdrawn, part)?;
             }
             ["offer", id, payer, n, ref rest @ ..] => {
                 let (proof, by) = match rest.split_last() {
@@ -576,7 +591,7 @@ impl<'a> Book<'a> {
                 self.next.seasons += 1;
                 self.next.is_season = true;
                 let free = std::mem::take(&mut self.next.fees.free);
-                self.next.expired.free += free;
+                add(&mut self.next.expired, Purse { free, earned: 0 })?;
             }
             // For what the language learns later.
             [event, ..] => return no(Code::NotCovered, format!("{event} isn't covered")),
@@ -670,7 +685,7 @@ impl<'a> Book<'a> {
 
     fn hand_over(&mut self, to: &str, mut part: Purse) -> Result<(), Refusal> {
         let charge = part.take(fee(part.sum())).unwrap_or_default();
-        add(&mut self.next.fees, charge);
+        add(&mut self.next.fees, charge)?;
         self.give(to, part)
     }
 
@@ -684,7 +699,7 @@ impl<'a> Book<'a> {
         let claim = &mut order.claim;
         let (charge, part) = std::mem::take(&mut claim.reward).split_fee();
         claim.paid_free = u32::try_from(part.free).map_err(|_| Fault::TooLarge)?;
-        add(&mut self.next.fees, charge);
+        add(&mut self.next.fees, charge)?;
         self.give(&claim.by, part)?;
         self.give(&claim.by, std::mem::take(&mut claim.bond))?;
         claim.phase = Phase::Paid;
@@ -700,7 +715,7 @@ impl<'a> Book<'a> {
         }
         let may_refuse = claim.proof.is_empty()
             && (claim.by.is_empty()
-                || self.person(&claim.by)?.purse.sum() < bond(claim.amount)
+                || sum(self.person(&claim.by)?.purse)? < bond(claim.amount)
                 || self.person(&claim.payer)?.undecided > 0);
         if who != claim.payer && !(who == claim.by && may_refuse) {
             return no(Code::Rule, format!("{who} can't cancel {id}"));
@@ -744,7 +759,7 @@ impl<'a> Book<'a> {
             let (mut charge, part) = std::mem::take(&mut claim.stake).split_fee();
             self.give(&claim.by, part)?;
             self.pay_judge(&mut charge, who, claim.amount)?;
-            add(&mut self.next.fees, charge);
+            add(&mut self.next.fees, charge)?;
             (claim.phase, claim.since) = (Phase::Open, day);
             (claim.judged_by, claim.is_doubted) = (who.into(), false);
         } else if has_others && !claim.is_doubted {
@@ -765,7 +780,7 @@ impl<'a> Book<'a> {
         for judge in judges {
             self.pay_judge(&mut bond, judge, claim.amount)?;
         }
-        add(&mut self.next.fees, bond);
+        add(&mut self.next.fees, bond)?;
         (claim.phase, claim.since) = (Phase::Refuted, self.next.day);
         Ok(())
     }
@@ -836,8 +851,7 @@ impl<'a> Book<'a> {
         if free == 0 {
             return no(Code::Rule, "nothing here ends");
         }
-        self.next.expired.free += free;
-        Ok(())
+        add(&mut self.next.expired, Purse { free, earned: 0 })
     }
 }
 
@@ -845,8 +859,14 @@ fn is_undecided(claim: &Claim) -> bool {
     matches!(claim.phase, Phase::Disputed | Phase::Lapsed) && claim.disputed_by == claim.payer
 }
 
-fn add(purse: &mut Purse, part: Purse) {
-    *purse = Purse { free: purse.free + part.free, earned: purse.earned + part.earned };
+/// What people have, and what adds up over a whole ledger, can come to the most that it can count. The ledger stops there.
+fn add(purse: &mut Purse, part: Purse) -> Result<(), Refusal> {
+    *purse = purse.plus(part).ok_or(Fault::TooLarge)?;
+    Ok(())
+}
+
+fn sum(purse: Purse) -> Result<u64, Refusal> {
+    Ok(purse.free.checked_add(purse.earned).ok_or(Fault::TooLarge)?)
 }
 
 fn is_right(proof: &str, content: &[u8], program: &[u8]) -> Result<bool, Refusal> {
@@ -871,7 +891,7 @@ fn new_key(statement: &str) -> Result<(Name, Hash), Refusal> {
 /// Who keeps the whole state, and shows of it what each step touches.
 #[derive(Default)]
 pub struct Holder {
-    at: Checkpoint,
+    pub(crate) at: Checkpoint,
     pub(crate) tree: Tree,
     programs: BTreeMap<String, Vec<u8>>,
     /// The orders that wait in funds, by fund.
@@ -884,8 +904,10 @@ impl Holder {
         if !text.is_empty() && !text.ends_with('\n') {
             return no(Code::Malformed, "the last line has no end");
         }
+        let first = text.split_once('\n').map_or(Hash::default(), |(line, _)| Sha256::digest(line).into());
         let mut people = BTreeMap::<Name, Person>::new();
         let (mut tree, mut waiting, mut backers) = (Tree::default(), BTreeSet::new(), BTreeMap::new());
+        let mut set = |key, value| tree.set(&first, key, Some(value));
         let mut pots: BTreeMap<Name, Pot> =
             ledger.funds.from("").map(|(name, fund)| (name.into(), Pot { fund, ..Pot::default() })).collect();
         for (id, claim) in ledger.claims() {
@@ -903,16 +925,16 @@ impl Holder {
                     waiting.insert((order.fund.clone(), Name::from(&id)));
                 }
             }
-            tree.set(Key::Order(id.into()), Some(Value::Order(Box::new(order))))?;
+            set(Key::Order(id.into()), Value::Order(Box::new(order)))?;
         }
         for ((fund, payer), orders) in backers {
-            tree.set(Key::Backer(fund, payer), Some(Value::Backer(orders)))?;
+            set(Key::Backer(fund, payer), Value::Backer(orders))?;
         }
         for (name, pot) in pots {
             if let Some(Right { maker, request, .. }) = &pot.fund.right {
-                tree.set(Key::Request(maker.clone(), request.clone()), Some(Value::Request(name.clone())))?;
+                set(Key::Request(maker.clone(), request.clone()), Value::Request(name.clone()))?;
             }
-            tree.set(Key::Fund(name), Some(Value::Fund(Box::new(pot))))?;
+            set(Key::Fund(name), Value::Fund(Box::new(pot)))?;
         }
         for (place, purse) in ledger.places() {
             if let Place::Person(who) = place {
@@ -940,15 +962,15 @@ impl Holder {
             }
         }
         for (who, person) in people {
-            tree.set(Key::Person(who), Some(Value::Person(person)))?;
+            set(Key::Person(who), Value::Person(person))?;
         }
         let mut programs = BTreeMap::new();
         for (hash, program) in &ledger.checks {
-            tree.set(Key::Check(hash.into()), Some(Value::Check))?;
+            set(Key::Check(hash.into()), Value::Check)?;
             programs.insert(hash.clone(), check::bytes(program).map_err(|why| Refusal { code: Code::Malformed, why })?);
         }
         let at = Checkpoint {
-            first: text.split_once('\n').map_or(Hash::default(), |(line, _)| Sha256::digest(line).into()),
+            first,
             text: Sha256::new_with_prefix(text),
             length: text.len() as u64,
             keys,
@@ -978,7 +1000,7 @@ impl Holder {
         if let Some(Key::Order(id)) = self.tree.find(|sums| sums.ends.is_some_and(|day| day <= self.at.day)) {
             return Some(Step::Settle(id.clone()));
         }
-        let key = self.at.is_season.then(|| self.tree.find(|sums| sums.held.free + sums.escrow.free > 0));
+        let key = self.at.is_season.then(|| self.tree.find(Sums::has_free));
         key.flatten().map(|key| Step::Expire(key.clone()))
     }
 
@@ -1009,17 +1031,14 @@ impl Holder {
         Ok(witness)
     }
 
-    fn show(&self, step: &Step) -> Result<(Vec<u8>, Edits), Refusal> {
+    pub(crate) fn show(&self, step: &Step) -> Result<(Vec<u8>, Edits), Refusal> {
         let program = self.program(step).unwrap_or_default();
         let after = Book::after(&self.at, &self.tree, step, program)?;
-        let mut paths: Vec<Hash> = after.seen.keys().map(Key::path).collect();
-        paths.sort_unstable();
+        debug_assert!(after.seen.len() <= WAYS, "{step:?}");
         let mut witness = Vec::new();
         write_number(&mut witness, program.len() as u64);
         witness.extend(program);
-        let removes =
-            after.seen.iter().any(|(key, value)| value.is_none() && matches!(self.tree.get(key), Ok(Some(_))));
-        self.tree.show(&paths, removes, 0, &mut witness);
+        self.tree.show(&after.touched(), 0, &mut witness);
         Ok((witness, after))
     }
 
@@ -1029,7 +1048,7 @@ impl Holder {
         let ["prove", id, ..] = events::words_in(&EVENTS, split_signature(line).0, &mut fields).ok()?[..] else {
             return None;
         };
-        let Ok(Some(Value::Order(order))) = self.tree.get(&Key::Order(id.into())) else { return None };
+        let Ok(Some(Value::Order(order))) = self.tree.get(&self.at.first, &Key::Order(id.into())) else { return None };
         self.programs.get(order.claim.proof.strip_prefix("check-")?).map(Vec::as_slice)
     }
 }

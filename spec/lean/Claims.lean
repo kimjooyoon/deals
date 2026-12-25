@@ -12,7 +12,8 @@ variable {H : Type}
 /-- All that is hashed for the hash of a tree. The hash of a branch that isn't shown is compared with that of an empty one. -/
 def inputs (c : Hashing H) : Tree H → List (Input H)
   | .empty | .cut _ _ => [.nothing]
-  | .leaf k v => [.leaf k v]
+  | .leaf k v => [.leaf (c.path k) (c.hash (.content k v)), .content k v]
+  | .closed p x _ => [.leaf p x]
   | .node l r => .node (l.hash c) l.sums (r.hash c) r.sums :: (inputs c l ++ inputs c r)
 
 /-- Two different things among these have one hash. That there are such things somewhere would say nothing: `Somewhere`. -/
@@ -44,12 +45,22 @@ def Sound : Prop := ∀ (H : Type) [DecidableEq H] (c : Hashing H), SoundFor c (
 def witness (c : Hashing H) (s : State H) (p : Program Unit) : Tree H := s.tree.show_ c (touched c p s) 0
 
 def CompleteFor (c : Hashing H) (checker : Checker H) : Prop :=
-  ∀ (s s' : State H) (p : Program Unit), s.tree.IsWhole → run c p s = .ok ((), s') →
-    checker (s.checkpoint c) p (witness c s p) = .ok (s'.checkpoint c) ∨
-      Collision c (inputs c s.tree ++ inputs c (witness c s p))
+  ∀ (steps : List (Program Unit)) (s s' : State H) (p : Program Unit),
+    replay c {} steps = .ok s → run c p s = .ok ((), s') →
+      checker (s.checkpoint c) p (witness c s p) = .ok (s'.checkpoint c) ∨
+        Collision c (inputs c s.tree ++ inputs c (witness c s p))
 
-/-- The other direction: what the whole ledger takes is taken with that witness. Who holds the state can always make it. -/
+/-- The other direction, in every state that a ledger can come to: what the whole ledger takes is taken with that witness.
+Who holds the state can always make it. -/
 def Complete : Prop := ∀ (H : Type) [DecidableEq H] (c : Hashing H), CompleteFor c (check c)
+
+/-- And nobody else can make that witness large, whatever they have written into the ledger. If a step touches no more
+than these keys, its witness shows what so many leaves say, and besides that at most 1024 pieces for each key, of which
+every one takes a room that has a bound: four for each of the 256 levels that a way can have. -/
+def Small : Prop :=
+  ∀ (H : Type) (c : Hashing H) (steps : List (Program Unit)) (s : State H) (p : Program Unit) (keys : List Key),
+    replay c {} steps = .ok s → (∀ k ∈ touched c p s, k ∈ keys) →
+      (witness c s p).opened ≤ keys.length ∧ (witness c s p).pieces ≤ 3 + 1024 * keys.length
 
 def OneStateFor (c : Hashing H) (checkpoint : State H → Checkpoint H) : Prop :=
   ∀ s s' : State H, s.tree.IsWhole → s'.tree.IsWhole → checkpoint s = checkpoint s' →
