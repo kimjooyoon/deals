@@ -4,6 +4,9 @@ mod fund;
 #[cfg(test)]
 mod funding;
 mod ledger;
+mod local;
+#[cfg(test)]
+mod localtests;
 mod pool;
 #[cfg(test)]
 mod resuming;
@@ -12,6 +15,7 @@ mod rule;
 mod rules;
 #[cfg(test)]
 mod tests;
+mod tree;
 #[cfg(test)]
 mod verdicts;
 #[cfg(test)]
@@ -30,8 +34,10 @@ pub use ledger::{
     Ledger, PaidSources, Phase, PhaseDelta, PhaseIdDelta, PhaseIds, PhaseMarker, Place, Purse, bond, fee, is_proof,
     least,
 };
+pub use local::{Checkpoint, Code, Holder, LINE_BYTES, Refusal, Signatures, Step, WITNESS_BYTES};
 pub use pool::DemandGroup;
 pub use rule::{RULES, Work};
+pub use tree::{Hash, Key, Root, Sums};
 
 pub fn rules_accept_dot(rules: &str) -> Result<bool, String> {
     if rules.len() as u64 > rules::PROOF_BYTES {

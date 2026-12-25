@@ -63,7 +63,7 @@ impl Purse {
         (charge, self)
     }
 
-    fn take(&mut self, amount: u64) -> Option<Purse> {
+    pub(crate) fn take(&mut self, amount: u64) -> Option<Purse> {
         let free = amount.min(self.free);
         let part = Purse { free, earned: amount - free };
         *self = Purse { free: self.free - free, earned: self.earned.checked_sub(part.earned)? };
