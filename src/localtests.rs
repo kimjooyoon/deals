@@ -551,11 +551,11 @@ fn a_program_comes_with_the_witness_and_is_the_one_that_was_agreed_on() {
 /// A tree of these people as a witness, with nothing cut off.
 fn whole(people: &[(&str, u64)]) -> (Tree, Vec<u8>) {
     let mut tree = Tree::default();
-    for (who, earned) in people {
+    let person = |(who, earned): &(&str, u64)| {
         let purse = Purse { free: 0, earned: *earned };
-        let person = Value::Person(Person { purse, ..Person::default() });
-        tree.set(&SOME, Key::Person((*who).into()), Some(person)).unwrap();
-    }
+        (Key::Person((*who).into()), Some(Value::Person(Person { purse, ..Person::default() })))
+    };
+    tree.apply(&SOME, people.iter().map(person)).unwrap();
     let paths = people.iter().map(|(who, _)| Key::Person((*who).into()).path(&SOME)).collect();
     let mut witness = vec![0];
     tree.show(&touching(paths, true), 0, &mut witness);
@@ -745,6 +745,37 @@ fn totals_go_as_far_as_those_of_the_ledger() {
     let (mut tree, _) = whole(&[("ann", u64::MAX)]);
     let bob = Value::Person(Person { purse: Purse { free: 0, earned: 1 }, ..Person::default() });
     assert_eq!(tree.set(&SOME, Key::Person("bob".into()), Some(bob)), Err(Fault::TooLarge));
+}
+
+/// What one gives to another never counts for both, not even while a step is written.
+#[test]
+fn a_payment_of_nearly_all_there_can_be_is_taken_whoever_comes_first() {
+    for (maker, room, n) in
+        [("z", 5, 1000), ("a", 5, 1000), ("a", 949, 1000), ("a", 950, 1000), ("a", 0, 1_000_000_000)]
+    {
+        let (line, mut whole) = (format!("pay m {maker} {n}"), ledger());
+        whole.hold("m", Purse { free: 0, earned: u64::MAX - room }, Purse::default());
+        let mut holder = Holder::of(&whole, "# a\n").unwrap();
+        whole.add(4, &line).unwrap();
+        whole.settle();
+        holder.step(&Step::Line(line.clone())).unwrap_or_else(|why| panic!("{line}, {room}: {why:?}"));
+        assert!(holder.checkpoint() == Holder::of(&whole, &format!("# a\n{line}\n")).unwrap().checkpoint(), "{line}");
+    }
+}
+
+/// An order gives back what doesn't end with the season. Its payer may have no room for it until their free tokens are
+/// gone, and which leaf comes first depends on the first line.
+#[test]
+fn a_season_ends_in_the_order_of_pending_also_near_all_there_can_be() {
+    for nth in 0..8 {
+        let mut pair = Pair::new();
+        pair.text = format!("# season {nth}\n");
+        pair.whole.hold("m", Purse { free: 1000, earned: u64::MAX - 1000 }, Purse::default());
+        pair.holder = Holder::of(&pair.whole, &pair.text).unwrap();
+        for line in ["offer c m 1500", "grant m 1400", "season"] {
+            assert!(pair.add(line), "{nth}: {line}");
+        }
+    }
 }
 
 #[test]

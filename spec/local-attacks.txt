@@ -73,6 +73,10 @@ attack src/tree.rs: let totals go on after they were too large
 - held: self.held.plus(other.held).ok_or(Fault::TooLarge)?,
 + held: self.held.plus(other.held).unwrap_or(self.held),
 
+attack src/tree.rs: sum up after each leaf that a step writes
+- Some(value) => self.put(Leaf::new(ledger, key, value), 0)?,
++ Some(value) => self.put(Leaf::new(ledger, key, value), 0).and_then(|()| self.seal())?,
+
 attack src/tree.rs: forget what is set aside as a stake
 - [&c.reward, &c.bond, &c.stake].map(part)
 + [&c.reward, &c.bond].map(part)
@@ -207,3 +211,7 @@ attack src/local.rs: refuse everything
 attack src/local.rs: accept everything
 - let after = Book::after(self, &tree, step, program)?;
 + let Ok(after) = Book::after(self, &tree, step, program) else { return Ok(self.clone()) };
+
+attack src/local.rs: end the free tokens in orders before those of people
+- let in_hand = || self.tree.find(|sums| sums.held.free > 0);
++ let in_hand = || self.tree.find(|sums| sums.escrow.free > 0);

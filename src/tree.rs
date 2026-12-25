@@ -403,7 +403,8 @@ impl Leaf {
 pub(crate) type Touched = (Hash, bool);
 
 pub(crate) struct Node {
-    root: Root,
+    /// Nothing only while `apply` writes.
+    root: Option<Root>,
     children: [Tree; 2],
 }
 
@@ -427,19 +428,32 @@ impl Tree {
             // The hash of nothing at all: every other one is of something that starts with a letter.
             Self::Empty => Root { hash: Sha256::digest([]).into(), sums: Sums::default() },
             Self::Leaf(leaf) => leaf.root,
-            Self::Node(node) => node.root,
+            Self::Node(node) => node.root.expect("apply sums up what it has written"),
             Self::Cut(root) => **root,
         }
     }
 
-    fn node(children: [Tree; 2]) -> Result<Self, Fault> {
+    fn node(root: Option<Root>, children: [Tree; 2]) -> Self {
+        Self::Node(Box::new(Node { root, children }))
+    }
+
+    fn sum_up(children: &[Tree; 2]) -> Result<Root, Fault> {
         let [left, right] = [children[0].root(), children[1].root()];
         let mut bytes = Vec::with_capacity(192);
         bytes.push(b'N');
         left.write(&mut bytes);
         right.write(&mut bytes);
-        let root = Root { hash: Sha256::digest(bytes).into(), sums: left.sums.plus(&right.sums)? };
-        Ok(Self::Node(Box::new(Node { root, children })))
+        Ok(Root { hash: Sha256::digest(bytes).into(), sums: left.sums.plus(&right.sums)? })
+    }
+
+    fn seal(&mut self) -> Result<(), Fault> {
+        if let Self::Node(node) = self
+            && node.root.is_none()
+        {
+            node.children.iter_mut().try_for_each(Self::seal)?;
+            node.root = Some(Self::sum_up(&node.children)?);
+        }
+        Ok(())
     }
 
     pub fn get(&self, ledger: &Hash, key: &Key) -> Result<Option<&Value>, Fault> {
@@ -457,12 +471,25 @@ impl Tree {
         Err(Fault::Malformed)
     }
 
-    /// After an error the tree is of no more use.
-    pub fn set(&mut self, ledger: &Hash, key: Key, value: Option<Value>) -> Result<(), Fault> {
-        match value {
-            Some(value) => self.put(Leaf::new(ledger, key, value), 0),
-            None => self.remove(&key.path(ledger), &key, 0),
+    /// Writes all that a step changes, and then sums up once: halfway, what one gives to another would count for both, and
+    /// that can be more than there may be. What is taken out comes last: `show` counts on it. After an error the tree is
+    /// of no more use.
+    pub fn apply(
+        &mut self,
+        ledger: &Hash,
+        changes: impl IntoIterator<Item = (Key, Option<Value>)>,
+    ) -> Result<(), Fault> {
+        let mut gone = Vec::new();
+        for (key, value) in changes {
+            match value {
+                Some(value) => self.put(Leaf::new(ledger, key, value), 0)?,
+                None => gone.push(key),
+            }
         }
+        for key in gone {
+            self.remove(&key.path(ledger), &key, 0)?;
+        }
+        self.seal()
     }
 
     fn put(&mut self, leaf: Leaf, depth: usize) -> Result<(), Fault> {
@@ -481,12 +508,12 @@ impl Tree {
                 let mut children = [Self::Empty, Self::Empty];
                 children[old] = Self::Leaf(there);
                 children[new].put(leaf, depth + 1)?;
-                *self = Self::node(children)?;
+                *self = Self::node(None, children);
             }
             Self::Node(_) if depth >= DEPTH => return Err(Fault::Malformed),
             Self::Node(mut node) => {
                 node.children[bit(&leaf.path, depth)].put(leaf, depth + 1)?;
-                *self = Self::node(node.children)?;
+                *self = Self::node(None, node.children);
             }
             Self::Cut(_) => return Err(Fault::Missing),
         }
@@ -502,7 +529,7 @@ impl Tree {
                 *self = match node.children {
                     [Self::Empty, Self::Cut(_)] | [Self::Cut(_), Self::Empty] => return Err(Fault::Missing),
                     [Self::Empty, leaf @ Self::Leaf(_)] | [leaf @ Self::Leaf(_), Self::Empty] => leaf,
-                    children => Self::node(children)?,
+                    children => Self::node(None, children),
                 };
                 Ok(())
             }
@@ -584,7 +611,8 @@ impl Tree {
             2 if depth < DEPTH && *room > 0 => {
                 *room -= 1;
                 let left = Self::read_part(from, ledger, depth + 1, room)?;
-                Self::node([left, Self::read_part(from, ledger, depth + 1, room)?])
+                let children = [left, Self::read_part(from, ledger, depth + 1, room)?];
+                Ok(Self::node(Some(Self::sum_up(&children)?), children))
             }
             3 => {
                 let root = Root::read(from)?;
@@ -598,10 +626,15 @@ impl Tree {
         }
     }
 
+    #[cfg(test)]
+    pub fn set(&mut self, ledger: &Hash, key: Key, value: Option<Value>) -> Result<(), Fault> {
+        self.apply(ledger, [(key, value)])
+    }
+
     /// A leaf of nobody knows what, as others could put it there if they found a name for this path.
     #[cfg(test)]
     pub fn put_beside(&mut self, path: Hash, sums: Sums) {
-        self.put(Leaf::closed(path, path, sums), 0).unwrap();
+        self.put(Leaf::closed(path, path, sums), 0).and_then(|()| self.seal()).unwrap();
     }
 
     #[cfg(test)]

@@ -241,13 +241,13 @@ pub(crate) struct Edits {
 impl Edits {
     fn commit(self, tree: &mut Tree) -> Result<Checkpoint, Refusal> {
         let Self { seen, mut next } = self;
-        // What is taken out comes last: `Tree::show` counts on it.
-        let (stay, gone): (Vec<_>, Vec<_>) = seen.into_iter().partition(|(_, value)| value.is_some());
-        for (key, value) in stay.into_iter().chain(gone) {
+        let mut changes = Vec::with_capacity(seen.len());
+        for (key, value) in seen {
             if tree.get(&next.first, &key)? != value.as_ref() {
-                tree.set(&next.first, key, value)?;
+                changes.push((key, value));
             }
         }
+        tree.apply(&next.first, changes)?;
         next.root = tree.root();
         next.is_season &= next.root.sums.has_free();
         if [next.length, next.day, next.seasons].iter().any(|count| *count > MOST) {
@@ -906,8 +906,8 @@ impl Holder {
         }
         let first = text.split_once('\n').map_or(Hash::default(), |(line, _)| Sha256::digest(line).into());
         let mut people = BTreeMap::<Name, Person>::new();
-        let (mut tree, mut waiting, mut backers) = (Tree::default(), BTreeSet::new(), BTreeMap::new());
-        let mut set = |key, value| tree.set(&first, key, Some(value));
+        let (mut changes, mut waiting, mut backers) = (Vec::new(), BTreeSet::new(), BTreeMap::new());
+        let mut set = |key, value| changes.push((key, Some(value)));
         let mut pots: BTreeMap<Name, Pot> =
             ledger.funds.from("").map(|(name, fund)| (name.into(), Pot { fund, ..Pot::default() })).collect();
         for (id, claim) in ledger.claims() {
@@ -925,16 +925,16 @@ impl Holder {
                     waiting.insert((order.fund.clone(), Name::from(&id)));
                 }
             }
-            set(Key::Order(id.into()), Value::Order(Box::new(order)))?;
+            set(Key::Order(id.into()), Value::Order(Box::new(order)));
         }
         for ((fund, payer), orders) in backers {
-            set(Key::Backer(fund, payer), Value::Backer(orders))?;
+            set(Key::Backer(fund, payer), Value::Backer(orders));
         }
         for (name, pot) in pots {
             if let Some(Right { maker, request, .. }) = &pot.fund.right {
-                set(Key::Request(maker.clone(), request.clone()), Value::Request(name.clone()))?;
+                set(Key::Request(maker.clone(), request.clone()), Value::Request(name.clone()));
             }
-            set(Key::Fund(name), Value::Fund(Box::new(pot)))?;
+            set(Key::Fund(name), Value::Fund(Box::new(pot)));
         }
         for (place, purse) in ledger.places() {
             if let Place::Person(who) = place {
@@ -962,13 +962,15 @@ impl Holder {
             }
         }
         for (who, person) in people {
-            set(Key::Person(who), Value::Person(person))?;
+            set(Key::Person(who), Value::Person(person));
         }
         let mut programs = BTreeMap::new();
         for (hash, program) in &ledger.checks {
-            set(Key::Check(hash.into()), Value::Check)?;
+            set(Key::Check(hash.into()), Value::Check);
             programs.insert(hash.clone(), check::bytes(program).map_err(|why| Refusal { code: Code::Malformed, why })?);
         }
+        let mut tree = Tree::default();
+        tree.apply(&first, changes)?;
         let at = Checkpoint {
             first,
             text: Sha256::new_with_prefix(text),
@@ -1000,7 +1002,9 @@ impl Holder {
         if let Some(Key::Order(id)) = self.tree.find(|sums| sums.ends.is_some_and(|day| day <= self.at.day)) {
             return Some(Step::Settle(id.clone()));
         }
-        let key = self.at.is_season.then(|| self.tree.find(Sums::has_free));
+        // An order can give what doesn't end back to its payer, who has room for it once their own free tokens are gone.
+        let in_hand = || self.tree.find(|sums| sums.held.free > 0);
+        let key = self.at.is_season.then(|| in_hand().or_else(|| self.tree.find(Sums::has_free)));
         key.flatten().map(|key| Step::Expire(key.clone()))
     }
 
