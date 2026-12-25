@@ -234,14 +234,18 @@ fn settled(ledger: &Ledger, ids: &str) -> Result<Value, String> {
 }
 
 fn handover(ledger: &Ledger, kept: &str) -> Result<Value, String> {
+    // As `settled` has answered, or only its lines.
+    let answer = kept.parse::<Value>().ok();
+    let kept = answer.as_ref().and_then(Value::as_str).unwrap_or(kept);
     let mut lines = kept.lines().map(str::trim).filter(|line| !line.is_empty());
     let head: Vec<_> = lines.next().unwrap_or_default().split(['=', ' ']).collect();
     let (hash, bytes, finished) = match head[..] {
         ["ledger", hash, "bytes", bytes] => (hash, bytes, "0"),
         ["ledger", hash, "bytes", bytes, "finished", finished] => (hash, bytes, finished),
-        _ => return Err("unverifiable: no `ledger=` line from `settled`".into()),
+        _ => return Err(json!({"error":"unverifiable","missing":"ledger="}).to_string()),
     };
-    let number = |word: &str| word.parse::<u64>().map_err(|_| format!("unverifiable: {word}"));
+    let bad = |word: &str| json!({"error":"unverifiable","word":word}).to_string();
+    let number = |word: &str| word.parse::<u64>().map_err(|_| bad(word));
     let (bytes, finished) = (number(bytes)?, number(finished)?);
     let mut wrong = Vec::new();
     match ledger.prefix(bytes)? {
@@ -262,7 +266,7 @@ fn handover(ledger: &Ledger, kept: &str) -> Result<Value, String> {
     }));
     let left = ledger.finished().take(finished as usize).filter(|(id, _)| !seen.contains(id.as_str()));
     wrong.extend(left.map(|(id, _)| format!("omitted {id}")));
-    if wrong.is_empty() { Ok("".into()) } else { Err(wrong.join("\n")) }
+    if wrong.is_empty() { Ok(json!({"ok":true})) } else { Err(json!({"error":"differs","found":wrong}).to_string()) }
 }
 
 fn silence(claim: &Claim) -> String {

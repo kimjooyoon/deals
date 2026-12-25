@@ -2840,9 +2840,16 @@ fn a_handover_is_checked_against_lines_kept_elsewhere() {
     assert!(kept.contains("maker=bob phase=paid offered=0 day=7 amount=21 paid=19 fee=2 judge=carl"), "{kept}");
     assert!(kept.contains("phase=given offered=0 day=0 amount=40 paid=38 fee=2") && kept.contains(&proof));
     assert_eq!((kept.lines().count(), some.lines().count()), (6, 3));
-    let check = |store: &mut Store<Ledger>, kept: &str| TOOL.ask(store, "handover", kept).err().unwrap_or_default();
+    let check = |store: &mut Store<Ledger>, kept: &str| {
+        let error = TOOL.data(store, "handover", kept).err().unwrap_or_default();
+        let known: lines::Value = error.parse().unwrap_or_default();
+        let found =
+            known["found"].as_array().map(|all| all.iter().filter_map(lines::Value::as_str).collect::<Vec<_>>());
+        found.map_or(error, |found| found.join("\n"))
+    };
     let mut later = open(&format!("{text}{days}offer later ann 5\noffer e ann 5\ncancel e ann\n"));
-    for kept in [&kept, &some] {
+    let answered = TOOL.data(&mut before, "settled", "").unwrap();
+    for kept in [&kept, &some, &answered] {
         assert_eq!(check(&mut later, kept), "", "what came later is no omission");
     }
     let line = |id: &str| kept.lines().find(|line| line.starts_with(&format!("{id} "))).unwrap();
@@ -2869,7 +2876,7 @@ fn a_handover_is_checked_against_lines_kept_elsewhere() {
         let changed = line(id).replace(&field, &format!("{field}0"));
         assert_eq!(wrong(line(id), &changed), format!("different {id} {field}"));
     }
-    for (kept, why) in [("", "handover needs a reference"), (line("a"), "unverifiable"), ("ledger=0 bytes=x", "x")] {
+    for (kept, why) in [("", "no_argument"), (line("a"), "unverifiable"), ("ledger=0 bytes=x", "x")] {
         assert!(check(&mut later, kept).contains(why), "{kept}");
     }
     let early = check(&mut open(&text), &kept);
