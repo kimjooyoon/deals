@@ -8,6 +8,8 @@ mod leantests;
 mod ledger;
 mod local;
 #[cfg(test)]
+mod localcost;
+#[cfg(test)]
 mod localtests;
 mod pool;
 #[cfg(test)]

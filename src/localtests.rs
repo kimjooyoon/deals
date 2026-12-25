@@ -11,7 +11,7 @@ use crate::tests::{hex, ledger, sha};
 use crate::tree::{Hash, Key, MOST, Person, Reader, Tree, Value, write_number};
 
 /// For ledgers without keys.
-struct Nobody;
+pub struct Nobody;
 
 impl Signatures for Nobody {
     fn is_key(&self, _: &Hash) -> bool {

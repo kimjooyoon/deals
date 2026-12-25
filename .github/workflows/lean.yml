@@ -1,0 +1,54 @@
+name: lean
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/lean.yml, Cargo.lock, 'spec/lean/**', 'src/l*.rs', 'src/rule*.rs', src/check.rs, src/fund.rs, src/tree.rs]
+  pull_request:
+    paths: [.github/workflows/lean.yml, Cargo.lock, 'spec/lean/**', 'src/l*.rs', 'src/rule*.rs', src/check.rs, src/fund.rs, src/tree.rs]
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: Cases for the model, the checker and the ledger
+        default: "5000"
+      orders:
+        description: Sizes of the ledgers to measure
+        default: "1000 10000 100000 1000000"
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  LEAN: lean-4.34.1-linux
+  LEAN_SHA256: 47bf4bbd78f70c2e9670598ab7124d92b6efb7330ff33e5fbb4030f6fd72e4e4
+jobs:
+  lean:
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 120 || 20 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      # Nothing is taken from a cache, which a pull request from elsewhere could have filled.
+      - name: Get Lean
+        run: |
+          test "$(cat spec/lean/lean-toolchain)" = leanprover/lean4:v4.34.1
+          curl -fsSL -o "$RUNNER_TEMP/lean.tar.zst" "https://github.com/leanprover/lean4/releases/download/v4.34.1/$LEAN.tar.zst"
+          echo "$LEAN_SHA256  $RUNNER_TEMP/lean.tar.zst" | sha256sum --check --strict
+          tar --zstd -xf "$RUNNER_TEMP/lean.tar.zst" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$LEAN/bin" >> "$GITHUB_PATH"
+      - name: Prove the claims, check what they rest on, and compare the model with what is kept
+        run: cargo test --locked --release --lib leantests -- --include-ignored --nocapture
+      - name: Compare more cases
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          DEALS_LEAN_ROUNDS: ${{ inputs.rounds }}
+        run: cargo test --locked --release --lib lean_proves -- --ignored --nocapture
+      - name: Break the checker and see that the tests notice
+        if: github.event_name == 'workflow_dispatch'
+        run: cargo formal weaken spec/local-attacks.txt
+      - name: Measure larger ledgers
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          DEALS_LOCAL_ORDERS: ${{ inputs.orders }}
+        run: cargo test --locked --release --lib local_cost -- --ignored --nocapture
