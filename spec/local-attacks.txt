@@ -1,0 +1,141 @@
+attack src/local.rs: take a witness of any state, so also with a leaf dropped or two states mixed
+- if tree.root() != self.root {
++ if tree.root().sums.judges != self.root.sums.judges && tree.root() != self.root {
+
+attack src/tree.rs: leave the right branch out of the hash
+- right.write(&mut bytes);
++ right.sums.write(&mut bytes);
+
+attack src/tree.rs: leave the totals of a branch out of the hash
+- left.write(&mut bytes);
++ bytes.extend(left.hash);
+
+attack src/tree.rs: take an empty branch for one that is not shown
+- if root.hash == Self::Empty.root().hash {
++ if false {
+
+attack src/tree.rs: take a leaf that is not shown for one that is not there
+- Self::Cut(_) => return Err(Fault::Missing),
++ Self::Cut(_) => return Ok(None),
+
+attack src/tree.rs: keep the branch when one leaf is left
+- [Self::Empty, leaf @ Self::Leaf(_)] | [leaf @ Self::Leaf(_), Self::Empty] => leaf,
++ [Self::Empty, leaf @ Self::Leaf(_)] => leaf,
+
+attack src/tree.rs: take a leaf with another key for the one that was asked for
+- Self::Leaf(leaf) if leaf.key == *key => return Ok(Some(&leaf.value)),
++ Self::Leaf(leaf) if leaf.path[0] == path[0] => return Ok(Some(&leaf.value)),
+
+attack src/tree.rs: let totals grow without an end
+- if [free, earned, set_free, set_earned, judges].iter().any(|value| *value > MOST) {
++ if [free, earned, set_free, set_earned, judges].iter().any(|value| *value > 8 * MOST) {
+
+attack src/tree.rs: forget what is set aside as a stake
+- [&c.reward, &c.bond, &c.stake].map(part)
++ [&c.reward, &c.bond].map(part)
+
+attack src/tree.rs: take the later of two days for the first
+- let ends = [self.ends, other.ends].into_iter().flatten().min();
++ let ends = [self.ends, other.ends].into_iter().flatten().max();
+
+attack src/tree.rs: forget that a reserved order ends
+- Phase::Offered | Phase::Funding if !self.fund.is_empty() => Some(self.fund_ends),
++ Phase::Funding if !self.fund.is_empty() => Some(self.fund_ends),
+
+attack src/local.rs: go on while claims of the day are open
+- && self.root.sums.ends.is_none_or(|day| day > self.day)
++ && self.root.sums.ends.is_none_or(|day| day > 0)
+
+attack src/local.rs: go on while the season is ending
+- !self.is_season && self.reserved.1 == 0
++ self.reserved.1 == 0
+
+attack src/local.rs: go on while orders of a reserved fund wait
+- !self.is_season && self.reserved.1 == 0
++ !self.is_season
+
+attack src/local.rs: end free tokens in any season
+- if !self.next.is_season {
++ if false {
+
+attack src/local.rs: leave the count of seasons out of the commitment
+- self.length, self.day, self.seasons, self.is_season.into()];
++ self.length, self.day, 0, self.is_season.into()];
+
+attack src/local.rs: leave the text out of the commitment
+- self.next.text.update(line);
++ self.next.text.update("");
+
+attack src/local.rs: settle a claim on any day
+- if order.ends() != Some(day) {
++ if order.ends().is_none() {
+
+attack src/local.rs: take a name twice
+- if self.find(name)?.is_some() {
++ if false {
+
+attack src/local.rs: take an order twice
+- if self.find(id)?.is_some() {
++ if self.find(id)?.is_some_and(|order| order.claim.phase != Phase::Cancelled) {
+
+attack src/local.rs: take one request for two funds
+- if self.see(request_key.clone())?.is_some() {
++ if false {
+
+attack src/local.rs: let who pays reserve the fund
+- || self.waiting(name, who)? > 0 {
++ {
+
+attack src/local.rs: let somebody pay themself
+- if from == to {
++ if false {
+
+attack src/local.rs: let the payer do the work
+- if who == claim.payer || !claim.by.is_empty() && claim.by != who || !claim.proof.is_empty() {
++ if !claim.by.is_empty() && claim.by != who || !claim.proof.is_empty() {
+
+attack src/local.rs: let the maker dispute their own work
+- if who == claim.by || has_lapsed && who != claim.payer {
++ if has_lapsed && who != claim.payer {
+
+attack src/local.rs: let who is part of it judge
+- if people.iter().any(|name| name == who) || !self.person(who)?.judges {
++ if !self.person(who)?.judges {
+
+attack src/local.rs: pay out twice
+- let (charge, part) = std::mem::take(&mut claim.reward).split_fee();
++ let (charge, part) = claim.reward.split_fee();
+
+attack src/local.rs: burn the fee
+- add(&mut self.next.fees, charge);
+-         self.give(to, part)
++ _ = charge;
++         self.give(to, part)
+
+attack src/local.rs: do not compare what was issued with where it is
+- if next.is_balanced() { Ok(next) } else { no(Code::Unbalanced, "what was issued isn't all there") }
++ if next.is_balanced() || true { Ok(next) } else { no(Code::Unbalanced, "what was issued isn't all there") }
+
+attack src/local.rs: take any signature
+- if !from_hex::<64>(signature).is_some_and(|signature| by.is_signed(&key, &message, &signature)) {
++ if from_hex::<64>(signature).is_none() {
+
+attack src/local.rs: take a signature for another place in the ledger
+- let above = self.next.text.clone().finalize();
++ let above = Sha256::digest(self.next.first);
+
+attack src/local.rs: take a program that is not the one that was agreed on
+- if check::hash(program) != hash {
++ if false {
+
+attack src/local.rs: accept a statement that is not covered
+- return no(Code::NotCovered, format!("a line of more than {LINE_BYTES} bytes"));
++ return Ok(());
+
+attack src/local.rs: refuse everything
+- if witness.len() > WITNESS_BYTES {
++ if witness.len() < usize::MAX {
+
+attack src/local.rs: accept everything
+- let after = Book::after(self, &tree, step, program, signatures)?;
++ let Ok(after) = Book::after(self, &tree, step, program, signatures) else { return Ok(self.clone()) };

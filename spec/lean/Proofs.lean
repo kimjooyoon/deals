@@ -1,0 +1,1123 @@
+import Claims
+
+namespace Deals
+open Claims
+variable {H : Type} {c : Hashing H}
+
+theorem ok_bind {α β ε : Type} {x : Except ε α} {f : α → Except ε β} {b : β} :
+    (x >>= f) = .ok b ↔ ∃ a, x = .ok a ∧ f a = .ok b := by
+  cases x <;> simp [bind, Except.bind]
+
+/-! ## A tree with branches cut off, and the whole one -/
+
+def Shows (c : Hashing H) : Tree H → Tree H → Prop
+  | .empty, t => t = .empty
+  | .leaf k v, t => t = .leaf k v
+  | .node l r, t => ∃ l' r', t = .node l' r' ∧ Shows c l l' ∧ Shows c r r'
+  | .cut h s, t => h = t.hash c ∧ s = t.sums ∧ t ≠ .empty
+
+theorem Shows.same {t w : Tree H} (h : Shows c t w) : t.hash c = w.hash c ∧ t.sums = w.sums := by
+  induction t generalizing w with
+  | empty | leaf => simp_all [Shows]
+  | cut => simp_all [Shows, Tree.hash, Tree.sums]
+  | node l r hl hr =>
+    obtain ⟨l', r', rfl, h1, h2⟩ := h
+    simp [Tree.hash, Tree.sums, hl h1, hr h2]
+
+/-- What has the root of a whole tree shows that tree, or there are two inputs with one hash. -/
+theorem opens [DecidableEq H] {t w : Tree H} (hw : w.IsWhole) (hr : t.isRead c) (hh : t.hash c = w.hash c)
+    (hs : t.sums = w.sums) : Shows c t w ∨ Collision c := by
+  induction t generalizing w with
+  | cut h s =>
+    refine .inl ⟨hh, hs, ?_⟩
+    rintro rfl
+    simp_all [Tree.isRead, Tree.hash]
+  | empty =>
+    cases w with
+    | empty => exact .inl rfl
+    | cut => exact hw.elim
+    | leaf | node => exact .inr ⟨_, _, by simp, hh⟩
+  | leaf k v =>
+    cases w with
+    | leaf k' v' =>
+      by_cases h : (Input.leaf k v : Input H) = .leaf k' v'
+      · cases h; exact .inl rfl
+      · exact .inr ⟨_, _, h, hh⟩
+    | cut => exact hw.elim
+    | empty | node => exact .inr ⟨_, _, by simp, hh⟩
+  | node l r hl hr' =>
+    cases w with
+    | node l' r' =>
+      by_cases h : (Input.node (l.hash c) l.sums (r.hash c) r.sums) = .node (l'.hash c) l'.sums (r'.hash c) r'.sums
+      · injection h with h1 h2 h3 h4
+        simp only [Tree.isRead, Bool.and_eq_true] at hr
+        rcases hl hw.1 hr.1 h1 h2 with a | a
+        · rcases hr' hw.2 hr.2 h3 h4 with b | b
+          · exact .inl ⟨_, _, rfl, a, b⟩
+          · exact .inr b
+        · exact .inr a
+      · exact .inr ⟨_, _, h, hh⟩
+    | cut => exact hw.elim
+    | empty | leaf => exact .inr ⟨_, _, by simp, hh⟩
+
+theorem Shows.get {t w : Tree H} {k : Key} {d : Nat} {v : Option Value} (h : Shows c t w)
+    (ht : t.get c k d = .ok v) : w.get c k d = .ok v := by
+  induction t generalizing w d with
+  | empty | leaf => cases h; exact ht
+  | cut => simp [Tree.get] at ht
+  | node l r hl hr =>
+    obtain ⟨l', r', rfl, h1, h2⟩ := h
+    simp only [Tree.get] at ht ⊢
+    split at ht <;> simp_all
+
+theorem Shows.refl {t : Tree H} (h : t.IsWhole) : Shows c t t := by
+  induction t with
+  | empty | leaf => rfl
+  | cut => exact h.elim
+  | node l r hl hr => exact ⟨_, _, rfl, hl h.1, hr h.2⟩
+
+theorem split_whole {k k' : Key} {v v' : Value} {n d : Nat} {t : Tree H} (h : Tree.split c k v k' v' n d = .ok t) :
+    t.IsWhole := by
+  induction n generalizing d t with
+  | zero => simp [Tree.split] at h
+  | succ n ih =>
+    simp only [Tree.split] at h
+    split at h
+    · cases h; simp [Tree.IsWhole]
+    · cases h; simp [Tree.IsWhole]
+    all_goals
+      obtain ⟨u, hu, h⟩ := ok_bind.1 h
+      cases h
+      simp [Tree.IsWhole, ih hu]
+
+theorem Shows.put {t t' w : Tree H} {k : Key} {v : Value} {d : Nat} (h : Shows c t w)
+    (ht : t.put c k v d = .ok t') : ∃ w', w.put c k v d = .ok w' ∧ Shows c t' w' := by
+  induction t generalizing w d t' with
+  | empty => cases h; cases ht; exact ⟨_, rfl, rfl⟩
+  | leaf k' v' =>
+    cases h
+    refine ⟨_, ht, Shows.refl ?_⟩
+    simp only [Tree.put] at ht
+    split at ht
+    · cases ht; trivial
+    · exact split_whole ht
+  | cut => simp [Tree.put] at ht
+  | node l r hl hr =>
+    obtain ⟨l', r', rfl, h1, h2⟩ := h
+    simp only [Tree.put] at ht ⊢
+    split at ht
+    · obtain ⟨u, hu, ht⟩ := ok_bind.1 ht
+      cases ht
+      obtain ⟨w', hw, hs⟩ := hr h2 hu
+      exact ⟨_, by simp [*, bind, Except.bind], _, _, rfl, h1, hs⟩
+    · obtain ⟨u, hu, ht⟩ := ok_bind.1 ht
+      cases ht
+      obtain ⟨w', hw, hs⟩ := hl h1 hu
+      exact ⟨_, by simp [*, bind, Except.bind], _, _, rfl, hs, h2⟩
+
+theorem Shows.join {l r l' r' t : Tree H} (hl : Shows c l l') (hr : Shows c r r') (h : Tree.join l r = .ok t) :
+    ∃ w, Tree.join l' r' = .ok w ∧ Shows c t w := by
+  cases l <;> cases r <;> cases l' <;> cases r' <;> simp_all [Tree.join, Shows, and_assoc] <;>
+    (subst h; simp_all [Shows, and_assoc])
+
+theorem Shows.del {t t' w : Tree H} {k : Key} {d : Nat} (h : Shows c t w) (ht : t.del c k d = .ok t') :
+    ∃ w', w.del c k d = .ok w' ∧ Shows c t' w' := by
+  induction t generalizing w d t' with
+  | empty => cases h; cases ht; exact ⟨_, rfl, rfl⟩
+  | leaf k' v' =>
+    cases h; cases ht
+    refine ⟨_, rfl, ?_⟩
+    split <;> rfl
+  | cut => simp [Tree.del] at ht
+  | node l r hl hr =>
+    obtain ⟨l', r', rfl, h1, h2⟩ := h
+    simp only [Tree.del] at ht ⊢
+    split at ht
+    · obtain ⟨u, hu, ht⟩ := ok_bind.1 ht
+      obtain ⟨w', hw, hs⟩ := hr h2 hu
+      obtain ⟨x, hx, hs⟩ := h1.join hs ht
+      exact ⟨x, by simp [*, bind, Except.bind], hs⟩
+    · obtain ⟨u, hu, ht⟩ := ok_bind.1 ht
+      obtain ⟨w', hw, hs⟩ := hl h1 hu
+      obtain ⟨x, hx, hs⟩ := hs.join h2 ht
+      exact ⟨x, by simp [*, bind, Except.bind], hs⟩
+
+/-! ## A state of which only a part is shown -/
+
+def State.Shows (c : Hashing H) (s w : State H) : Prop :=
+  s.head = w.head ∧ s.money = w.money ∧ Deals.Shows c s.tree w.tree
+
+theorem store_shows {t t' w : Tree H} {k : Key} {old : Option Value} {v : Value} (h : Shows c t w)
+    (ht : store c t k old v = .ok t') : ∃ w', store c w k old v = .ok w' ∧ Shows c t' w' := by
+  simp only [store] at ht ⊢
+  split at ht
+  · split at ht
+    · cases ht; exact ⟨w, by simp [*], h⟩
+    · obtain ⟨w', hw, hs⟩ := h.del ht
+      exact ⟨w', by simp [*], hs⟩
+  · obtain ⟨w', hw, hs⟩ := h.put ht
+    exact ⟨w', by simp [*], hs⟩
+
+theorem change_eq {s s' : State H} {k : Key} {f : Value → Option Value} : change c s k f = .ok s' ↔
+    ∃ old v t, s.tree.get c k 0 = .ok old ∧ ((∃ who, k = .person who) ∨ old ≠ none) ∧ f (old.getD nobody) = some v ∧
+      store c s.tree k old v = .ok t ∧ s' = { s with tree := t } := by
+  unfold change
+  constructor
+  · intro h
+    obtain ⟨old, ho, h⟩ := ok_bind.1 h
+    split at h
+    · split at h
+      · obtain ⟨t, ht, h⟩ := ok_bind.1 h
+        cases h
+        exact ⟨_, _, t, ho, .inl ⟨_, rfl⟩, by assumption, ht, rfl⟩
+      · cases h
+    · split at h
+      · obtain ⟨t, ht, h⟩ := ok_bind.1 h
+        cases h
+        exact ⟨_, _, t, ho, .inr (by simp), by assumption, ht, rfl⟩
+      · cases h
+    · cases h
+  · rintro ⟨old, v, t, ho, hk, hf, ht, rfl⟩
+    rw [ho]
+    simp only [bind, Except.bind]
+    rcases hk with ⟨who, rfl⟩ | hk
+    · simp [hf, ht, pure, Except.pure]
+    · cases old with
+      | none => exact absurd rfl hk
+      | some o =>
+        simp only [Option.getD_some] at hf
+        cases k <;> simp [hf, ht, pure, Except.pure]
+
+theorem change_shows {s s' w : State H} {k : Key} {f : Value → Option Value} (h : s.Shows c w)
+    (hs : change c s k f = .ok s') : ∃ w', change c w k f = .ok w' ∧ s'.Shows c w' := by
+  obtain ⟨old, v, t, ho, hk, hf, ht, rfl⟩ := change_eq.1 hs
+  obtain ⟨w', hw, hs⟩ := store_shows h.2.2 ht
+  exact ⟨_, change_eq.2 ⟨old, v, w', h.2.2.get ho, hk, hf, hw, rfl⟩, h.1, h.2.1, hs⟩
+
+theorem outOf_shows {s s' w : State H} {p : Purse} {a : Place} (h : s.Shows c w) (hs : outOf c s p a = .ok s') :
+    ∃ w', outOf c w p a = .ok w' ∧ s'.Shows c w' := by
+  obtain ⟨h1, h2, h3⟩ := h
+  cases a <;> simp only [outOf] at hs ⊢ <;> try exact change_shows ⟨h1, h2, h3⟩ hs
+  · cases hs; exact ⟨_, rfl, h1, by simp [h2], h3⟩
+  · rw [← h2]
+    split at hs
+    · cases hs; exact ⟨_, rfl, h1, by simp [h2], h3⟩
+    · cases hs
+  all_goals cases hs
+
+theorem into_shows {s s' w : State H} {p : Purse} {a : Place} (h : s.Shows c w) (hs : into c s p a = .ok s') :
+    ∃ w', into c w p a = .ok w' ∧ s'.Shows c w' := by
+  obtain ⟨h1, h2, h3⟩ := h
+  cases a <;> simp only [into] at hs ⊢ <;> try exact change_shows ⟨h1, h2, h3⟩ hs
+  all_goals cases hs; try exact ⟨_, rfl, h1, by simp [h2], h3⟩
+
+theorem tell_shows {s s' w : State H} {k : Key} {m : Option About} (h : s.Shows c w) (hs : tell c s k m = .ok s') :
+    ∃ w', tell c w k m = .ok w' ∧ s'.Shows c w' := by
+  simp only [tell] at hs ⊢
+  obtain ⟨old, ho, hs⟩ := ok_bind.1 hs
+  rw [h.2.2.get ho]
+  cases m with
+  | some m =>
+    obtain ⟨t, ht, hs⟩ := ok_bind.1 hs
+    cases hs
+    obtain ⟨w', hw, hs⟩ := store_shows h.2.2 ht
+    exact ⟨{ w with tree := w' }, by simp only [bind, Except.bind, hw]; rfl, h.1, h.2.1, hs⟩
+  | none =>
+    simp only at hs
+    split at hs
+    · obtain ⟨t, ht, hs⟩ := ok_bind.1 hs
+      cases hs
+      obtain ⟨w', hw, hs⟩ := store_shows h.2.2 ht
+      exact ⟨{ w with tree := w' }, by simp only [bind, Except.bind, *]; rfl, h.1, h.2.1, hs⟩
+    · cases hs
+
+theorem answer_shows {s s' w : State H} {q : Query} {a : q.Answer} (h : s.Shows c w) (hs : answer c s q = .ok (a, s')) :
+    ∃ w', answer c w q = .ok (a, w') ∧ s'.Shows c w' := by
+  cases q <;> simp only [answer] at hs ⊢
+  case get k =>
+    obtain ⟨old, ho, hs⟩ := ok_bind.1 hs
+    cases hs
+    exact ⟨w, by rw [h.2.2.get ho]; rfl, h⟩
+  case sums => cases hs; exact ⟨w, by rw [h.2.2.same.2], h⟩
+  case money => cases hs; exact ⟨w, by rw [h.2.1], h⟩
+  case head => cases hs; exact ⟨w, by rw [h.1], h⟩
+  case setHead => cases hs; exact ⟨_, rfl, rfl, h.2⟩
+  case tell =>
+    obtain ⟨t, ht, hs⟩ := ok_bind.1 hs
+    cases hs
+    obtain ⟨w', hw, hs⟩ := tell_shows h ht
+    exact ⟨w', by rw [hw]; rfl, hs⟩
+  case move =>
+    split at hs
+    · cases hs; exact ⟨w, by simp [*]; rfl, h⟩
+    · obtain ⟨u, hu, hs⟩ := ok_bind.1 hs
+      obtain ⟨t, ht, hs⟩ := ok_bind.1 hs
+      cases hs
+      obtain ⟨w1, hw1, h1⟩ := outOf_shows h hu
+      obtain ⟨w2, hw2, h2⟩ := into_shows h1 ht
+      exact ⟨w2, by simp [*, bind, Except.bind]; rfl, h2⟩
+
+/-- What a program does with the part that is shown, it does with all of it. -/
+theorem run_shows {α : Type} {p : Program α} {s s' w : State H} {a : α} (h : s.Shows c w)
+    (hs : run c p s = .ok (a, s')) : ∃ w', run c p w = .ok (a, w') ∧ s'.Shows c w' := by
+  induction p generalizing s w with
+  | done => cases hs; exact ⟨w, rfl, h⟩
+  | refuse => cases hs
+  | ask q next ih =>
+    simp only [run] at hs ⊢
+    obtain ⟨⟨b, t⟩, ht, hs⟩ := ok_bind.1 hs
+    obtain ⟨u, hu, h⟩ := answer_shows h ht
+    obtain ⟨w', hw, h⟩ := ih b h hs
+    exact ⟨w', by rw [hu]; exact hw, h⟩
+
+/-! ## What stays true of a tree through any program -/
+
+section Keeps
+variable {P : Tree H → Prop}
+  (hput : ∀ {t t' k v}, P t → Tree.put c t k v 0 = .ok t' → P t')
+  (hdel : ∀ {t t' k}, P t → Tree.del c t k 0 = .ok t' → P t')
+include hput hdel
+
+theorem store_keeps {t t' : Tree H} {k : Key} {old : Option Value} {v : Value} (h : P t)
+    (ht : store c t k old v = .ok t') : P t' := by
+  simp only [store] at ht
+  split at ht
+  · split at ht
+    · cases ht; exact h
+    · exact hdel h ht
+  · exact hput h ht
+
+theorem change_keeps {s s' : State H} {k : Key} {f : Value → Option Value} (h : P s.tree)
+    (hs : change c s k f = .ok s') : P s'.tree := by
+  obtain ⟨_, _, _, _, _, _, ht, rfl⟩ := change_eq.1 hs
+  exact store_keeps hput hdel h ht
+
+theorem answer_keeps {s s' : State H} {q : Query} {a : q.Answer} (h : P s.tree)
+    (hs : answer c s q = .ok (a, s')) : P s'.tree := by
+  cases q <;> simp only [answer] at hs
+  case get => obtain ⟨_, _, hs⟩ := ok_bind.1 hs; cases hs; exact h
+  case sums | money | head | setHead => cases hs; exact h
+  case tell k m =>
+    obtain ⟨t, ht, hs⟩ := ok_bind.1 hs
+    cases hs
+    simp only [tell] at ht
+    obtain ⟨_, _, ht⟩ := ok_bind.1 ht
+    split at ht
+    · obtain ⟨_, hx, ht⟩ := ok_bind.1 ht
+      cases ht; exact store_keeps hput hdel h hx
+    · split at ht
+      · obtain ⟨_, hx, ht⟩ := ok_bind.1 ht
+        cases ht; exact store_keeps hput hdel h hx
+      · cases ht
+  case move a b p =>
+    split at hs
+    · cases hs; exact h
+    · obtain ⟨t, ht, hs⟩ := ok_bind.1 hs
+      obtain ⟨u, hu, hs⟩ := ok_bind.1 hs
+      cases hs
+      have h : P t.tree := by
+        cases a <;> simp only [outOf] at ht <;> try exact change_keeps hput hdel h ht
+        · cases ht; exact h
+        · split at ht <;> cases ht; exact h
+        all_goals cases ht
+      cases b <;> simp only [into] at hu <;> try exact change_keeps hput hdel h hu
+      all_goals cases hu; try exact h
+
+theorem run_keeps {α : Type} {p : Program α} {s s' : State H} {a : α} (h : P s.tree)
+    (hs : run c p s = .ok (a, s')) : P s'.tree := by
+  induction p generalizing s with
+  | done => cases hs; exact h
+  | refuse => cases hs
+  | ask q next ih =>
+    simp only [run] at hs
+    obtain ⟨⟨b, t⟩, ht, hs⟩ := ok_bind.1 hs
+    exact ih b (answer_keeps hput hdel h ht) hs
+
+theorem replay_keeps {steps : List (Program Unit)} {s s' : State H} (h : P s.tree)
+    (hs : replay c s steps = .ok s') : P s'.tree := by
+  induction steps generalizing s with
+  | nil => cases hs; exact h
+  | cons p rest ih =>
+    obtain ⟨⟨_, t⟩, ht, hs⟩ := ok_bind.1 hs
+    exact ih (run_keeps hput hdel h ht) hs
+
+end Keeps
+
+theorem put_whole {t t' : Tree H} {k : Key} {v : Value} {d : Nat} (h : t.IsWhole) (ht : t.put c k v d = .ok t') :
+    t'.IsWhole := by
+  induction t generalizing d t' with
+  | empty => cases ht; trivial
+  | leaf => simp only [Tree.put] at ht; split at ht; · cases ht; trivial
+            · exact split_whole ht
+  | cut => exact h.elim
+  | node l r hl hr =>
+    simp only [Tree.put] at ht
+    split at ht <;> obtain ⟨u, hu, ht⟩ := ok_bind.1 ht <;> cases ht
+    · exact ⟨h.1, hr h.2 hu⟩
+    · exact ⟨hl h.1 hu, h.2⟩
+
+theorem join_eq {l r t : Tree H} (h : Tree.join l r = .ok t) :
+    t = .node l r ∨ (l = .empty ∧ t = r ∧ ∃ k v, r = .leaf k v) ∨ (r = .empty ∧ t = l ∧ ∃ k v, l = .leaf k v) := by
+  cases l <;> cases r <;> simp only [Tree.join, reduceCtorEq, Except.ok.injEq] at h <;> subst h <;> simp
+
+theorem del_whole {t t' : Tree H} {k : Key} {d : Nat} (h : t.IsWhole) (ht : t.del c k d = .ok t') : t'.IsWhole := by
+  induction t generalizing d t' with
+  | empty => cases ht; trivial
+  | leaf => cases ht; split <;> trivial
+  | cut => exact h.elim
+  | node l r hl hr =>
+    simp only [Tree.del] at ht
+    split at ht <;> obtain ⟨u, hu, ht⟩ := ok_bind.1 ht
+    · have := hr h.2 hu
+      rcases join_eq ht with rfl | ⟨_, rfl, _⟩ | ⟨_, rfl, _⟩
+      · exact ⟨h.1, this⟩
+      · exact this
+      · exact h.1
+    · have := hl h.1 hu
+      rcases join_eq ht with rfl | ⟨_, rfl, _⟩ | ⟨_, rfl, _⟩
+      · exact ⟨this, h.2⟩
+      · exact h.2
+      · exact this
+
+theorem run_whole {α : Type} {p : Program α} {s s' : State H} {a : α} (h : s.tree.IsWhole)
+    (hs : run c p s = .ok (a, s')) : s'.tree.IsWhole :=
+  run_keeps (P := Tree.IsWhole) put_whole del_whole h hs
+
+/-! ## The claims about local checks -/
+
+theorem check_sound [DecidableEq H] {s : State H} {p : Program Unit} {witness : Tree H} {end_ : Checkpoint H}
+    (h : s.tree.IsWhole) (hs : check c (s.checkpoint c) p witness = .ok end_) :
+    (∃ s', run c p s = .ok ((), s') ∧ s'.tree.IsWhole ∧ s'.checkpoint c = end_) ∨ Collision c := by
+  simp only [check] at hs
+  split at hs
+  case isFalse => cases hs
+  case isTrue hr =>
+    obtain ⟨⟨_, t⟩, ht, hs⟩ := ok_bind.1 hs
+    cases hs
+    refine (opens h hr.1 hr.2.1 hr.2.2).imp_left fun ho => ?_
+    obtain ⟨s', hs, h'⟩ := run_shows (s := ⟨s.head, s.money, witness⟩) (w := s) ⟨rfl, rfl, ho⟩ ht
+    refine ⟨s', hs, run_whole h hs, ?_⟩
+    simp [State.checkpoint, h'.1, h'.2.1, h'.2.2.same]
+
+theorem sound : Sound := by
+  intro H _ c s steps
+  induction steps generalizing s with
+  | nil => intro end_ h hs; cases hs; exact .inl ⟨s, rfl, h, rfl⟩
+  | cons step rest ih =>
+    intro end_ h hs
+    obtain ⟨at_, ha, hs⟩ := ok_bind.1 hs
+    rcases check_sound h ha with ⟨t, ht, hw, rfl⟩ | hc
+    · refine (ih t end_ hw hs).imp_left fun ⟨s', hr, h'⟩ => ⟨s', ?_, h'⟩
+      simp only [List.map, replay, ht]
+      exact hr
+    · exact .inr hc
+
+theorem shows_whole {t w : Tree H} (ht : t.IsWhole) (h : Shows c t w) : t = w := by
+  induction t generalizing w with
+  | empty | leaf => exact h.symm
+  | cut => exact ht.elim
+  | node l r hl hr =>
+    obtain ⟨_, _, rfl, h1, h2⟩ := h
+    rw [hl ht.1 h1, hr ht.2 h2]
+
+theorem whole_read {t : Tree H} (h : t.IsWhole) [DecidableEq H] : t.isRead c := by
+  induction t with
+  | empty | leaf => rfl
+  | cut => exact h.elim
+  | node l r hl hr => simp [Tree.isRead, hl h.1, hr h.2]
+
+theorem oneState : OneState := by
+  intro H c s s' h h' hs
+  classical
+  simp only [State.checkpoint, Checkpoint.mk.injEq] at hs
+  refine (opens h' (whole_read h) hs.2.2.1 hs.2.2.2).imp_left fun ho => ?_
+  have := shows_whole h ho
+  cases s; cases s'
+  simp_all
+
+/-- The way to this key is shown, and so is what kind of tree is beside it. -/
+def Covers (c : Hashing H) : Tree H → Key → Nat → Prop
+  | .cut _ _, _, _ => False
+  | .node l r, k, d =>
+    if bit (c.path k) d then Covers c r k (d + 1) ∧ ∀ h s, l ≠ .cut h s
+    else Covers c l k (d + 1) ∧ ∀ h s, r ≠ .cut h s
+  | _, _, _ => True
+
+theorem covers_whole {t : Tree H} {k : Key} {d : Nat} (h : t.IsWhole) : Covers c t k d := by
+  induction t generalizing d with
+  | empty | leaf => trivial
+  | cut => exact h.elim
+  | node l r hl hr =>
+    simp only [Covers]
+    split
+    · exact ⟨hr h.2, by rintro _ _ rfl; exact h.1⟩
+    · exact ⟨hl h.1, by rintro _ _ rfl; exact h.2⟩
+
+theorem covers_get {t w : Tree H} {k : Key} {d : Nat} {v : Option Value} (h : Shows c t w) (hc : Covers c t k d)
+    (hw : w.get c k d = .ok v) : t.get c k d = .ok v := by
+  induction t generalizing w d with
+  | empty | leaf => cases h; exact hw
+  | cut => exact hc.elim
+  | node l r hl hr =>
+    obtain ⟨_, _, rfl, h1, h2⟩ := h
+    simp only [Tree.get, Covers] at hw hc ⊢
+    split at hw <;> simp only [*, ite_true, ite_false, Bool.false_eq_true] at hc ⊢
+    · exact hr h2 hc.1 hw
+    · exact hl h1 hc.1 hw
+
+theorem put_no_cut {t t' : Tree H} {k : Key} {v : Value} {d : Nat} (ht : t.put c k v d = .ok t') :
+    ∀ h s, t' ≠ .cut h s := by
+  rintro h s rfl
+  cases t <;> simp only [Tree.put] at ht
+  case leaf => split at ht; · cases ht
+               · exact split_whole ht
+  case node => split at ht <;> obtain ⟨_, _, ht⟩ := ok_bind.1 ht <;> cases ht
+  all_goals cases ht
+
+theorem covers_put {t w w' : Tree H} {k : Key} {v : Value} {d : Nat} (h : Shows c t w) (hc : Covers c t k d)
+    (hw : w.put c k v d = .ok w') : ∃ t', t.put c k v d = .ok t' := by
+  induction t generalizing w w' d with
+  | empty => exact ⟨_, rfl⟩
+  | leaf => cases h; exact ⟨_, hw⟩
+  | cut => exact hc.elim
+  | node l r hl hr =>
+    obtain ⟨_, _, rfl, h1, h2⟩ := h
+    simp only [Tree.put, Covers] at hw hc ⊢
+    split at hw <;> obtain ⟨u, hu, _⟩ := ok_bind.1 hw <;>
+      simp only [*, ite_true, ite_false, Bool.false_eq_true] at hc ⊢
+    · obtain ⟨x, hx⟩ := hr h2 hc.1 hu
+      exact ⟨_, by rw [hx]; rfl⟩
+    · obtain ⟨x, hx⟩ := hl h1 hc.1 hu
+      exact ⟨_, by rw [hx]; rfl⟩
+
+theorem put_covers {t t' : Tree H} {k k' : Key} {v : Value} {d : Nat} (hc : Covers c t k' d)
+    (ht : t.put c k v d = .ok t') : Covers c t' k' d := by
+  induction t generalizing t' d with
+  | empty => cases ht; trivial
+  | leaf => simp only [Tree.put] at ht; split at ht; · cases ht; trivial
+            · exact covers_whole (split_whole ht)
+  | cut => exact hc.elim
+  | node l r hl hr =>
+    simp only [Tree.put] at ht
+    split at ht <;> obtain ⟨u, hu, ht⟩ := ok_bind.1 ht <;> cases ht <;> simp only [Covers] at hc ⊢ <;> split at hc <;>
+      rename_i hb <;> simp only [hb, ite_true, ite_false, Bool.false_eq_true]
+    · exact ⟨hr hc.1 hu, hc.2⟩
+    · exact ⟨hc.1, put_no_cut hu⟩
+    · exact ⟨hc.1, put_no_cut hu⟩
+    · exact ⟨hl hc.1 hu, hc.2⟩
+
+theorem del_no_cut {t t' : Tree H} {k : Key} {d : Nat} (ht : t.del c k d = .ok t') : ∀ h s, t' ≠ .cut h s := by
+  rintro h s rfl
+  cases t <;> simp only [Tree.del] at ht
+  case leaf => split at ht <;> cases ht
+  case node =>
+    split at ht <;> obtain ⟨_, _, ht⟩ := ok_bind.1 ht <;> rcases join_eq ht with h | ⟨_, h, _, _, h'⟩ | ⟨_, h, _, _, h'⟩ <;>
+      simp_all
+  all_goals cases ht
+
+theorem join_shown {l r : Tree H} (hl : ∀ h s, l ≠ .cut h s) (hr : ∀ h s, r ≠ .cut h s) : ∃ t, Tree.join l r = .ok t := by
+  cases l <;> cases r <;> simp_all [Tree.join]
+
+theorem covers_del {t : Tree H} {k : Key} {d : Nat} (hc : Covers c t k d) : ∃ t', t.del c k d = .ok t' := by
+  induction t generalizing d with
+  | empty | leaf => exact ⟨_, rfl⟩
+  | cut => exact hc.elim
+  | node l r hl hr =>
+    simp only [Tree.del, Covers] at hc ⊢
+    split at hc
+    · obtain ⟨x, hx⟩ := hr hc.1
+      obtain ⟨y, hy⟩ := join_shown hc.2 (del_no_cut hx)
+      exact ⟨y, by simp [*, bind, Except.bind]⟩
+    · obtain ⟨x, hx⟩ := hl hc.1
+      obtain ⟨y, hy⟩ := join_shown (del_no_cut hx) hc.2
+      exact ⟨y, by simp [*, bind, Except.bind]⟩
+
+theorem del_covers {t t' : Tree H} {k k' : Key} {d : Nat} (hc : Covers c t k' d) (ht : t.del c k d = .ok t') :
+    Covers c t' k' d := by
+  induction t generalizing t' d with
+  | empty => cases ht; trivial
+  | leaf => cases ht; split <;> trivial
+  | cut => exact hc.elim
+  | node l r hl hr =>
+    simp only [Tree.del] at ht
+    split at ht <;> obtain ⟨u, hu, ht⟩ := ok_bind.1 ht <;>
+      rcases join_eq ht with rfl | ⟨_, rfl, _, _, rfl⟩ | ⟨_, rfl, _, _, rfl⟩ <;> try trivial
+    all_goals
+      simp only [Covers] at hc ⊢
+      split at hc <;> rename_i hb <;> simp only [hb, ite_true, ite_false, Bool.false_eq_true]
+    · exact ⟨hr hc.1 hu, hc.2⟩
+    · exact ⟨hc.1, del_no_cut hu⟩
+    · exact ⟨hc.1, del_no_cut hu⟩
+    · exact ⟨hl hc.1 hu, hc.2⟩
+
+/-- If the way to each key that a query touches is shown, the query can be answered, and all ways stay shown. -/
+def ShownFor (c : Hashing H) (s : State H) (ks : List Key) : Prop := ∀ k ∈ ks, Covers c s.tree k 0
+
+theorem covers_store {t w w' : Tree H} {k : Key} {old : Option Value} {v : Value} (h : Shows c t w)
+    (hc : Covers c t k 0) (hw : store c w k old v = .ok w') : ∃ t', store c t k old v = .ok t' := by
+  simp only [store] at hw ⊢
+  split at hw
+  · split at hw
+    · exact ⟨t, by simp [*]⟩
+    · obtain ⟨t', ht⟩ := covers_del hc
+      exact ⟨t', by simp [*]⟩
+  · obtain ⟨t', ht⟩ := covers_put h hc hw
+    exact ⟨t', by simp [*]⟩
+
+theorem covers_change {s w w' : State H} {k : Key} {f : Value → Option Value} (h : s.Shows c w)
+    (hc : Covers c s.tree k 0) (hw : change c w k f = .ok w') : ∃ s', change c s k f = .ok s' := by
+  obtain ⟨old, v, t, ho, hk, hf, ht, rfl⟩ := change_eq.1 hw
+  obtain ⟨t', ht'⟩ := covers_store h.2.2 hc ht
+  exact ⟨_, change_eq.2 ⟨old, v, t', covers_get h.2.2 hc ho, hk, hf, ht', rfl⟩⟩
+
+theorem covers_outOf {s w w' : State H} {p : Purse} {a : Place} (h : s.Shows c w)
+    (hc : ∀ k ∈ (Query.touches.place a).toList, Covers c s.tree k 0) (hw : outOf c w p a = .ok w') :
+    ∃ s', outOf c s p a = .ok s' := by
+  cases a <;> simp only [outOf] at hw ⊢ <;>
+    try exact covers_change h (hc _ (by simp [Query.touches.place])) hw
+  · exact ⟨_, rfl⟩
+  · rw [h.2.1]
+    split at hw
+    · exact ⟨_, rfl⟩
+    · cases hw
+  all_goals cases hw
+
+theorem covers_into {s w w' : State H} {p : Purse} {a : Place} (h : s.Shows c w)
+    (hc : ∀ k ∈ (Query.touches.place a).toList, Covers c s.tree k 0) (hw : into c w p a = .ok w') :
+    ∃ s', into c s p a = .ok s' := by
+  cases a <;> simp only [into] at hw ⊢ <;>
+    try exact covers_change h (hc _ (by simp [Query.touches.place])) hw
+  all_goals first | exact ⟨_, rfl⟩ | cases hw
+
+theorem outOf_keeps {P : Tree H → Prop} (hput : ∀ {t t' k v}, P t → Tree.put c t k v 0 = .ok t' → P t')
+    (hdel : ∀ {t t' k}, P t → Tree.del c t k 0 = .ok t' → P t') {s s' : State H} {p : Purse} {a : Place}
+    (h : P s.tree) (hs : outOf c s p a = .ok s') : P s'.tree := by
+  cases a <;> simp only [outOf] at hs <;> try exact change_keeps hput hdel h hs
+  · cases hs; exact h
+  · split at hs <;> cases hs; exact h
+  all_goals cases hs
+
+theorem covers_answer {s w w' : State H} {q : Query} {r : q.Answer} (h : s.Shows c w)
+    (hc : ShownFor c s q.touches) (hw : answer c w q = .ok (r, w')) : ∃ s', answer c s q = .ok (r, s') := by
+  suffices ∃ x, answer c s q = .ok x by
+    obtain ⟨⟨b, s'⟩, hs⟩ := this
+    obtain ⟨_, hx, _⟩ := answer_shows h hs
+    rw [hw] at hx
+    cases hx
+    exact ⟨s', hs⟩
+  cases q <;> simp only [answer] at hw ⊢
+  case get k =>
+    obtain ⟨old, ho, _⟩ := ok_bind.1 hw
+    exact ⟨_, by rw [covers_get h.2.2 (hc k (by simp [Query.touches])) ho]; rfl⟩
+  case sums | money | head | setHead => exact ⟨_, rfl⟩
+  case tell k m =>
+    have hk := hc k (by simp [Query.touches])
+    obtain ⟨t, ht, _⟩ := ok_bind.1 hw
+    simp only [tell] at ht ⊢
+    obtain ⟨old, ho, ht⟩ := ok_bind.1 ht
+    rw [covers_get h.2.2 hk ho]
+    cases m with
+    | some m =>
+      obtain ⟨u, hu, _⟩ := ok_bind.1 ht
+      obtain ⟨t', ht'⟩ := covers_store h.2.2 hk hu
+      exact ⟨_, by simp only [bind, Except.bind, ht']; rfl⟩
+    | none =>
+      simp only at ht
+      split at ht
+      · obtain ⟨u, hu, _⟩ := ok_bind.1 ht
+        obtain ⟨t', ht'⟩ := covers_store h.2.2 hk hu
+        exact ⟨_, by simp only [bind, Except.bind, *]; rfl⟩
+      · cases ht
+  case move a b p =>
+    split at hw
+    · exact ⟨_, by simp only [*, ite_true]; rfl⟩
+    · obtain ⟨u, hu, hw⟩ := ok_bind.1 hw
+      obtain ⟨x, hx, _⟩ := ok_bind.1 hw
+      have hab : ∀ k, (k ∈ (Query.touches.place a).toList ∨ k ∈ (Query.touches.place b).toList) → Covers c s.tree k 0 :=
+        fun k hk => hc k (by simpa only [Query.touches, List.mem_append] using hk)
+      obtain ⟨s1, h1⟩ := covers_outOf h (fun k hk => hab k (.inl hk)) hu
+      obtain ⟨_, hy, hs1⟩ := outOf_shows h h1
+      rw [hu] at hy
+      cases hy
+      obtain ⟨s2, h2⟩ := covers_into hs1 (fun k hk =>
+        outOf_keeps (P := fun t => Covers c t k 0) put_covers del_covers (hab k (.inr hk)) h1) hx
+      exact ⟨_, by simp only [*, ite_false, bind, Except.bind]; rfl⟩
+
+theorem covers_run {α : Type} {p : Program α} {s w w' : State H} {a : α} (h : s.Shows c w)
+    (hc : ShownFor c s (touched c p w)) (hw : run c p w = .ok (a, w')) : ∃ s', run c p s = .ok (a, s') := by
+  induction p generalizing s w with
+  | done => cases hw; exact ⟨s, rfl⟩
+  | refuse => cases hw
+  | ask q next ih =>
+    simp only [run] at hw ⊢
+    obtain ⟨⟨b, t⟩, ht, hw⟩ := ok_bind.1 hw
+    simp only [touched, ht] at hc
+    obtain ⟨u, hu⟩ := covers_answer h (fun k hk => hc k (List.mem_append_left _ hk)) ht
+    obtain ⟨_, hx, hs⟩ := answer_shows h hu
+    rw [ht] at hx
+    cases hx
+    obtain ⟨s', hs'⟩ := ih b hs (fun k hk =>
+      answer_keeps (P := fun t => Covers c t k 0) put_covers del_covers (hc k (List.mem_append_right _ hk)) hu) hw
+    exact ⟨s', by rw [hu]; exact hs'⟩
+
+/-! ## The witness that is made from the whole tree -/
+
+theorem show_no_cut {t : Tree H} {ks : List Key} {d : Nat} (h : t.IsWhole) : ∀ x s, t.show_ c ks d ≠ .cut x s := by
+  cases t <;> simp_all [Tree.show_, Tree.IsWhole]
+
+theorem show_shows {t : Tree H} {ks : List Key} {d : Nat} (h : t.IsWhole) : Shows c (t.show_ c ks d) t := by
+  induction t generalizing ks d with
+  | empty | leaf => rfl
+  | cut => exact h.elim
+  | node l r hl hr =>
+    simp only [Tree.show_]
+    refine ⟨l, r, rfl, ?_, ?_⟩
+    · split
+      · cases l <;> simp [Shows]
+      · exact hl h.1
+    · split
+      · cases r <;> simp [Shows]
+      · exact hr h.2
+
+theorem show_covers {t : Tree H} {ks : List Key} {k : Key} {d : Nat} (h : t.IsWhole) (hk : k ∈ ks) :
+    Covers c (t.show_ c ks d) k d := by
+  induction t generalizing ks d with
+  | empty | leaf => trivial
+  | cut => exact h.elim
+  | node l r hl hr =>
+    simp only [Tree.show_, Covers]
+    by_cases hb : bit (c.path k) d = true
+    · have hm : k ∈ ks.filter fun k => bit (c.path k) d := by simp [hk, hb]
+      have hn := List.ne_nil_of_mem hm
+      simp only [hb, hn, ite_true, ite_false, false_and, and_false]
+      exact ⟨hr h.2 hm, show_no_cut h.1⟩
+    · have hm : k ∈ ks.filter fun k => !bit (c.path k) d := by simp [hk, hb]
+      have hn := List.ne_nil_of_mem hm
+      simp only [hb, hn, ite_false, false_and, and_false, Bool.false_eq_true]
+      exact ⟨hl h.1 hm, show_no_cut h.2⟩
+
+theorem cut_read [DecidableEq H] {t : Tree H} (h : t.IsWhole) (hn : t ≠ .empty) :
+    (Tree.cut (t.hash c) t.sums).isRead c ∨ Collision c := by
+  by_cases he : t.hash c = c.hash .nothing
+  · cases t with
+    | empty => exact absurd rfl hn
+    | cut => exact h.elim
+    | leaf | node => exact .inr ⟨_, _, by simp, he⟩
+  · exact .inl (by simp [Tree.isRead, he])
+
+theorem show_read [DecidableEq H] {t : Tree H} {ks : List Key} {d : Nat} (h : t.IsWhole) :
+    (t.show_ c ks d).isRead c ∨ Collision c := by
+  induction t generalizing ks d with
+  | empty | leaf => exact .inl rfl
+  | cut => exact h.elim
+  | node l r hl hr =>
+    simp only [Tree.show_, Tree.isRead, Bool.and_eq_true]
+    have side : ∀ (t x : Tree H) (a b : List Key), t.IsWhole → (x.isRead c ∨ Collision c) →
+        (Tree.isRead c (if a = [] ∧ b = [] then
+          (match t with | .empty => .empty | t => .cut (t.hash c) t.sums) else x) ∨ Collision c) := by
+      intro t x a b ht hx
+      split
+      · cases t with
+        | empty => exact .inl rfl
+        | cut => exact ht.elim
+        | leaf | node => exact cut_read ht (by simp)
+      · exact hx
+    rcases side l _ _ _ h.1 (hl h.1) with a | a
+    · rcases side r _ _ _ h.2 (hr h.2) with b | b
+      · exact .inl ⟨a, b⟩
+      · exact .inr b
+    · exact .inr a
+
+theorem complete : Complete := by
+  intro H _ c s s' p h hs
+  refine (show_read (ks := touched c p s) (d := 0) h).imp_left fun hr => ?_
+  have ho : State.Shows c ⟨s.head, s.money, s.tree.show_ c (touched c p s) 0⟩ s := ⟨rfl, rfl, show_shows h⟩
+  obtain ⟨t, ht⟩ := covers_run ho (fun k hk => show_covers h hk) hs
+  obtain ⟨_, hx, h'⟩ := run_shows ho ht
+  rw [hs] at hx
+  cases hx
+  simp only [check, State.checkpoint, hr, ho.2.2.same, true_and, ite_true, ht]
+  simp [bind, Except.bind, pure, Except.pure, h'.1, h'.2.1, h'.2.2.same]
+
+/-! ## No token is made or lost -/
+
+@[simp] theorem add_free (p q : Purse) : (p + q).free = p.free + q.free := rfl
+@[simp] theorem add_earned (p q : Purse) : (p + q).earned = p.earned + q.earned := rfl
+
+theorem purse_eq {p q : Purse} : p = q ↔ p.free = q.free ∧ p.earned = q.earned := by
+  cases p; cases q; simp
+
+theorem less_eq {p q r : Purse} (h : p.less q = some r) : p = r + q := by
+  simp only [Purse.less] at h
+  split at h
+  · cases h
+    simp only [purse_eq, add_free, add_earned]
+    omega
+  · cases h
+
+@[simp] theorem plus_all (s t : Sums) : (s.plus t).all = s.all + t.all := rfl
+@[simp] theorem value_all (v : Value) : v.sums.all = v.all := rfl
+@[simp] theorem empty_all : (Tree.empty : Tree H).sums.all = {} := rfl
+theorem nobody_all : nobody.all = {} := rfl
+
+theorem split_all {k k' : Key} {v v' : Value} {n d : Nat} {t : Tree H} (h : Tree.split c k v k' v' n d = .ok t) :
+    t.sums.all = v.all + v'.all := by
+  induction n generalizing d t with
+  | zero => simp [Tree.split] at h
+  | succ n ih =>
+    simp only [Tree.split] at h
+    split at h
+    · cases h; rfl
+    · cases h; simp only [Tree.sums, plus_all, value_all, purse_eq, add_free, add_earned]; omega
+    all_goals
+      obtain ⟨u, hu, h⟩ := ok_bind.1 h
+      cases h
+      have := ih hu
+      simp only [Tree.sums, plus_all, purse_eq, add_free, add_earned] at this ⊢
+      omega
+
+theorem put_all {t t' : Tree H} {k : Key} {old : Option Value} {v : Value} {d : Nat} (hg : t.get c k d = .ok old)
+    (ht : t.put c k v d = .ok t') : t'.sums.all + (old.getD nobody).all = t.sums.all + v.all := by
+  induction t generalizing t' d with
+  | empty => cases hg; cases ht; simp [Tree.sums, purse_eq, nobody_all]
+  | cut => cases hg
+  | leaf k' v' =>
+    simp only [Tree.get, Tree.put] at hg ht
+    split at hg
+    · cases hg
+      simp only [*, ite_true] at ht
+      cases ht
+      simp only [Tree.sums, value_all, Option.getD_some, purse_eq, add_free, add_earned]
+      omega
+    · split at hg
+      · cases hg
+      · cases hg
+        simp only [*, ite_false] at ht
+        simp only [split_all ht, Tree.sums, value_all, Option.getD_none, nobody_all, purse_eq, add_free, add_earned]
+        omega
+  | node l r hl hr =>
+    simp only [Tree.get, Tree.put] at hg ht
+    split at hg <;> simp only [*, ite_true, ite_false, Bool.false_eq_true] at ht <;>
+      obtain ⟨u, hu, ht⟩ := ok_bind.1 ht <;> cases ht
+    · have := hr hg hu
+      simp only [Tree.sums, plus_all, purse_eq, add_free, add_earned] at this ⊢
+      omega
+    · have := hl hg hu
+      simp only [Tree.sums, plus_all, purse_eq, add_free, add_earned] at this ⊢
+      omega
+
+theorem join_all {l r t : Tree H} (h : Tree.join l r = .ok t) : t.sums.all = l.sums.all + r.sums.all := by
+  rcases join_eq h with rfl | ⟨rfl, rfl, _⟩ | ⟨rfl, rfl, _⟩ <;> simp [Tree.sums, purse_eq]
+
+theorem del_all {t t' : Tree H} {k : Key} {old : Option Value} {d : Nat} (hg : t.get c k d = .ok old)
+    (ht : t.del c k d = .ok t') : t'.sums.all + (old.getD nobody).all = t.sums.all := by
+  induction t generalizing t' d with
+  | empty => cases hg; cases ht; rfl
+  | cut => cases hg
+  | leaf k' v' =>
+    simp only [Tree.get, Tree.del] at hg ht
+    split at hg
+    · cases hg
+      simp only [*, ite_true] at ht
+      cases ht
+      simp [Tree.sums, purse_eq]
+    · split at hg
+      · cases hg
+      · cases hg
+        simp only [*, ite_false] at ht
+        cases ht
+        simp [Tree.sums, purse_eq, nobody_all]
+  | node l r hl hr =>
+    simp only [Tree.get, Tree.del] at hg ht
+    split at hg <;> simp only [*, ite_true, ite_false, Bool.false_eq_true] at ht <;>
+      obtain ⟨u, hu, ht⟩ := ok_bind.1 ht <;> rw [join_all ht]
+    · have := hr hg hu
+      simp only [Tree.sums, plus_all, purse_eq, add_free, add_earned] at this ⊢
+      omega
+    · have := hl hg hu
+      simp only [Tree.sums, plus_all, purse_eq, add_free, add_earned] at this ⊢
+      omega
+
+theorem store_all {t t' : Tree H} {k : Key} {old : Option Value} {v : Value} (hg : t.get c k 0 = .ok old)
+    (ht : store c t k old v = .ok t') : t'.sums.all + (old.getD nobody).all = t.sums.all + v.all := by
+  simp only [store] at ht
+  split at ht
+  · subst v
+    split at ht
+    · subst old; cases ht; rfl
+    · rw [del_all hg ht]; simp [nobody_all, purse_eq]
+  · exact put_all hg ht
+
+theorem change_all {s s' : State H} {k : Key} {f : Value → Option Value} (hs : change c s k f = .ok s') :
+    s'.money = s.money ∧ ∃ v w, f v = some w ∧ s'.tree.sums.all + v.all = s.tree.sums.all + w.all := by
+  obtain ⟨old, v, t, ho, _, hf, ht, rfl⟩ := change_eq.1 hs
+  exact ⟨rfl, _, v, hf, store_all ho ht⟩
+
+/-- What was issued is there but for this part, which is on its way. -/
+def Lacks (s : State H) (p : Purse) : Prop :=
+  s.money.issued = s.tree.sums.all + s.money.fees + s.money.expired + s.money.withdrawn + p
+
+theorem outOf_lacks {s s' : State H} {p : Purse} {a : Place} (h : Balanced s) (hs : outOf c s p a = .ok s') :
+    Lacks s' p := by
+  simp only [Balanced, Lacks, purse_eq, add_free, add_earned] at h ⊢
+  cases a <;> simp only [outOf] at hs
+  case issued => cases hs; simp only [add_free, add_earned]; omega
+  case expired | withdrawn => cases hs
+  case fees =>
+    split at hs
+    · have := less_eq (by assumption)
+      cases hs
+      simp only [purse_eq, add_free, add_earned] at this ⊢
+      omega
+    · cases hs
+  all_goals
+    obtain ⟨hm, v, w, hf, hs⟩ := change_all hs
+    simp only [bind, Option.bind_eq_some_iff, Option.some.injEq] at hf
+    obtain ⟨x, hx, rfl⟩ := hf
+    have := less_eq hx
+    simp only [hm, Value.all, purse_eq, add_free, add_earned] at this hs ⊢
+    omega
+
+theorem into_balances {s s' : State H} {p : Purse} {a : Place} (h : Lacks s p) (hs : into c s p a = .ok s') :
+    Balanced s' := by
+  simp only [Balanced, Lacks, purse_eq, add_free, add_earned] at h ⊢
+  cases a <;> simp only [into] at hs
+  case issued => cases hs
+  case fees | expired | withdrawn => cases hs; simp only [add_free, add_earned]; omega
+  all_goals
+    obtain ⟨hm, v, w, hf, hs⟩ := change_all hs
+    cases hf
+    simp only [hm, Value.all, purse_eq, add_free, add_earned] at hs ⊢
+    omega
+
+theorem tell_all {s s' : State H} {k : Key} {m : Option About} (hs : tell c s k m = .ok s') :
+    s'.money = s.money ∧ s'.tree.sums.all = s.tree.sums.all := by
+  simp only [tell] at hs
+  obtain ⟨old, ho, hs⟩ := ok_bind.1 hs
+  split at hs
+  · obtain ⟨t, ht, hs⟩ := ok_bind.1 hs
+    cases hs
+    have := store_all ho ht
+    simp only [Value.all, purse_eq, add_free, add_earned] at this ⊢
+    exact ⟨trivial, by omega⟩
+  · split at hs
+    · obtain ⟨t, ht, hs⟩ := ok_bind.1 hs
+      cases hs
+      have := store_all ho ht
+      simp only [*, nobody_all, purse_eq, add_free, add_earned] at this ⊢
+      exact ⟨trivial, by omega⟩
+    · cases hs
+
+theorem answer_balances {s s' : State H} {q : Query} {a : q.Answer} (h : Balanced s)
+    (hs : answer c s q = .ok (a, s')) : Balanced s' := by
+  cases q <;> simp only [answer] at hs
+  case get => obtain ⟨_, _, hs⟩ := ok_bind.1 hs; cases hs; exact h
+  case sums | money | head | setHead => cases hs; exact h
+  case tell =>
+    obtain ⟨t, ht, hs⟩ := ok_bind.1 hs
+    cases hs
+    obtain ⟨hm, ha⟩ := tell_all ht
+    simp only [Balanced, hm, ha]
+    exact h
+  case move =>
+    split at hs
+    · cases hs; exact h
+    · obtain ⟨t, ht, hs⟩ := ok_bind.1 hs
+      obtain ⟨u, hu, hs⟩ := ok_bind.1 hs
+      cases hs
+      exact into_balances (outOf_lacks h ht) hu
+
+theorem run_balances {α : Type} {p : Program α} {s s' : State H} {a : α} (h : Balanced s)
+    (hs : run c p s = .ok (a, s')) : Balanced s' := by
+  induction p generalizing s with
+  | done => cases hs; exact h
+  | refuse => cases hs
+  | ask q next ih =>
+    simp only [run] at hs
+    obtain ⟨⟨b, t⟩, ht, hs⟩ := ok_bind.1 hs
+    exact ih b (answer_balances h ht) hs
+
+theorem conserved : Conserved := by
+  intro H c s s' steps
+  induction steps generalizing s with
+  | nil => intro h hs; cases hs; exact h
+  | cons p rest ih =>
+    intro h hs
+    obtain ⟨⟨_, t⟩, ht, hs⟩ := ok_bind.1 hs
+    exact ih t (run_balances h ht) hs
+
+/-! ## Where the leaves are -/
+
+theorem split_leaves {k k' : Key} {v v' : Value} {n d : Nat} {t : Tree H} (h : Tree.split c k v k' v' n d = .ok t) :
+    (∀ e ∈ t.leaves, e.1 = k ∨ e.1 = k') ∧ Placed c t d := by
+  induction n generalizing d t with
+  | zero => simp [Tree.split] at h
+  | succ n ih =>
+    simp only [Tree.split] at h
+    split at h
+    · cases h; simp_all [Tree.leaves, Placed]
+    · cases h; simp_all [Tree.leaves, Placed]
+    all_goals
+      obtain ⟨u, hu, h⟩ := ok_bind.1 h
+      cases h
+      obtain ⟨h1, h2⟩ := ih hu
+      refine ⟨by simpa [Tree.leaves] using h1, ?_⟩
+      simp only [Placed, h2, Tree.leaves, List.not_mem_nil, false_implies, implies_true, true_and, and_true]
+      intro e he
+      rcases h1 e he with h | h <;> simp [*]
+
+theorem put_leaves {t t' : Tree H} {k : Key} {v : Value} {d : Nat} (ht : t.put c k v d = .ok t') :
+    ∀ e ∈ t'.leaves, e.1 = k ∨ e ∈ t.leaves ∨ ∃ f ∈ t.leaves, e.1 = f.1 := by
+  induction t generalizing t' d with
+  | empty => cases ht; simp [Tree.leaves]
+  | cut => cases ht
+  | leaf k' v' =>
+    simp only [Tree.put] at ht
+    split at ht
+    · cases ht; simp [Tree.leaves]
+    · intro e he
+      rcases (split_leaves ht).1 e he with h | h
+      · exact .inl h
+      · exact .inr (.inr ⟨(k', v'), by simp [Tree.leaves], h⟩)
+  | node l r hl hr =>
+    simp only [Tree.put] at ht
+    split at ht <;> obtain ⟨u, hu, ht⟩ := ok_bind.1 ht <;> cases ht <;> intro e he <;>
+      simp only [Tree.leaves, List.mem_append] at he ⊢
+    · rcases he with he | he
+      · exact .inr (.inl (.inl he))
+      · rcases hr hu e he with h | h | ⟨f, hf, h⟩
+        · exact .inl h
+        · exact .inr (.inl (.inr h))
+        · exact .inr (.inr ⟨f, .inr hf, h⟩)
+    · rcases he with he | he
+      · rcases hl hu e he with h | h | ⟨f, hf, h⟩
+        · exact .inl h
+        · exact .inr (.inl (.inl h))
+        · exact .inr (.inr ⟨f, .inl hf, h⟩)
+      · exact .inr (.inl (.inr he))
+
+theorem side_put {t t' : Tree H} {k : Key} {v : Value} {d e : Nat} {b : Bool} (ht : t.put c k v e = .ok t')
+    (hk : bit (c.path k) d = b) (h : ∀ e ∈ t.leaves, bit (c.path e.1) d = b) :
+    ∀ e ∈ t'.leaves, bit (c.path e.1) d = b := by
+  intro e he
+  rcases put_leaves ht e he with h' | h' | ⟨f, hf, h'⟩
+  · rw [h', hk]
+  · exact h e h'
+  · rw [h', h f hf]
+
+theorem put_placed {t t' : Tree H} {k : Key} {v : Value} {d : Nat} (h : Placed c t d) (ht : t.put c k v d = .ok t') :
+    Placed c t' d := by
+  induction t generalizing t' d with
+  | empty => cases ht; trivial
+  | cut => cases ht
+  | leaf => simp only [Tree.put] at ht; split at ht; · cases ht; trivial
+            · exact (split_leaves ht).2
+  | node l r hl hr =>
+    simp only [Tree.put] at ht
+    split at ht <;> obtain ⟨u, hu, ht⟩ := ok_bind.1 ht <;> cases ht
+    · exact ⟨h.1, side_put hu (by assumption) h.2.1, h.2.2.1, hr h.2.2.2 hu⟩
+    · exact ⟨side_put hu (by simp_all) h.1, h.2.1, hl h.2.2.1 hu, h.2.2.2⟩
+
+theorem del_leaves {t t' : Tree H} {k : Key} {d : Nat} (ht : t.del c k d = .ok t') : ∀ e ∈ t'.leaves, e ∈ t.leaves := by
+  induction t generalizing t' d with
+  | empty => cases ht; simp
+  | cut => cases ht
+  | leaf => cases ht; split <;> simp [Tree.leaves]
+  | node l r hl hr =>
+    simp only [Tree.del] at ht
+    split at ht <;> obtain ⟨u, hu, ht⟩ := ok_bind.1 ht <;> intro e he <;> simp only [Tree.leaves, List.mem_append]
+    · have := hr hu e
+      rcases join_eq ht with rfl | ⟨_, rfl, _⟩ | ⟨_, rfl, _⟩
+      · simp only [Tree.leaves, List.mem_append] at he
+        exact he.imp_right this
+      · exact .inr (this he)
+      · exact .inl he
+    · have := hl hu e
+      rcases join_eq ht with rfl | ⟨_, rfl, _⟩ | ⟨_, rfl, _⟩
+      · simp only [Tree.leaves, List.mem_append] at he
+        exact he.imp_left this
+      · exact .inr he
+      · exact .inl (this he)
+
+theorem del_placed {t t' : Tree H} {k : Key} {d : Nat} (h : Placed c t d) (ht : t.del c k d = .ok t') :
+    Placed c t' d := by
+  induction t generalizing t' d with
+  | empty => cases ht; trivial
+  | cut => cases ht
+  | leaf => cases ht; split <;> trivial
+  | node l r hl hr =>
+    simp only [Tree.del] at ht
+    split at ht <;> obtain ⟨u, hu, ht⟩ := ok_bind.1 ht <;>
+      rcases join_eq ht with rfl | ⟨_, rfl, _, _, rfl⟩ | ⟨_, rfl, _, _, rfl⟩ <;> try trivial
+    · exact ⟨h.1, fun e he => h.2.1 e (del_leaves hu e he), h.2.2.1, hr h.2.2.2 hu⟩
+    · exact ⟨fun e he => h.1 e (del_leaves hu e he), h.2.1, hl h.2.2.1 hu, h.2.2.2⟩
+
+theorem get_told {t : Tree H} {k : Key} {d : Nat} {found : Option Value} (h : Placed c t d)
+    (hg : t.get c k d = .ok found) (v : Value) : (k, v) ∈ t.leaves ↔ found = some v := by
+  induction t generalizing d with
+  | empty => cases hg; simp [Tree.leaves]
+  | cut => cases hg
+  | leaf k' v' =>
+    simp only [Tree.get] at hg
+    split at hg
+    · cases hg; simp_all [Tree.leaves, eq_comm]
+    · split at hg <;> cases hg
+      simp only [Tree.leaves, List.mem_singleton, Prod.mk.injEq, reduceCtorEq, iff_false, not_and]
+      intro hk
+      exact absurd hk.symm (by assumption)
+  | node l r hl hr =>
+    simp only [Tree.get] at hg
+    simp only [Tree.leaves, List.mem_append]
+    split at hg
+    · rw [← hr h.2.2.2 hg]
+      refine ⟨fun he => he.resolve_left fun he => ?_, .inr⟩
+      have := h.1 _ he
+      simp_all
+    · rw [← hl h.2.2.1 hg]
+      refine ⟨fun he => he.resolve_right fun he => ?_, .inl⟩
+      have := h.2.1 _ he
+      simp_all
+
+theorem told : Told := by
+  intro H c s steps k found hs hg
+  have start : Placed c (Tree.empty : Tree H) 0 := trivial
+  exact get_told (replay_keeps (s := {}) (P := fun t => Placed c t 0) put_placed del_placed start hs) hg
+
+theorem nothingLeftOut : NothingLeftOut := by
+  intro H t day h
+  induction t with
+  | empty => simp [Tree.sums, Tree.leaves]
+  | cut => exact h.elim
+  | leaf k v => simp [Tree.sums, Tree.leaves, Value.sums]
+  | node l r hl hr =>
+    simp only [Tree.leaves, List.mem_append, or_imp, forall_and, ← hl h.1, ← hr h.2, Tree.sums, Sums.plus]
+    cases l.sums.ends <;> cases r.sums.ends <;> simp [earlier, Nat.lt_min]
+
+theorem run_bind {α β : Type} (p : Program α) (f : α → Program β) (s : State H) :
+    run c (p >>= f) s = run c p s >>= fun x => run c (f x.1) x.2 := by
+  induction p generalizing s with
+  | done | refuse => rfl
+  | ask q next ih =>
+    change (answer c s q >>= fun x => run c ((next x.1) >>= f) x.2) = (answer c s q >>= _) >>= _
+    cases answer c s q with
+    | error => rfl
+    | ok x => exact ih x.1 x.2
+
+theorem waits : Waits := by
+  intro H c facts text s s' h hs
+  simp only [Program.step, Program.line, run_bind] at hs
+  obtain ⟨_, hs, _⟩ := ok_bind.1 hs
+  obtain ⟨⟨head, _⟩, hh, hs⟩ := ok_bind.1 hs
+  cases hh
+  obtain ⟨⟨sums, _⟩, hh, hs⟩ := ok_bind.1 hs
+  cases hh
+  obtain ⟨_, hn, _⟩ := ok_bind.1 hs
+  simp only [Program.need] at hn
+  split at hn
+  · rename_i hf
+    simp only [Program.isFinished, Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at hf
+    refine ⟨hf.1.1, hf.1.2, (nothingLeftOut H s.tree s.head.day h).1 fun first he => ?_⟩
+    simpa [he] using hf.2
+  · cases hn
+
+end Deals

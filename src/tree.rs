@@ -498,6 +498,15 @@ impl Tree {
         }
     }
 
+    #[cfg(test)]
+    pub fn each(&self, see: &mut impl FnMut(&Key, &Value)) {
+        match self {
+            Self::Leaf(leaf) => see(&leaf.key, &leaf.value),
+            Self::Node(node) => node.children.iter().for_each(|child| child.each(see)),
+            _ => {}
+        }
+    }
+
     /// A leaf that counts for something, found by the totals alone.
     pub fn find(&self, counts: impl Fn(&Sums) -> bool) -> Option<&Key> {
         let mut tree = self;

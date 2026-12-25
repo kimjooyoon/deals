@@ -908,7 +908,7 @@ fn from_hex<const N: usize>(hex: &str) -> Option<[u8; N]> {
 #[derive(Default)]
 pub struct Holder {
     at: Checkpoint,
-    tree: Tree,
+    pub(crate) tree: Tree,
     programs: BTreeMap<String, Vec<u8>>,
     /// The orders that wait in funds, by fund.
     waiting: BTreeSet<(Name, Name)>,

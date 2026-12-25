@@ -4,11 +4,11 @@ use lines::dice::{Dice, rounds};
 use lines::{Document, Name, Store};
 
 use crate::Claim;
-use crate::ledger::{EVENTS, Ledger, Phase};
+use crate::ledger::{EVENTS, Ledger, Phase, Purse};
 use crate::local::{Checkpoint, Code, Holder, LINE_BYTES, Refusal, Signatures, Step, WITNESS_BYTES};
 use crate::rules::{JUDGE_WINDOW, WINDOW};
 use crate::tests::{hex, ledger, sha};
-use crate::tree::{Hash, Key, Person, Reader, Tree, Value, write_number};
+use crate::tree::{Hash, Key, MOST, Person, Reader, Tree, Value, write_number};
 
 /// For ledgers without keys.
 struct Nobody;
@@ -24,16 +24,16 @@ impl Signatures for Nobody {
 }
 
 /// A ledger that is read as a whole, and beside it one of which each step is checked by itself.
-struct Pair {
-    whole: Ledger,
-    text: String,
-    holder: Holder,
+pub struct Pair {
+    pub whole: Ledger,
+    pub text: String,
+    pub holder: Holder,
     /// Every step with its witness, for a reader who has nothing but the first checkpoint, and that before each.
     shown: Vec<Shown>,
 }
 
 impl Pair {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self { whole: ledger(), text: String::new(), holder: Holder::default(), shown: Vec::new() }
     }
 
@@ -52,7 +52,7 @@ impl Pair {
     }
 
     /// Both take it or both refuse it, and then they have the same state. False if they refuse.
-    fn add(&mut self, line: &str) -> bool {
+    pub fn add(&mut self, line: &str) -> bool {
         let mine = self.step(Step::Line(line.into()));
         let real = self.whole.add(self.text.len() as u64, line);
         assert_eq!(mine.is_ok(), real.is_ok(), "{}{line}\n{mine:?} {real:?}", self.text);
@@ -77,11 +77,11 @@ impl Pair {
     }
 }
 
-const TEXT_RULES: &str = "has 1";
-const LINES: u64 = 90;
+pub const TEXT_RULES: &str = "has 1";
+pub const LINES: u64 = 90;
 
 /// A line that is often right: names from few, amounts from the edges and between, all statements.
-fn line(dice: &mut Dice, ledger: &Ledger) -> String {
+pub fn line(dice: &mut Dice, ledger: &Ledger) -> String {
     let known = ledger.claims();
     let ids: Vec<&String> = known.keys().collect();
     let who = |dice: &mut Dice| format!("u{}", dice.roll(5));
@@ -288,6 +288,9 @@ fn hostile_round(round: u64, dice: &mut Dice) -> [u64; 6] {
             pair.add(line);
         }
     }
+    let people = (0..5).map(|n| Key::Person(format!("u{n}").into()));
+    let orders = (0..60).map(|n| Key::Order(format!("c{n}").into()));
+    let keys: Vec<Key> = people.chain(orders).chain((0..4).map(|n| Key::Fund(format!("f{n}").into()))).collect();
     let mut counts = [0; 6];
     let mut attack = |kind: usize, at: &Checkpoint, step: &Step, witness: &[u8], right: &Checkpoint| {
         // Whatever the witness, there is one next state or none.
@@ -333,12 +336,18 @@ fn hostile_round(round: u64, dice: &mut Dice) -> [u64; 6] {
             let (left, right_side) = both.split_at(both.len() - from.0.len());
             attack(4, at, step, &[&[0, 2][..], right_side, left].concat(), right);
         }
-        // Something needed is left out: the hash is right, and it is still refused.
-        let mut lean = Vec::new();
-        write_number(&mut lean, length as u64);
-        lean.extend(program);
-        tree.show(&[Key::Person("u1".into()).path()], false, 0, &mut lean);
-        attack(5, at, step, &lean, right);
+        // One thing that is shown, or shown not to be there, is cut off: the hash is right, and nobody may take it for
+        // nothing. That matters most for what is only read, like whether somebody judges.
+        let shown: Vec<Hash> = keys.iter().filter(|key| tree.get(key).is_ok()).map(Key::path).collect();
+        for hidden in 0..shown.len() {
+            let mut rest = [&shown[..hidden], &shown[hidden + 1..]].concat();
+            rest.sort_unstable();
+            let mut lean = Vec::new();
+            write_number(&mut lean, length as u64);
+            lean.extend(program);
+            tree.show(&rest, false, 0, &mut lean);
+            attack(5, at, step, &lean, right);
+        }
     }
     counts
 }
@@ -463,6 +472,166 @@ fn a_fund_is_reserved_when_each_order_that_waits_in_it_is_assigned() {
     assert!(holder.pending().is_none());
     assert_eq!(refusal(holder, Step::Assign("c2".into())), Code::Rule);
     holder.step(&line("prove c3 u2 31"), &Nobody).unwrap();
+    assert_eq!(refusal(holder, line("reserve g u2 r")), Code::Rule, "one request is for one fund");
+    holder.step(&line("reserve g u2 s"), &Nobody).unwrap();
+}
+
+#[test]
+fn a_program_comes_with_the_witness_and_is_the_one_that_was_agreed_on() {
+    let offer = format!("offer c0 u0 50 check-{}", sha(TEXT_RULES.as_bytes()));
+    let mut pair = Pair::of(&["deposit u0 900", &format!("check {}", hex(TEXT_RULES.as_bytes())), &offer]);
+    let at = pair.holder.checkpoint().clone();
+    assert!(!pair.add(&format!("prove c0 u1 {}", hex(b"2"))));
+    assert!(pair.add(&format!("prove c0 u1 {}", hex(b"1"))));
+    let witness = &pair.shown.last().unwrap().2;
+    let tree = witness.strip_prefix(&[&[TEXT_RULES.len() as u8], TEXT_RULES.as_bytes()].concat()[..]).unwrap();
+    let code = |content: &[u8], program: &str| {
+        let witness = [&[program.len() as u8], program.as_bytes(), tree].concat();
+        let step = Step::Line(format!("prove c0 u1 {}", hex(content)));
+        at.check(&step, &witness, &Nobody).map(|_| ()).map_err(|refusal| refusal.code)
+    };
+    assert_eq!(code(b"1", TEXT_RULES), Ok(()));
+    assert_eq!(code(b"2", TEXT_RULES), Err(Code::Rule));
+    assert_eq!(code(b"2", "has 2"), Err(Code::Missing));
+    assert_eq!(code(b"1", ""), Err(Code::Missing));
+}
+
+/// A tree of these people as a witness, with nothing cut off.
+fn whole(people: &[(&str, u64)]) -> (Tree, Vec<u8>) {
+    let mut tree = Tree::default();
+    for (who, earned) in people {
+        let purse = Purse { free: 0, earned: *earned };
+        tree.set(Key::Person((*who).into()), Some(Value::Person(Person { purse, ..Person::default() }))).unwrap();
+    }
+    let mut paths: Vec<Hash> = people.iter().map(|(who, _)| Key::Person((*who).into()).path()).collect();
+    paths.sort_unstable();
+    let mut witness = vec![0];
+    tree.show(&paths, true, 0, &mut witness);
+    (tree, witness)
+}
+
+fn branches(witness: &[u8]) -> [&[u8]; 2] {
+    let mut from = Reader(witness.strip_prefix(&[0, 2]).unwrap());
+    let both = from.0;
+    Tree::read(&mut from, 1).unwrap();
+    both.split_at(both.len() - from.0.len()).into()
+}
+
+fn holding(people: &[(&str, u64)]) -> Checkpoint {
+    let mut at = Checkpoint::default();
+    (at.root, at.issued.earned) = (whole(people).0.root(), people.iter().map(|person| person.1).sum());
+    at
+}
+
+#[test]
+fn a_witness_is_of_one_state_and_has_each_leaf_once() {
+    let people = [("u0", 900), ("u1", 900), ("u2", 900), ("u3", 900), ("u4", 900)];
+    let mut later = people;
+    later.iter_mut().for_each(|person| person.1 -= 100);
+    let (old, new) = (holding(&people), holding(&later));
+    let (one, two) = (whole(&people).1, whole(&later).1);
+    let ([left, right], [new_left, new_right]) = (branches(&one), branches(&two));
+    let step = Step::Line("pay u0 u1 100".into());
+    let code = |at: &Checkpoint, tree: &[&[u8]]| {
+        at.check(&step, &[&[0][..], &tree.concat()].concat(), &Nobody).map(|_| ()).map_err(|refusal| refusal.code)
+    };
+    assert_eq!(code(&old, &[&[2], left, right]), Ok(()));
+    assert_eq!(code(&new, &[&[2], new_left, new_right]), Ok(()));
+    for at in [&old, &new] {
+        assert_eq!(code(at, &[&[2], left, new_right]), Err(Code::OtherState), "two states mixed");
+        assert_eq!(code(at, &[&[2], new_left, right]), Err(Code::OtherState), "two states mixed");
+        assert_eq!(code(at, &[&[2], left, left]), Err(Code::OtherState), "a branch twice");
+        assert_eq!(code(at, &[&[2], right, left]), Err(Code::OtherState), "a branch at the place of the other");
+        assert_eq!(code(at, &[&[2], left, &[0]]), Err(Code::OtherState), "a branch dropped");
+    }
+    for gone in 0..people.len() {
+        let rest: Vec<_> = people.iter().enumerate().filter(|(i, _)| *i != gone).map(|(_, person)| *person).collect();
+        assert_eq!(code(&old, &[&whole(&rest).1[1..]]), Err(Code::OtherState), "a leaf dropped");
+    }
+    let one = whole(&people[..1]).1;
+    assert_eq!(code(&holding(&people[..1]), &[&[2], &one[1..], &one[1..]]), Err(Code::OtherState), "a leaf twice");
+    // The totals of a branch that isn't shown are part of the hash above it.
+    let cut = |change: u64| {
+        let mut root = Tree::read(&mut Reader(right), 1).unwrap().root();
+        root.sums.held.earned += change;
+        let mut bytes = vec![3];
+        root.write(&mut bytes);
+        bytes
+    };
+    assert_ne!(code(&old, &[&[2], left, &cut(0)]), Err(Code::OtherState));
+    assert_eq!(code(&old, &[&[2], left, &cut(1)]), Err(Code::OtherState), "wrong totals");
+}
+
+#[test]
+fn a_step_counts_only_at_its_place_and_in_its_season() {
+    let mut pair = Pair::of(&["grant u0 50", "grant u1 60"]);
+    let start = pair.holder.checkpoint().clone();
+    let from = pair.shown.len();
+    ["pay u0 u1 30", "pay u1 u0 40", "season", "grant u0 50", "season"].iter().for_each(|line| assert!(pair.add(line)));
+    let shown = &pair.shown[from..];
+    let code = |at: &Checkpoint, (_, step, witness): &Shown| at.check(step, witness, &Nobody).unwrap_err().code;
+    assert_eq!(code(&start, &shown[1]), Code::OtherState, "the second before the first");
+    let after = start.check(&shown[0].1, &shown[0].2, &Nobody).unwrap();
+    assert_eq!(code(&after, &shown[0]), Code::OtherState, "one twice");
+    let expiries: Vec<&Shown> = shown.iter().filter(|step| matches!(step.1, Step::Expire(_))).collect();
+    assert_eq!(expiries.len(), 3);
+    assert_eq!(code(&start, expiries[0]), Code::OtherState, "before its season");
+    assert_eq!(code(&expiries[2].0, expiries[0]), Code::OtherState, "a season later");
+    // Also with the right witness nothing ends while no season does, and nothing else happens while one does.
+    assert_eq!(refusal(&mut Pair::of(&["grant u0 50"]).holder, Step::Expire(Key::Person("u0".into()))), Code::Rule);
+    let mut holder = Pair::of(&["grant u0 50"]).holder;
+    holder.step(&Step::Line("season".into()), &Nobody).unwrap();
+    assert_eq!(refusal(&mut holder, Step::Line("grant u0 1".into())), Code::Unfinished);
+    assert_eq!(refusal(&mut holder, Step::Expire(Key::Person("u1".into()))), Code::Rule);
+    // Two ledgers with the same people and amounts are still two.
+    let seasons = |lines: &[&str]| Pair::of(lines).holder.checkpoint().clone();
+    let (one, two) = (seasons(&["season"]), seasons(&["season", "season"]));
+    assert_eq!((one.root, one.seasons, two.seasons), (two.root, 1, 2));
+    assert_ne!(one.hash(), two.hash());
+    assert_eq!(one.hash().len(), 64);
+    assert_eq!(Checkpoint::read(&two.bytes()).unwrap().seasons, 2);
+}
+
+#[test]
+fn one_person_on_both_sides_is_refused_as_in_the_whole_ledger() {
+    let proof = format!("sha256-{}", sha(b"1"));
+    let offer = format!("offer c1 u0 50 {proof}");
+    let mut pair = Pair::of(&["deposit u0 900", "deposit u1 900", "judge u0", "judge u1", "offer c0 u0 50", &offer]);
+    let own = format!("offer c9 u0 50 u0 {proof}");
+    for line in ["pay u0 u0 50", "offer c9 u0 50 u0", &own, "claim c0 u0", "prove c1 u0 31"] {
+        assert!(!pair.add(line), "{line}");
+    }
+    assert!(pair.add("claim c0 u1"));
+    assert!(!pair.add("dispute c0 u1"), "the maker about their own work");
+    assert!(pair.add("dispute c0 u0"));
+    for line in ["clear c0 u0", "clear c0 u1", "refute c0 u0", "refute c0 u1"] {
+        assert!(!pair.add(line), "{line}: who is part of it can't judge it");
+    }
+}
+
+#[test]
+fn nothing_overflows_and_what_is_too_much_is_refused() {
+    let mut pair = Pair::of(&["deposit u0 900"]);
+    for n in [u64::MAX.to_string(), "18446744073709551616".into(), (1_u64 << 63).to_string(), "1000000001".into()] {
+        for line in ["grant u0 N", "deposit u0 N", "pay u0 u1 N", "withdraw u0 N", "offer c0 u0 N"] {
+            assert!(!pair.add(&line.replace('N', &n)), "{line} {n}");
+        }
+    }
+    // More than fits is refused, and not less by one.
+    let most = [("u0", MOST - 5)];
+    let code = |line: &str| {
+        let after = holding(&most).check(&Step::Line(line.into()), &whole(&most).1, &Nobody);
+        after.map(|at| at.root.sums.held.earned).map_err(|refusal| refusal.code)
+    };
+    assert_eq!(code("deposit u0 5"), Ok(MOST));
+    assert_eq!(code("deposit u0 6"), Err(Code::TooLarge));
+    assert_eq!(code("deposit u1 6"), Err(Code::TooLarge));
+    assert_eq!(code("pay u0 u1 1000000000"), Ok(MOST - 5 - 50_000_000));
+    // From a commitment in which something is missing already, nobody goes on.
+    let mut wrong = holding(&[("u0", 900)]);
+    wrong.issued.earned += 1;
+    let after = wrong.check(&Step::Line("pay u0 u1 100".into()), &whole(&[("u0", 900)]).1, &Nobody);
+    assert_eq!(after.unwrap_err().code, Code::Unbalanced);
 }
 
 #[test]

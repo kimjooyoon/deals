@@ -3,6 +3,8 @@ mod check;
 mod fund;
 #[cfg(test)]
 mod funding;
+#[cfg(test)]
+mod leantests;
 mod ledger;
 mod local;
 #[cfg(test)]
