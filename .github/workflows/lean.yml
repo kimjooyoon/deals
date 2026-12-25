@@ -1,0 +1,124 @@
+name: lean
+on:
+  push:
+    branches: [main, 'work/**']
+    paths: &paths
+      - .github/workflows/lean.yml
+      - Cargo.lock
+      - 'spec/lean/**'
+      - spec/local-attacks.txt
+      - 'src/l*.rs'
+      - 'src/rule*.rs'
+      - src/check.rs
+      - src/fund.rs
+      - src/tree.rs
+      - src/waytests.rs
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: Cases for the model, the checker and the ledger, one job for each FIRST..END
+        default: '["0..200", "10000..14000", "14000..18000", "18000..22000", "22000..26000"]'
+      orders:
+        description: Sizes of the ledgers to measure
+        default: '1000 10000 100000 1000000'
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  LEAN: lean-4.34.1-linux
+  LEAN_SHA256: 47bf4bbd78f70c2e9670598ab7124d92b6efb7330ff33e5fbb4030f6fd72e4e4
+# At most 10 at a time: 1 for the proofs, 2 with cases, 6 with mistakes, 1 that measures. The last two kinds, and more cases,
+# only for work that isn't on main yet and when asked for.
+# Caches are only for pushes, and one of a branch is never read by main. What is compiled by Lean is not kept: it isn't
+# checked again when it is read, so that would be to keep the verdict.
+jobs:
+  proofs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - &kept-lean
+        if: github.event_name == 'push'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/lean.tar.zst
+          key: lean-${{ env.LEAN_SHA256 }}
+      - &kept-cargo
+        if: github.event_name == 'push'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: lean-1-${{ github.job }}-${{ hashFiles('Cargo.lock') }}
+      - &lean
+        name: Get Lean, and check its sum wherever it comes from
+        run: |
+          test "$(cat spec/lean/lean-toolchain)" = leanprover/lean4:v4.34.1
+          file=$RUNNER_TEMP/lean.tar.zst
+          test -f "$file" || curl -fsSL -o "$file" "https://github.com/leanprover/lean4/releases/download/v4.34.1/$LEAN.tar.zst"
+          echo "$LEAN_SHA256  $file" | sha256sum --check --strict
+          tar --zstd -xf "$file" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$LEAN/bin" >> "$GITHUB_PATH"
+      - name: Prove the claims, and check what they rest on
+        run: cargo test --locked --release --lib lean_proves -- --ignored --nocapture
+
+  cases:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        rounds: ${{ fromJSON(inputs.rounds || (startsWith(github.ref, 'refs/heads/work/') && '["0..200", "1000..3000", "3000..5000"]') || '["0..200"]') }}
+    steps:
+      - *checkout
+      - *kept-lean
+      - *kept-cargo
+      - *lean
+      - name: Compare the model, the checker and the ledger
+        env:
+          DEALS_LEAN_ROUNDS: ${{ matrix.rounds }}
+        run: cargo test --locked --release --lib leantests -- --include-ignored --skip lean_proves --nocapture
+
+  mistakes:
+    if: startsWith(github.ref, 'refs/heads/work/') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        part: [0, 1, 2, 3, 4, 5]
+    steps:
+      - *checkout
+      - *kept-cargo
+      - name: Break the checker and see that the tests notice
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          mkdir -p target
+          awk -v part="$PART" '/^attack / {n++} (n - 1) % 6 == part' spec/local-attacks.txt > target/part.txt
+          grep '^attack ' target/part.txt
+          cargo formal weaken target/part.txt
+
+  cost:
+    if: startsWith(github.ref, 'refs/heads/work/') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - *checkout
+      - *kept-cargo
+      - name: Measure each kind of step
+        env:
+          DEALS_LOCAL_ORDERS: ${{ inputs.orders || '1000 10000 100000' }}
+        run: cargo test --locked --release --lib local_cost -- --ignored --nocapture
