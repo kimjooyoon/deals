@@ -31,7 +31,7 @@ pub use ledger::{
     least,
 };
 pub use pool::DemandGroup;
-pub use rule::RULES;
+pub use rule::{RULES, Work};
 
 pub fn rules_accept_dot(rules: &str) -> Result<bool, String> {
     if rules.len() as u64 > rules::PROOF_BYTES {

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::check;
 use crate::fund::{Fund, Funded};
 use crate::pool::{DemandGroup, Pool, Shared};
+use crate::rule::{Rules, Work};
 use crate::rules::{BOND_MULTIPLE, FEE_PERCENT, JUDGE_WINDOW, WINDOW};
 
 pub struct ExactMatch {
@@ -4301,6 +4302,17 @@ impl Ledger {
         texts: &'a [&str],
         suffix: &'a str,
     ) -> Result<impl Fn(&str) -> Option<usize> + 'a, (usize, String)> {
+        self.draft_parts_within(prefix, texts, suffix, None)
+    }
+
+    /// As [`Ledger::draft_parts`]. A None says nothing once `work` is spent.
+    pub fn draft_parts_within<'a>(
+        &'a self,
+        prefix: &'a str,
+        texts: &'a [&str],
+        suffix: &'a str,
+        work: Option<&'a Work>,
+    ) -> Result<impl Fn(&str) -> Option<usize> + 'a, (usize, String)> {
         let shared = prefix.len().saturating_add(suffix.len());
         let mut longest = 0;
         for (i, text) in texts.iter().enumerate() {
@@ -4310,9 +4322,10 @@ impl Ledger {
         }
         Ok(move |proof: &str| {
             let program = check::bytes(self.checks.get(proof.strip_prefix("check-")?)?).ok()?;
-            let rules = check::rules(&program)?;
+            let rules = Rules::read(check::rules(&program)?).ok()?;
+            let accepts = |text: &str| work.is_none_or(|w| w.take(rules.count(), text.len())) && rules.accept(text);
             if shared == 0 || texts.is_empty() {
-                return texts.iter().position(|text| crate::rule::accept(rules, text) == Ok(true));
+                return texts.iter().position(|text| accepts(text));
             }
             let mut joined = String::with_capacity(longest);
             joined.push_str(prefix);
@@ -4320,12 +4333,21 @@ impl Ledger {
                 joined.truncate(prefix.len());
                 joined.push_str(part);
                 joined.push_str(suffix);
-                crate::rule::accept(rules, &joined) == Ok(true)
+                accepts(&joined)
             })
         })
     }
 
     pub fn draft<'a>(&'a self, text: &'a str) -> Result<impl FnMut(&str) -> Option<bool> + 'a, String> {
+        self.draft_within(text, None)
+    }
+
+    /// As [`Ledger::draft`]. A None says nothing once `work` is spent.
+    pub fn draft_within<'a>(
+        &'a self,
+        text: &'a str,
+        work: Option<&'a Work>,
+    ) -> Result<impl FnMut(&str) -> Option<bool> + 'a, String> {
         Self::validate_draft(text.len())?;
         let mut digest = None;
         let mut checks = HashMap::<Name, Option<bool>>::new();
@@ -4336,10 +4358,26 @@ impl Ledger {
             if let Some(result) = checks.get(proof) {
                 return *result;
             }
-            let result = self.rules(proof).and_then(|rules| crate::rule::accept(&rules, text).ok());
+            if work.is_some_and(Work::is_spent) {
+                return None;
+            }
+            let rules = self.rules(proof);
+            let rules = rules.filter(|rules| work.is_none_or(|w| w.take(rules.split(';').count(), text.len())));
+            let result = rules.and_then(|rules| crate::rule::accept(&rules, text).ok());
             checks.insert(proof.into(), result);
             result
         })
+    }
+
+    /// Takes from `work` what [`Ledger::attempt`] needs for a text of so many bytes, unless too little is left.
+    pub fn may_attempt(&self, proof: &str, bytes: usize, work: &Work) -> bool {
+        if !proof.starts_with("check-") {
+            return true;
+        }
+        match self.rules(proof) {
+            Some(rules) => work.take(rules.split(';').count(), bytes),
+            None => work.take(1, crate::rules::CHECK_STEPS as usize),
+        }
     }
 
     pub fn attempt(&self, id: &str, content: &str) -> Result<bool, String> {
