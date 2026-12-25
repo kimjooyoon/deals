@@ -77,6 +77,10 @@ attack src/tree.rs: sum up after each leaf that a step writes
 - Some(value) => self.put(Leaf::new(ledger, key, value), 0)?,
 + Some(value) => self.put(Leaf::new(ledger, key, value), 0).and_then(|()| self.seal())?,
 
+attack src/tree.rs: take leaves out before others are put in
+- None => gone.push(key),
++ None => self.remove(&key.path(ledger), &key, 0)?,
+
 attack src/tree.rs: forget what is set aside as a stake
 - [&c.reward, &c.bond, &c.stake].map(part)
 + [&c.reward, &c.bond].map(part)
@@ -158,10 +162,6 @@ attack src/local.rs: burn the fee
 -         self.give(to, part)
 + _ = charge;
 +         self.give(to, part)
-
-attack src/local.rs: take leaves out before others are put in
-- for (key, value) in stay.into_iter().chain(gone) {
-+ for (key, value) in gone.into_iter().chain(stay) {
 
 attack src/local.rs: give out a checkpoint that nobody can read
 - if [next.length, next.day, next.seasons].iter().any(|count| *count > MOST) {
