@@ -33,8 +33,8 @@ env:
   LEAN_SHA256: 47bf4bbd78f70c2e9670598ab7124d92b6efb7330ff33e5fbb4030f6fd72e4e4
 # At most 10 at a time: 1 for the proofs, 2 with cases, 6 with mistakes, 1 that measures. The last two kinds, and more cases,
 # only for work that isn't on main yet and when asked for.
-# Caches are only for pushes, and one of a branch is never read by main. What is compiled by Lean is not kept: it isn't
-# checked again when it is read, so that would be to keep the verdict.
+# The action tests work/NAME with work/NAME of what this uses, and keeps what was compiled of others. What is compiled by
+# Lean is not kept: it isn't checked again when it is read, so that would be to keep the verdict.
 jobs:
   proofs:
     runs-on: ubuntu-24.04
@@ -50,16 +50,6 @@ jobs:
         with:
           path: ${{ runner.temp }}/lean.tar.zst
           key: lean-${{ env.LEAN_SHA256 }}
-      - &kept-cargo
-        if: github.event_name == 'push'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: lean-1-${{ github.job }}-${{ hashFiles('Cargo.lock') }}
       - &lean
         name: Get Lean, and check its sum wherever it comes from
         run: |
@@ -70,7 +60,10 @@ jobs:
           tar --zstd -xf "$file" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/$LEAN/bin" >> "$GITHUB_PATH"
       - name: Prove the claims, and check what they rest on
-        run: cargo test --locked --release --lib lean_proves -- --ignored --nocapture
+        uses: kimjooyoon/formal@69ccc615a2d6270a832ba957a88fe28198384163
+        with:
+          run: |
+            cargo test --locked --release --lib lean_proves -- --ignored --nocapture
 
   cases:
     runs-on: ubuntu-24.04
@@ -83,12 +76,14 @@ jobs:
     steps:
       - *checkout
       - *kept-lean
-      - *kept-cargo
       - *lean
       - name: Compare the model, the checker and the ledger
+        uses: kimjooyoon/formal@69ccc615a2d6270a832ba957a88fe28198384163
         env:
           DEALS_LEAN_ROUNDS: ${{ matrix.rounds }}
-        run: cargo test --locked --release --lib leantests -- --include-ignored --skip lean_proves --nocapture
+        with:
+          run: |
+            cargo test --locked --release --lib leantests -- --include-ignored --skip lean_proves --nocapture
 
   mistakes:
     if: startsWith(github.ref, 'refs/heads/work/') || github.event_name == 'workflow_dispatch'
@@ -101,15 +96,16 @@ jobs:
         part: [0, 1, 2, 3, 4, 5]
     steps:
       - *checkout
-      - *kept-cargo
       - name: Break the checker and see that the tests notice
+        uses: kimjooyoon/formal@69ccc615a2d6270a832ba957a88fe28198384163
         env:
-          PART: ${{ matrix.part }}
-        run: |
-          mkdir -p target
-          awk -v part="$PART" '/^attack / {n++} (n - 1) % 6 == part' spec/local-attacks.txt > target/part.txt
-          grep '^attack ' target/part.txt
-          cargo formal weaken target/part.txt
+          NTH: ${{ matrix.part }}
+        with:
+          run: |
+            mkdir -p target
+            awk -v part="$NTH" '/^attack / {n++} (n - 1) % 6 == part' spec/local-attacks.txt > target/part.txt
+            grep '^attack ' target/part.txt
+            cargo formal weaken target/part.txt
 
   cost:
     if: startsWith(github.ref, 'refs/heads/work/') || github.event_name == 'workflow_dispatch'
@@ -117,8 +113,10 @@ jobs:
     timeout-minutes: 60
     steps:
       - *checkout
-      - *kept-cargo
       - name: Measure each kind of step
+        uses: kimjooyoon/formal@69ccc615a2d6270a832ba957a88fe28198384163
         env:
           DEALS_LOCAL_ORDERS: ${{ inputs.orders || '1000 10000 100000' }}
-        run: cargo test --locked --release --lib local_cost -- --ignored --nocapture
+        with:
+          run: |
+            cargo test --locked --release --lib local_cost -- --ignored --nocapture
