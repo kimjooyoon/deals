@@ -1,4 +1,6 @@
 mod ask;
+#[cfg(test)]
+mod breaktests;
 mod check;
 mod fund;
 #[cfg(test)]

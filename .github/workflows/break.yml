@@ -1,0 +1,51 @@
+name: break
+on:
+  push:
+    branches: [work/agent-breaker]
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  break:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        part: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build
+        run: cargo test --locked --release --lib --no-run
+      - name: Cases of the attack, each a test that is expected to fail where it found something
+        if: matrix.part == 0
+        continue-on-error: true
+        env:
+          BREAK_GRIND: "32"
+        run: cargo test --locked --release --lib breaktests -- --include-ignored --nocapture --test-threads=1 --skip random --skip near_the_most
+      - name: The largest right steps
+        if: matrix.part == 0
+        run: cargo test --locked --release --lib waytests -- --nocapture --test-threads=1
+      - name: All other tests, with these beside them
+        if: matrix.part == 1
+        run: cargo test --locked --release
+      - name: Sets of leaves, and totals near 2^64
+        if: ${{ !cancelled() }}
+        env:
+          BREAK_OFFSET: ${{ matrix.part }}000000
+          BREAK_ROUNDS: "50000"
+        run: |
+          BREAK_ROUNDS=20000 cargo test --locked --release --lib breaktests::random_sets -- --nocapture
+          cargo test --locked --release --lib near_the_most -- --nocapture
+          cargo test --locked --release --lib breaktests::made_up -- --nocapture
+      - name: Random ledgers with long shared paths
+        if: ${{ !cancelled() }}
+        env:
+          BREAK_OFFSET: ${{ matrix.part }}000000
+          BREAK_ROUNDS: "150000"
+        run: cargo test --locked --release --lib breaktests::random_ledgers -- --nocapture
