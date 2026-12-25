@@ -1,4 +1,5 @@
-import Ledger
+import Std.Data.HashMap
+import Claims
 
 /-! Runs the model on cases from the standard input. Of each round it says which lines it takes and what state they lead
 to. Each step is taken twice: with the whole tree, and by the check with nothing but the last checkpoint and a witness.
@@ -62,21 +63,34 @@ def State.pending (s : State UInt64) : Option Step :=
     | some (.order id, _) => some (.settle id)
     | _ => if s.head.isSeason then (find fun e => 0 < e.2.all.free).map (.expire ·.1) else none
 
-/-- Both ways. If they differ, or if nothing is left to do and the day isn't over, the model is wrong. -/
-def take (facts : Facts) (s : State UInt64) (step : Step) : Except String (Option (State UInt64)) :=
+/-- The state, and by its hash all that was hashed in this round: `Claims.hashed` of its steps. -/
+structure Round where
+  state : State UInt64 := {}
+  hashed : Std.HashMap UInt64 (Input UInt64) := {}
+
+/-- Both ways. If they differ, the model is wrong. No two things that were hashed may collide, or the claims would leave
+it open whether they do. -/
+def take (facts : Facts) (r : Round) (step : Step) : Except String (Option Round) := do
+  let s := r.state
   let program := Program.step facts step
-  let witness := s.tree.show_ toy (touched toy program s) 0
+  let witness := Claims.witness toy s program
+  let hashed ← (Claims.inputs toy s.tree ++ Claims.inputs toy witness).foldlM (init := r.hashed) fun hashed input =>
+    let hash := toy.hash input
+    match hashed[hash]? with
+    | some other => if other = input then .ok hashed else .error "two things with one hash"
+    | none => .ok (hashed.insert hash input)
   match run toy program s, check toy (s.checkpoint toy) program witness with
-  | .ok (_, s), .ok at_ => if s.checkpoint toy = at_ then .ok (some s) else .error "another state"
+  | .ok (_, s), .ok at_ => if s.checkpoint toy = at_ then .ok (some ⟨s, hashed⟩) else .error "another state"
   | .error .rule, .error .rule => .ok none
   | whole, local_ => .error s!"whole {whole.isOk}, by itself {local_.isOk}"
 
-partial def finish (facts : Facts) (s : State UInt64) : Except String (State UInt64) :=
-  match s.pending with
-  | none => if Program.isFinished s.head s.tree.sums then .ok s else .error "something is left"
+/-- If nothing is left to do and the day isn't over, the model is wrong. -/
+partial def finish (facts : Facts) (r : Round) : Except String Round :=
+  match r.state.pending with
+  | none => if Program.isFinished r.state.head r.state.tree.sums then .ok r else .error "something is left"
   | some step => do
-    let some s ← take facts s step | .error "a step that has to come is refused"
-    finish facts s
+    let some r ← take facts r step | .error "a step that has to come is refused"
+    finish facts r
 
 structure Reading where
   contents : List (String × String) := []
@@ -84,7 +98,7 @@ structure Reading where
   accepted : List (String × String) := []
   round : String := ""
   verdicts : String := ""
-  state : State UInt64 := {}
+  now : Round := {}
 
 def Reading.facts (r : Reading) : Facts where
   hash content := (r.contents.lookup content).getD ""
@@ -97,22 +111,22 @@ partial def read (input : IO.FS.Stream) (r : Reading) : IO Unit := do
   let line := (line.dropEnd 1).toString
   if line.startsWith "do " then
     let done := do
-      let some s ← take r.facts r.state (.line (line.drop 3).toString) | return none
+      let some s ← take r.facts r.now (.line (line.drop 3).toString) | return none
       return some (← finish r.facts s)
     match done with
-    | .ok (some state) => read input { r with state, verdicts := r.verdicts.push '1' }
+    | .ok (some now) => read input { r with now, verdicts := r.verdicts.push '1' }
     | .ok none => read input { r with verdicts := r.verdicts.push '0' }
     | .error why => throw (.userError s!"round {r.round}: {line}: {why}")
   else match line.splitOn " " with
     | ["content", hex, hash] => read input { r with contents := (hex, hash) :: r.contents }
     | ["program", hex, hash] => read input { r with contents := (hex, hash) :: r.contents, programs := hex :: r.programs }
     | ["accepts", hash, hex] => read input { r with accepted := (hash, hex) :: r.accepted }
-    | ["round", round] => read input { r with round, verdicts := "", state := {} }
+    | ["round", round] => read input { r with round, verdicts := "", now := {} }
     | ["end"] => do
-      IO.println s!"{r.round} {r.verdicts} {digest r.state.text}"
+      IO.println s!"{r.round} {r.verdicts} {digest r.now.state.text}"
       read input r
     | ["text"] => do
-      IO.println r.state.text
+      IO.println r.now.state.text
       read input r
     | _ => throw (.userError s!"what is this? {line}")
 

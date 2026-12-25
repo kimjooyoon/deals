@@ -37,8 +37,11 @@ def counted (reward : Purse) : Nat := reward.earned - fee reward.earned
 def rest (p q : Purse) : Purse := ⟨p.free - q.free, p.earned - q.earned⟩
 
 def amount (digits : String) : Program Nat := do
-  let digits := if digits.startsWith "+" then (digits.drop 1).toString else digits
-  let n ← some_ (if digits.all Char.isDigit then digits.toNat? else none)
+  let digits := match digits.toList with
+    | '+' :: digits => digits
+    | digits => digits
+  need (digits.all Char.isDigit)
+  let n : Nat := digits.foldl (fun (n : Nat) digit => n * 10 + (digit.toNat - '0'.toNat)) 0
   need (1 ≤ n ∧ n ≤ 1000000000)
   return n
 
@@ -257,8 +260,15 @@ def reserve (name who request : String) (day : Nat) : Program Unit := do
   tell (.request who request) (.request name)
   setHead { ← head with reserved := (name, waiting) }
 
-def words (line : String) : List String :=
-  (((line.splitOn "#").headD "").split Char.isWhitespace).toList.map (·.toString) |>.filter (· ≠ "")
+/-- The words before a `#`. `word` is the one that isn't over, from its end. This and `amount` go through characters one by
+one because a proof can run that: `Claims.Real` needs it. -/
+def wordsOf (word : List Char) : List Char → List String
+  | [] => over
+  | c :: rest => if c = '#' then over else if c.isWhitespace then over ++ wordsOf [] rest else wordsOf (c :: word) rest
+where
+  over := if word = [] then [] else [String.ofList word.reverse]
+
+def words (line : String) : List String := wordsOf [] line.toList
 
 def statement (facts : Facts) (line : String) (at_ day : Nat) : Program Unit := do
   match words line with

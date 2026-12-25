@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use lines::{Name, Signer, events, to_hex};
+use lines::{Name, Signer, events, is_signed, key_of, split_signature, to_hex};
 use sha2::digest::common::hazmat::SerializableState;
 use sha2::{Digest, Sha256};
 
@@ -60,13 +60,6 @@ impl From<Fault> for Refusal {
         };
         Refusal { code, why: why.into() }
     }
-}
-
-/// How the keys of `lines` are used. They are not reached through that crate yet, so whoever checks brings them.
-pub trait Signatures {
-    /// Whether this can be somebody's key.
-    fn is_key(&self, key: &Hash) -> bool;
-    fn is_signed(&self, key: &Hash, message: &[u8], signature: &[u8; 64]) -> bool;
 }
 
 /// Who has to sign.
@@ -203,7 +196,7 @@ impl Checkpoint {
     }
 
     /// The checkpoint after one step, if the ledger would accept it. The witness may come from anybody.
-    pub fn check(&self, step: &Step, witness: &[u8], signatures: &impl Signatures) -> Result<Self, Refusal> {
+    pub fn check(&self, step: &Step, witness: &[u8]) -> Result<Self, Refusal> {
         if witness.len() > WITNESS_BYTES {
             return no(Code::TooLarge, format!("a witness has at most {WITNESS_BYTES} bytes"));
         }
@@ -217,7 +210,7 @@ impl Checkpoint {
         if tree.root() != self.root {
             return no(Code::OtherState, "the witness is of another state");
         }
-        let after = Book::after(self, &tree, step, program, signatures)?;
+        let after = Book::after(self, &tree, step, program)?;
         after.commit(&mut tree)
     }
 
@@ -261,16 +254,10 @@ impl Edits {
 }
 
 impl<'a> Book<'a> {
-    fn after(
-        before: &Checkpoint,
-        tree: &'a Tree,
-        step: &Step,
-        program: &[u8],
-        signatures: &impl Signatures,
-    ) -> Result<Edits, Refusal> {
+    fn after(before: &Checkpoint, tree: &'a Tree, step: &Step, program: &[u8]) -> Result<Edits, Refusal> {
         let mut book = Self { tree, seen: BTreeMap::new(), next: before.clone() };
         match step {
-            Step::Line(line) => book.line(line, program, signatures)?,
+            Step::Line(line) => book.line(line, program)?,
             Step::Settle(id) => book.settle(id)?,
             Step::Expire(key) => book.expire(key)?,
             Step::Assign(id) => book.assign(id)?,
@@ -386,7 +373,7 @@ impl<'a> Book<'a> {
         Ok(part)
     }
 
-    fn line(&mut self, line: &str, program: &[u8], signatures: &impl Signatures) -> Result<(), Refusal> {
+    fn line(&mut self, line: &str, program: &[u8]) -> Result<(), Refusal> {
         if !self.next.is_finished() {
             return no(Code::Unfinished, "claims have to be settled first, or free tokens ended");
         }
@@ -396,8 +383,8 @@ impl<'a> Book<'a> {
         if line.len() > LINE_BYTES {
             return no(Code::NotCovered, format!("a line of more than {LINE_BYTES} bytes"));
         }
-        let (statement, signature) = split(line);
-        self.signed(statement, signature, signatures)?;
+        let (statement, signature) = split_signature(line);
+        self.signed(statement, signature)?;
         let at = self.next.length;
         if at == 0 {
             self.next.first = Sha256::digest(line).into();
@@ -409,7 +396,7 @@ impl<'a> Book<'a> {
     }
 
     /// As `lines` does it: the first statement decides whether there are keys, and each signature is about all above it.
-    fn signed(&mut self, statement: &str, signature: Option<&str>, by: &impl Signatures) -> Result<(), Refusal> {
+    fn signed(&mut self, statement: &str, signature: Option<&str>) -> Result<(), Refusal> {
         let unsigned = |signature: Option<&str>| match signature {
             None => Ok(()),
             Some(_) => no(Code::Signature, "this line has a signature, but needs none"),
@@ -417,7 +404,7 @@ impl<'a> Book<'a> {
         if statement.trim_start().is_empty() || statement.trim_start().starts_with('#') {
             return unsigned(signature);
         }
-        let new = is_key(statement).then(|| parse_key(statement, by)).transpose()?;
+        let new = is_key(statement).then(|| new_key(statement)).transpose()?;
         let (name, key) = match (&self.next.keys, &new) {
             (Keys::Open, Some((name, key))) => {
                 let first = (name.clone(), *key);
@@ -443,9 +430,7 @@ impl<'a> Book<'a> {
             }
         };
         let Some(signature) = signature else { return no(Code::Signature, format!("{name} has to sign this")) };
-        let above = self.next.text.clone().finalize();
-        let message = [b"kimjooyoon/lines 1\n", above.as_slice(), statement.as_bytes()].concat();
-        if !from_hex::<64>(signature).is_some_and(|signature| by.is_signed(&key, &message, &signature)) {
+        if !is_signed(&key, &self.next.text, statement, signature) {
             return no(Code::Signature, format!("{name} didn't sign this here"));
         }
         if let Some((name, key)) = new {
@@ -874,34 +859,13 @@ fn is_right(proof: &str, content: &[u8], program: &[u8]) -> Result<bool, Refusal
     check::accepts(program, content).map_err(|why| Refusal { code: Code::Rule, why })
 }
 
-fn split(line: &str) -> (&str, Option<&str>) {
-    let line = line.trim_end_matches('\r');
-    match line.len().checked_sub(130).and_then(|at| line.split_at_checked(at)) {
-        Some((statement, rest)) if rest.starts_with(" ~") && rest.bytes().skip(2).all(|b| b.is_ascii_hexdigit()) => {
-            (statement, Some(&rest[2..]))
-        }
-        _ => (line, None),
-    }
-}
-
 fn is_key(statement: &str) -> bool {
     statement.split_whitespace().next() == Some("key")
 }
 
-fn parse_key(statement: &str, by: &impl Signatures) -> Result<(Name, Hash), Refusal> {
-    let words: Vec<&str> = statement.split_whitespace().take(5).collect();
-    let ["key", name, key, _] = words[..] else {
-        return no(Code::Signature, "a key is written `key NAME KEY ID`");
-    };
-    let is_name = !name.starts_with('.') && events::name(name, events::NAME).is_ok();
-    match from_hex(key).filter(|key| is_name && by.is_key(key)) {
-        Some(key) => Ok((name.into(), key)),
-        None => no(Code::Signature, format!("the key of {name} isn't one")),
-    }
-}
-
-fn from_hex<const N: usize>(hex: &str) -> Option<[u8; N]> {
-    check::bytes(hex).ok()?.try_into().ok()
+fn new_key(statement: &str) -> Result<(Name, Hash), Refusal> {
+    let (name, key) = key_of(statement).map_err(|why| Refusal { code: Code::Signature, why })?;
+    Ok((name.into(), key))
 }
 
 /// Who keeps the whole state, and shows of it what each step touches.
@@ -914,21 +878,9 @@ pub struct Holder {
     waiting: BTreeSet<(Name, Name)>,
 }
 
-struct Trusted;
-
-impl Signatures for Trusted {
-    fn is_key(&self, _: &Hash) -> bool {
-        true
-    }
-
-    fn is_signed(&self, _: &Hash, _: &[u8], _: &[u8; 64]) -> bool {
-        true
-    }
-}
-
 impl Holder {
     /// From a ledger that was read as a whole, and its text: the start, and the way on after what isn't covered.
-    pub fn of(ledger: &Ledger, text: &str, signatures: &impl Signatures) -> Result<Self, Refusal> {
+    pub fn of(ledger: &Ledger, text: &str) -> Result<Self, Refusal> {
         if !text.is_empty() && !text.ends_with('\n') {
             return no(Code::Malformed, "the last line has no end");
         }
@@ -972,10 +924,10 @@ impl Holder {
         }
         let (mut keys, mut seasons) = (Keys::Open, 0);
         for line in text.lines() {
-            let (statement, _) = split(line);
+            let (statement, _) = split_signature(line);
             seasons += u64::from(statement.split('#').next().is_some_and(|words| words.trim() == "season"));
             if is_key(statement) {
-                let (name, key) = parse_key(statement, signatures)?;
+                let (name, key) = new_key(statement)?;
                 if keys == Keys::Open {
                     keys = Keys::Admin(name.clone());
                 }
@@ -1031,9 +983,9 @@ impl Holder {
     }
 
     /// The witness for a step, which this takes as well. It gives out only what passes the check.
-    pub fn step(&mut self, step: &Step, signatures: &impl Signatures) -> Result<Vec<u8>, Refusal> {
+    pub fn step(&mut self, step: &Step) -> Result<Vec<u8>, Refusal> {
         let (witness, after) = self.show(step)?;
-        let next = self.at.check(step, &witness, signatures)?;
+        let next = self.at.check(step, &witness)?;
         for (key, value) in &after.seen {
             if let (Key::Order(id), Some(Value::Order(order))) = (key, value)
                 && !order.fund.is_empty()
@@ -1048,7 +1000,7 @@ impl Holder {
         }
         after.commit(&mut self.tree)?;
         if let Step::Line(line) = step
-            && let Ok(["check", program]) = events::words_in(&EVENTS, split(line).0, &mut [""; 8]).as_deref()
+            && let Ok(["check", program]) = events::words_in(&EVENTS, split_signature(line).0, &mut [""; 8]).as_deref()
             && let Ok(program) = check::bytes(program)
         {
             self.programs.insert(check::hash(&program), program);
@@ -1059,7 +1011,7 @@ impl Holder {
 
     fn show(&self, step: &Step) -> Result<(Vec<u8>, Edits), Refusal> {
         let program = self.program(step).unwrap_or_default();
-        let after = Book::after(&self.at, &self.tree, step, program, &Trusted)?;
+        let after = Book::after(&self.at, &self.tree, step, program)?;
         let mut paths: Vec<Hash> = after.seen.keys().map(Key::path).collect();
         paths.sort_unstable();
         let mut witness = Vec::new();
@@ -1074,7 +1026,9 @@ impl Holder {
     fn program(&self, step: &Step) -> Option<&[u8]> {
         let Step::Line(line) = step else { return None };
         let mut fields = [""; 8];
-        let ["prove", id, ..] = events::words_in(&EVENTS, split(line).0, &mut fields).ok()?[..] else { return None };
+        let ["prove", id, ..] = events::words_in(&EVENTS, split_signature(line).0, &mut fields).ok()?[..] else {
+            return None;
+        };
         let Ok(Some(Value::Order(order))) = self.tree.get(&Key::Order(id.into())) else { return None };
         self.programs.get(order.claim.proof.strip_prefix("check-")?).map(Vec::as_slice)
     }

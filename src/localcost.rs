@@ -2,7 +2,7 @@ use lines::{Document, Store};
 
 use crate::ledger::Ledger;
 use crate::local::{Checkpoint, Holder, Step};
-use crate::localtests::{Nobody, TEXT_RULES};
+use crate::localtests::TEXT_RULES;
 use crate::tests::{hex, ledger, sha};
 use crate::tree::Key;
 use crate::weigh::{Row, alone, heap, us};
@@ -86,8 +86,8 @@ fn local_cost() {
             whole.settle();
         }
         let mut holder = Holder::default();
-        let (_, [held, ..]) = heap(|| holder = Holder::of(&whole, &text, &Nobody).unwrap());
-        let build = us(|| _ = Holder::of(&whole, &text, &Nobody).unwrap());
+        let (_, [held, ..]) = heap(|| holder = Holder::of(&whole, &text).unwrap());
+        let build = us(|| _ = Holder::of(&whole, &text).unwrap());
         let mut row: Vec<Row> = vec![
             ("read", read, "us"),
             ("holder.build", build, "us"),
@@ -98,11 +98,11 @@ fn local_cost() {
         let mut take = |holder: &mut Holder, name: &'static str, step: &Step| {
             let before: Checkpoint = holder.checkpoint().clone();
             let mut witness = Vec::new();
-            let make = us(|| witness = holder.step(step, &Nobody).unwrap_or_else(|why| panic!("{step:?}: {why:?}")));
+            let make = us(|| witness = holder.step(step).unwrap_or_else(|why| panic!("{step:?}: {why:?}")));
             if name.is_empty() {
                 return;
             }
-            let check = middle((0..101).map(|_| us(|| _ = before.check(step, &witness, &Nobody).unwrap())).collect());
+            let check = middle((0..101).map(|_| us(|| _ = before.check(step, &witness).unwrap())).collect());
             row.push((format!("{name}.bytes").leak(), witness.len() as f64, "B"));
             row.push((format!("{name}.check").leak(), check, "us"));
             largest = largest.max(witness.len());

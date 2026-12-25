@@ -2,7 +2,9 @@
 //! What Lean said is kept, so that these tests need no Lean, and with it which sources and which cases that was about.
 
 use std::io::Write;
+use std::ops::Range;
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 
 use lines::dice::Dice;
 
@@ -12,18 +14,19 @@ use crate::tests::{hex, sha};
 use crate::tree::{Key, Value};
 
 const FOLDER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/spec/lean");
-const PARTS: [&str; 4] = ["Tree", "Ledger", "Claims", "Proofs"];
-const SOURCES: [(&str, &str); 7] = [
+const PARTS: [&str; 5] = ["Tree", "Ledger", "Claims", "Proofs", "Sharp"];
+const SOURCES: [(&str, &str); 8] = [
     ("lean-toolchain", include_str!("../spec/lean/lean-toolchain")),
     ("Tree", include_str!("../spec/lean/Tree.lean")),
     ("Ledger", include_str!("../spec/lean/Ledger.lean")),
     ("Claims", include_str!("../spec/lean/Claims.lean")),
     ("Proofs", include_str!("../spec/lean/Proofs.lean")),
+    ("Sharp", include_str!("../spec/lean/Sharp.lean")),
     ("Axioms", include_str!("../spec/lean/Axioms.lean")),
     ("Run", include_str!("../spec/lean/Run.lean")),
 ];
 const KEPT: &str = include_str!("../spec/lean/kept.txt");
-const ROUNDS: u64 = 200;
+const ROUNDS: Range<u64> = 0..200;
 
 fn row(words: &[&dyn ToString]) -> String {
     let words = words.iter().map(|word| word.to_string());
@@ -77,7 +80,7 @@ fn digest(text: &str) -> u64 {
 
 /// The cases as Lean reads them, and what the ledger and the checker say of each round: which lines they take, and the
 /// state after them. `Pair` has compared the two after every line.
-fn cases(rounds: u64) -> (String, String) {
+fn cases(rounds: Range<u64>) -> (String, String) {
     let contents = ["done", "0", "1", "2", TEXT_RULES].map(str::as_bytes);
     let (programs, others): (Vec<&[u8]>, Vec<&[u8]>) =
         contents.iter().partition(|content| check::valid(content).is_ok());
@@ -93,7 +96,7 @@ fn cases(rounds: u64) -> (String, String) {
         }
     }
     let mut said = String::new();
-    for round in 0..rounds {
+    for round in rounds {
         let (mut dice, mut pair, mut verdicts) = (Dice::for_round(1_000_000 + round), Pair::new(), String::new());
         cases += &format!("round {round}\n");
         for judge in ["u3", "u4", "u2"].iter().take(dice.roll(4) as usize) {
@@ -122,7 +125,7 @@ fn about(cases: &str) -> String {
 fn the_model_in_lean_takes_the_same_lines_to_the_same_states() {
     let (cases, said) = cases(ROUNDS);
     let kept = KEPT.split_at(KEPT.match_indices('\n').nth(1).expect("two lines about what it is").0 + 1);
-    assert!(kept.0 == about(&cases), "the sources or the cases changed: run the test below with DEALS_LEAN_KEEP=1");
+    assert!(kept.0 == about(&cases), "the sources or the cases changed: run lean_says_the_same with DEALS_LEAN_KEEP=1");
     assert!(
         kept.1.lines().eq(said.lines()),
         "{:?}",
@@ -132,13 +135,14 @@ fn the_model_in_lean_takes_the_same_lines_to_the_same_states() {
     let count =
         |verdict: char| said.lines().map(|round| round.split(' ').nth(1).unwrap().matches(verdict).count()).sum();
     let (taken, refused): (usize, usize) = (count('1'), count('0'));
-    println!("{ROUNDS} rounds, {taken} lines taken, {refused} refused");
+    println!("{ROUNDS:?},{taken} lines taken, {refused} refused");
     assert!(taken > 5000 && refused > 5000, "{taken} {refused}");
 }
 
 fn lean(folder: &str, args: &[&str], input: &str) -> String {
     let mut lean = Command::new("lean");
-    lean.current_dir(FOLDER).env("LEAN_PATH", folder).args(args);
+    // In MB, and threads: a proof that needs more has to be split, not to take the memory of the whole computer.
+    lean.current_dir(FOLDER).env("LEAN_PATH", folder).args(["-M", "4096", "-j", "2"]).args(args);
     let mut lean = lean.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("Lean is installed");
     let mut stdin = lean.stdin.take().unwrap();
     std::thread::scope(|scope| {
@@ -150,24 +154,42 @@ fn lean(folder: &str, args: &[&str], input: &str) -> String {
     })
 }
 
-/// Everything from the sources: the proofs, what they rest on, and what the model says of the cases.
-/// DEALS_LEAN_ROUNDS=N takes more cases than are kept, and DEALS_LEAN_KEEP=1 keeps what it said.
-#[test]
-#[ignore = "needs Lean"]
-fn lean_proves_the_claims_and_says_the_same() {
+/// One at a time: two of them side by side could take the memory of the whole computer.
+static LEAN: Mutex<()> = Mutex::new(());
+
+/// Compiles these from the sources, one after the other, with nothing that was there before.
+fn compile(parts: &[&str]) -> &'static str {
     let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/target/lean");
     _ = std::fs::remove_dir_all(folder);
     std::fs::create_dir_all(folder).unwrap();
-    for part in PARTS {
+    for part in parts {
         lean(folder, &["-o", &format!("{folder}/{part}.olean"), &format!("{part}.lean")], "");
     }
-    print!("{}", lean(folder, &["Axioms.lean"], ""));
-    let rounds = std::env::var("DEALS_LEAN_ROUNDS").map_or(ROUNDS, |rounds| rounds.parse().unwrap());
-    let (cases, said) = cases(rounds);
-    let model = lean(folder, &["--run", "Run.lean"], &cases);
+    folder
+}
+
+#[test]
+#[ignore = "needs Lean"]
+fn lean_proves_the_claims() {
+    let _alone = LEAN.lock();
+    print!("{}", lean(compile(&PARTS), &["Axioms.lean"], ""));
+}
+
+/// DEALS_LEAN_ROUNDS=FIRST..END takes other cases than are kept, and DEALS_LEAN_KEEP=1 keeps what it said.
+#[test]
+#[ignore = "needs Lean"]
+fn lean_says_the_same() {
+    let _alone = LEAN.lock();
+    let given = std::env::var("DEALS_LEAN_ROUNDS").ok();
+    let rounds = given.map_or(ROUNDS, |rounds| {
+        let (first, end) = rounds.split_once("..").expect("FIRST..END");
+        first.parse().unwrap()..end.parse().unwrap()
+    });
+    let (cases, said) = cases(rounds.clone());
+    let model = lean(compile(&PARTS[..3]), &["--run", "Run.lean"], &cases);
     let wrong = model.lines().zip(said.lines()).find(|(model, said)| model != said);
-    assert!(wrong.is_none() && model.lines().count() == rounds as usize, "{wrong:?}");
-    println!("{rounds} rounds are the same");
+    assert!(wrong.is_none() && model.lines().count() == rounds.clone().count(), "{wrong:?}");
+    println!("{rounds:?}: all rounds are the same");
     if rounds == ROUNDS {
         let kept = about(&cases) + &model;
         if std::env::var_os("DEALS_LEAN_KEEP").is_some() {

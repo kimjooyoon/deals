@@ -24,9 +24,39 @@ theorem Shows.same {t w : Tree H} (h : Shows c t w) : t.hash c = w.hash c ∧ t.
     obtain ⟨l', r', rfl, h1, h2⟩ := h
     simp [Tree.hash, Tree.sums, hl h1, hr h2]
 
-/-- What has the root of a whole tree shows that tree, or there are two inputs with one hash. -/
+theorem _root_.Deals.Claims.Collision.mono {few many : List (Input H)} (h : Collision c few) (hm : ∀ x ∈ few, x ∈ many) :
+    Collision c many :=
+  let ⟨a, ha, b, hb, h⟩ := h
+  ⟨a, hm a ha, b, hm b hb, h⟩
+
+/-- What the root of a tree is the hash of. -/
+def top (c : Hashing H) : Tree H → Input H
+  | .empty | .cut _ _ => .nothing
+  | .leaf k v => .leaf k v
+  | .node l r => .node (l.hash c) l.sums (r.hash c) r.sums
+
+theorem tops (c : Hashing H) {t : Tree H} (h : t.IsWhole) : t.hash c = c.hash (top c t) := by
+  cases t <;> first | rfl | exact h.elim
+
+theorem top_in (c : Hashing H) (t : Tree H) : top c t ∈ inputs c t := by cases t <;> simp [top, inputs]
+
+theorem collide {a w : Tree H} (hw : w.hash c = c.hash (top c w)) (h : c.hash (top c a) = w.hash c)
+    (hn : top c a ≠ top c w) : Collision c (inputs c a ++ inputs c w) :=
+  ⟨_, List.mem_append_left _ (top_in c a), _, List.mem_append_right _ (top_in c w), hn, h.trans hw⟩
+
+theorem left_in {l r l' r' : Tree H} :
+    ∀ x ∈ inputs c l ++ inputs c l', x ∈ inputs c (.node l r) ++ inputs c (.node l' r') := by
+  intro x hx
+  rcases List.mem_append.1 hx with hx | hx <;> simp [inputs, hx]
+
+theorem right_in {l r l' r' : Tree H} :
+    ∀ x ∈ inputs c r ++ inputs c r', x ∈ inputs c (.node l r) ++ inputs c (.node l' r') := by
+  intro x hx
+  rcases List.mem_append.1 hx with hx | hx <;> simp [inputs, hx]
+
+/-- What has the root of a whole tree shows that tree, or two of the inputs of the two trees have one hash. -/
 theorem opens [DecidableEq H] {t w : Tree H} (hw : w.IsWhole) (hr : t.isRead c) (hh : t.hash c = w.hash c)
-    (hs : t.sums = w.sums) : Shows c t w ∨ Collision c := by
+    (hs : t.sums = w.sums) : Shows c t w ∨ Collision c (inputs c t ++ inputs c w) := by
   induction t generalizing w with
   | cut h s =>
     refine .inl ⟨hh, hs, ?_⟩
@@ -36,15 +66,15 @@ theorem opens [DecidableEq H] {t w : Tree H} (hw : w.IsWhole) (hr : t.isRead c) 
     cases w with
     | empty => exact .inl rfl
     | cut => exact hw.elim
-    | leaf | node => exact .inr ⟨_, _, by simp, hh⟩
+    | leaf | node => exact .inr (collide (tops c hw) hh (by simp [top]))
   | leaf k v =>
     cases w with
     | leaf k' v' =>
       by_cases h : (Input.leaf k v : Input H) = .leaf k' v'
       · cases h; exact .inl rfl
-      · exact .inr ⟨_, _, h, hh⟩
+      · exact .inr (collide (tops c hw) hh h)
     | cut => exact hw.elim
-    | empty | node => exact .inr ⟨_, _, by simp, hh⟩
+    | empty | node => exact .inr (collide (tops c hw) hh (by simp [top]))
   | node l r hl hr' =>
     cases w with
     | node l' r' =>
@@ -54,11 +84,11 @@ theorem opens [DecidableEq H] {t w : Tree H} (hw : w.IsWhole) (hr : t.isRead c) 
         rcases hl hw.1 hr.1 h1 h2 with a | a
         · rcases hr' hw.2 hr.2 h3 h4 with b | b
           · exact .inl ⟨_, _, rfl, a, b⟩
-          · exact .inr b
-        · exact .inr a
-      · exact .inr ⟨_, _, h, hh⟩
+          · exact .inr (b.mono right_in)
+        · exact .inr (a.mono left_in)
+      · exact .inr (collide (tops c hw) hh h)
     | cut => exact hw.elim
-    | empty | leaf => exact .inr ⟨_, _, by simp, hh⟩
+    | empty | leaf => exact .inr (collide (tops c hw) hh (by simp [top]))
 
 theorem Shows.get {t w : Tree H} {k : Key} {d : Nat} {v : Option Value} (h : Shows c t w)
     (ht : t.get c k d = .ok v) : w.get c k d = .ok v := by
@@ -387,7 +417,8 @@ theorem run_whole {α : Type} {p : Program α} {s s' : State H} {a : α} (h : s.
 
 theorem check_sound [DecidableEq H] {s : State H} {p : Program Unit} {witness : Tree H} {end_ : Checkpoint H}
     (h : s.tree.IsWhole) (hs : check c (s.checkpoint c) p witness = .ok end_) :
-    (∃ s', run c p s = .ok ((), s') ∧ s'.tree.IsWhole ∧ s'.checkpoint c = end_) ∨ Collision c := by
+    (∃ s', run c p s = .ok ((), s') ∧ s'.tree.IsWhole ∧ s'.checkpoint c = end_) ∨
+      Collision c (inputs c witness ++ inputs c s.tree) := by
   simp only [check] at hs
   split at hs
   case isFalse => cases hs
@@ -407,10 +438,14 @@ theorem sound : Sound := by
     intro end_ h hs
     obtain ⟨at_, ha, hs⟩ := ok_bind.1 hs
     rcases check_sound h ha with ⟨t, ht, hw, rfl⟩ | hc
-    · refine (ih t end_ hw hs).imp_left fun ⟨s', hr, h'⟩ => ⟨s', ?_, h'⟩
-      simp only [List.map, replay, ht]
-      exact hr
-    · exact .inr hc
+    · rcases ih t end_ hw hs with ⟨s', hr, h'⟩ | hc
+      · refine .inl ⟨s', ?_, h'⟩
+        simp only [List.map, replay, ht]
+        exact hr
+      · refine .inr (hc.mono fun x hx => ?_)
+        simp [hashed, ht, hx]
+    · refine .inr (hc.mono fun x hx => ?_)
+      rcases List.mem_append.1 hx with hx | hx <;> simp [hashed, hx]
 
 theorem shows_whole {t w : Tree H} (ht : t.IsWhole) (h : Shows c t w) : t = w := by
   induction t generalizing w with
@@ -697,25 +732,26 @@ theorem show_covers {t : Tree H} {ks : List Key} {k : Key} {d : Nat} (h : t.IsWh
       exact ⟨hl h.1 hm, show_no_cut h.2⟩
 
 theorem cut_read [DecidableEq H] {t : Tree H} (h : t.IsWhole) (hn : t ≠ .empty) :
-    (Tree.cut (t.hash c) t.sums).isRead c ∨ Collision c := by
+    (Tree.cut (t.hash c) t.sums).isRead c ∨ Collision c (inputs c t ++ [.nothing]) := by
   by_cases he : t.hash c = c.hash .nothing
   · cases t with
     | empty => exact absurd rfl hn
     | cut => exact h.elim
-    | leaf | node => exact .inr ⟨_, _, by simp, he⟩
+    | leaf | node => exact .inr ⟨_, List.mem_append_left _ (top_in c _), .nothing, by simp, by simp [top], he⟩
   · exact .inl (by simp [Tree.isRead, he])
 
 theorem show_read [DecidableEq H] {t : Tree H} {ks : List Key} {d : Nat} (h : t.IsWhole) :
-    (t.show_ c ks d).isRead c ∨ Collision c := by
+    (t.show_ c ks d).isRead c ∨ Collision c (inputs c t ++ inputs c (t.show_ c ks d)) := by
   induction t generalizing ks d with
   | empty | leaf => exact .inl rfl
   | cut => exact h.elim
   | node l r hl hr =>
     simp only [Tree.show_, Tree.isRead, Bool.and_eq_true]
-    have side : ∀ (t x : Tree H) (a b : List Key), t.IsWhole → (x.isRead c ∨ Collision c) →
-        (Tree.isRead c (if a = [] ∧ b = [] then
-          (match t with | .empty => .empty | t => .cut (t.hash c) t.sums) else x) ∨ Collision c) := by
+    have side : ∀ (t x : Tree H) (a b : List Key), t.IsWhole → (x.isRead c ∨ Collision c (inputs c t ++ inputs c x)) →
+        let shown := if a = [] ∧ b = [] then (match t with | .empty => .empty | t => .cut (t.hash c) t.sums) else x
+        (Tree.isRead c shown ∨ Collision c (inputs c t ++ inputs c shown)) := by
       intro t x a b ht hx
+      dsimp only
       split
       · cases t with
         | empty => exact .inl rfl
@@ -725,8 +761,8 @@ theorem show_read [DecidableEq H] {t : Tree H} {ks : List Key} {d : Nat} (h : t.
     rcases side l _ _ _ h.1 (hl h.1) with a | a
     · rcases side r _ _ _ h.2 (hr h.2) with b | b
       · exact .inl ⟨a, b⟩
-      · exact .inr b
-    · exact .inr a
+      · exact .inr (b.mono right_in)
+    · exact .inr (a.mono left_in)
 
 theorem complete : Complete := by
   intro H _ c s s' p h hs
@@ -736,7 +772,7 @@ theorem complete : Complete := by
   obtain ⟨_, hx, h'⟩ := run_shows ho ht
   rw [hs] at hx
   cases hx
-  simp only [check, State.checkpoint, hr, ho.2.2.same, true_and, ite_true, ht]
+  simp only [check, witness, State.checkpoint, hr, ho.2.2.same, true_and, ite_true, ht]
   simp [bind, Except.bind, pure, Except.pure, h'.1, h'.2.1, h'.2.2.same]
 
 /-! ## No token is made or lost -/
@@ -947,6 +983,13 @@ theorem conserved : Conserved := by
     exact ih t (run_balances h ht) hs
 
 /-! ## Where the leaves are -/
+
+/-- Every leaf is where the path of its key leads. -/
+def Placed (c : Hashing H) : Tree H → Nat → Prop
+  | .node l r, d =>
+    (∀ e ∈ l.leaves, bit (c.path e.1) d = false) ∧ (∀ e ∈ r.leaves, bit (c.path e.1) d = true) ∧
+      Placed c l (d + 1) ∧ Placed c r (d + 1)
+  | _, _ => True
 
 theorem split_leaves {k k' : Key} {v v' : Value} {n d : Nat} {t : Tree H} (h : Tree.split c k v k' v' n d = .ok t) :
     (∀ e ∈ t.leaves, e.1 = k ∨ e.1 = k') ∧ Placed c t d := by

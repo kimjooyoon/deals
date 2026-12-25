@@ -5,23 +5,10 @@ use lines::{Document, Name, Store};
 
 use crate::Claim;
 use crate::ledger::{EVENTS, Ledger, Phase, Purse};
-use crate::local::{Checkpoint, Code, Holder, LINE_BYTES, Refusal, Signatures, Step, WITNESS_BYTES};
+use crate::local::{Checkpoint, Code, Holder, LINE_BYTES, Refusal, Step, WITNESS_BYTES};
 use crate::rules::{JUDGE_WINDOW, WINDOW};
 use crate::tests::{hex, ledger, sha};
 use crate::tree::{Hash, Key, MOST, Person, Reader, Tree, Value, write_number};
-
-/// For ledgers without keys.
-pub struct Nobody;
-
-impl Signatures for Nobody {
-    fn is_key(&self, _: &Hash) -> bool {
-        false
-    }
-
-    fn is_signed(&self, _: &Hash, _: &[u8], _: &[u8; 64]) -> bool {
-        false
-    }
-}
 
 /// A ledger that is read as a whole, and beside it one of which each step is checked by itself.
 pub struct Pair {
@@ -45,7 +32,7 @@ impl Pair {
 
     fn step(&mut self, step: Step) -> Result<(), Refusal> {
         let before = self.holder.checkpoint().clone();
-        let witness = self.holder.step(&step, &Nobody)?;
+        let witness = self.holder.step(&step)?;
         assert!(witness.len() <= WITNESS_BYTES / 4, "{step:?}: {}", witness.len());
         self.shown.push((before, step, witness));
         Ok(())
@@ -72,7 +59,7 @@ impl Pair {
     }
 
     fn agree(&self) {
-        let whole = Holder::of(&self.whole, &self.text, &Nobody).unwrap();
+        let whole = Holder::of(&self.whole, &self.text).unwrap();
         assert_eq!(self.holder.checkpoint(), whole.checkpoint(), "{}", self.text);
     }
 }
@@ -255,7 +242,7 @@ type Shown = (Checkpoint, Step, Vec<u8>);
 
 fn read(part: &[Shown], start: &Checkpoint) -> Result<Checkpoint, Refusal> {
     let start = Checkpoint::read(&start.bytes())?;
-    part.iter().try_fold(start, |at, (_, step, witness)| at.check(step, witness, &Nobody))
+    part.iter().try_fold(start, |at, (_, step, witness)| at.check(step, witness))
 }
 
 const SETTLED: usize = 2 * EVENTS.len();
@@ -294,7 +281,7 @@ fn hostile_round(round: u64, dice: &mut Dice) -> [u64; 6] {
     let mut counts = [0; 6];
     let mut attack = |kind: usize, at: &Checkpoint, step: &Step, witness: &[u8], right: &Checkpoint| {
         // Whatever the witness, there is one next state or none.
-        match at.check(step, witness, &Nobody) {
+        match at.check(step, witness) {
             Ok(next) => assert!(next == *right, "{kind} {step:?}"),
             Err(refusal) => {
                 assert_ne!(refusal.code, Code::Unbalanced);
@@ -376,32 +363,26 @@ fn a_reader_of_bytes_from_anybody_only_ever_refuses() {
         if let Ok(at) = Checkpoint::read(&any) {
             read += 1;
             for (_, step, witness) in &pair.shown {
-                _ = at.check(step, witness, &Nobody);
+                _ = at.check(step, witness);
             }
         } else {
             let tree = Tree::read(&mut Reader(any.get(1..).unwrap_or_default()), 0);
             let root = tree.as_ref().map_or(Tree::Empty.root(), Tree::root);
             let mut at = pair.shown[3].0.clone();
             at.root = root;
-            _ = at.check(&pair.shown[3].1, &any, &Nobody);
+            _ = at.check(&pair.shown[3].1, &any);
         }
     }
     assert!(read > 1000, "{read}");
     let deep = [&[0][..], &[2; 5000]].concat();
-    assert_eq!(
-        Checkpoint::default().check(&Step::Line("day".into()), &deep, &Nobody).unwrap_err().code,
-        Code::Malformed
-    );
+    assert_eq!(Checkpoint::default().check(&Step::Line("day".into()), &deep).unwrap_err().code, Code::Malformed);
     let long = vec![0; WITNESS_BYTES + 1];
-    assert_eq!(
-        Checkpoint::default().check(&Step::Line("day".into()), &long, &Nobody).unwrap_err().code,
-        Code::TooLarge
-    );
+    assert_eq!(Checkpoint::default().check(&Step::Line("day".into()), &long).unwrap_err().code, Code::TooLarge);
 }
 
 fn refusal(holder: &mut Holder, step: Step) -> Code {
     let before = holder.checkpoint().clone();
-    let code = holder.step(&step, &Nobody).unwrap_err().code;
+    let code = holder.step(&step).unwrap_err().code;
     assert!(before == *holder.checkpoint());
     code
 }
@@ -415,20 +396,20 @@ fn a_day_is_over_when_each_claim_that_ends_on_it_is_settled() {
     let line = |line: &str| Step::Line(line.into());
     let settle = |id: &str| Step::Settle(id.into());
     assert_eq!(refusal(holder, settle("c0")), Code::Rule);
-    holder.step(&line("day"), &Nobody).unwrap();
+    holder.step(&line("day")).unwrap();
     for early in ["day", "deposit u0 5", "", "# a remark"] {
         assert_eq!(refusal(holder, line(early)), Code::Unfinished);
     }
-    holder.step(&settle("c1"), &Nobody).unwrap();
+    holder.step(&settle("c1")).unwrap();
     for wrong in [line("day"), settle("c1"), settle("c2"), Step::Expire(Key::Person("u1".into()))] {
         assert!([Code::Rule, Code::Unfinished].contains(&refusal(holder, wrong)));
     }
-    holder.step(&settle("c0"), &Nobody).unwrap();
+    holder.step(&settle("c0")).unwrap();
     assert!(holder.pending().is_none() && holder.checkpoint().is_finished());
-    holder.step(&line("season"), &Nobody).unwrap();
+    holder.step(&line("season")).unwrap();
     assert_eq!(refusal(holder, line("day")), Code::Unfinished);
     assert_eq!(refusal(holder, Step::Expire(Key::Person("u0".into()))), Code::Rule);
-    holder.step(&Step::Expire(Key::Person("u1".into())), &Nobody).unwrap();
+    holder.step(&Step::Expire(Key::Person("u1".into()))).unwrap();
     assert!(holder.checkpoint().is_finished());
     assert_eq!(holder.checkpoint().expired.free, 30);
 }
@@ -442,7 +423,7 @@ fn what_is_not_covered_is_never_waved_through() {
     assert_eq!(refusal(&mut pair.holder, Step::Line(long.clone())), Code::NotCovered);
     pair.whole.add(pair.text.len() as u64, &long).unwrap();
     pair.text += &format!("{long}\n");
-    pair.holder = Holder::of(&pair.whole, &pair.text, &Nobody).unwrap();
+    pair.holder = Holder::of(&pair.whole, &pair.text).unwrap();
     assert!(pair.add("prove c0 u1 31") && pair.add("reuse c1 u1 c0"));
     assert_eq!(pair.whole.claims()["c1"].phase, Phase::Paid);
 }
@@ -462,18 +443,18 @@ fn a_fund_is_reserved_when_each_order_that_waits_in_it_is_assigned() {
     assert!(!pair.add("reserve f u0 r") && !pair.add("reserve f u1 r"), "both pay");
     let line = |line: &str| Step::Line(line.into());
     let holder = &mut pair.holder;
-    holder.step(&line("reserve f u2 r"), &Nobody).unwrap();
+    holder.step(&line("reserve f u2 r")).unwrap();
     assert_eq!(refusal(holder, line("day")), Code::Unfinished);
     assert_eq!(refusal(holder, Step::Assign("c2".into())), Code::Rule, "it waits in g");
-    holder.step(&Step::Assign("c3".into()), &Nobody).unwrap();
+    holder.step(&Step::Assign("c3".into())).unwrap();
     assert_eq!(refusal(holder, Step::Assign("c3".into())), Code::Rule);
     assert_eq!(refusal(holder, line("prove c3 u2 31")), Code::Unfinished);
-    holder.step(&Step::Assign("c0".into()), &Nobody).unwrap();
+    holder.step(&Step::Assign("c0".into())).unwrap();
     assert!(holder.pending().is_none());
     assert_eq!(refusal(holder, Step::Assign("c2".into())), Code::Rule);
-    holder.step(&line("prove c3 u2 31"), &Nobody).unwrap();
+    holder.step(&line("prove c3 u2 31")).unwrap();
     assert_eq!(refusal(holder, line("reserve g u2 r")), Code::Rule, "one request is for one fund");
-    holder.step(&line("reserve g u2 s"), &Nobody).unwrap();
+    holder.step(&line("reserve g u2 s")).unwrap();
 }
 
 #[test]
@@ -488,7 +469,7 @@ fn a_program_comes_with_the_witness_and_is_the_one_that_was_agreed_on() {
     let code = |content: &[u8], program: &str| {
         let witness = [&[program.len() as u8], program.as_bytes(), tree].concat();
         let step = Step::Line(format!("prove c0 u1 {}", hex(content)));
-        at.check(&step, &witness, &Nobody).map(|_| ()).map_err(|refusal| refusal.code)
+        at.check(&step, &witness).map(|_| ()).map_err(|refusal| refusal.code)
     };
     assert_eq!(code(b"1", TEXT_RULES), Ok(()));
     assert_eq!(code(b"2", TEXT_RULES), Err(Code::Rule));
@@ -533,7 +514,7 @@ fn a_witness_is_of_one_state_and_has_each_leaf_once() {
     let ([left, right], [new_left, new_right]) = (branches(&one), branches(&two));
     let step = Step::Line("pay u0 u1 100".into());
     let code = |at: &Checkpoint, tree: &[&[u8]]| {
-        at.check(&step, &[&[0][..], &tree.concat()].concat(), &Nobody).map(|_| ()).map_err(|refusal| refusal.code)
+        at.check(&step, &[&[0][..], &tree.concat()].concat()).map(|_| ()).map_err(|refusal| refusal.code)
     };
     assert_eq!(code(&old, &[&[2], left, right]), Ok(()));
     assert_eq!(code(&new, &[&[2], new_left, new_right]), Ok(()));
@@ -569,9 +550,9 @@ fn a_step_counts_only_at_its_place_and_in_its_season() {
     let from = pair.shown.len();
     ["pay u0 u1 30", "pay u1 u0 40", "season", "grant u0 50", "season"].iter().for_each(|line| assert!(pair.add(line)));
     let shown = &pair.shown[from..];
-    let code = |at: &Checkpoint, (_, step, witness): &Shown| at.check(step, witness, &Nobody).unwrap_err().code;
+    let code = |at: &Checkpoint, (_, step, witness): &Shown| at.check(step, witness).unwrap_err().code;
     assert_eq!(code(&start, &shown[1]), Code::OtherState, "the second before the first");
-    let after = start.check(&shown[0].1, &shown[0].2, &Nobody).unwrap();
+    let after = start.check(&shown[0].1, &shown[0].2).unwrap();
     assert_eq!(code(&after, &shown[0]), Code::OtherState, "one twice");
     let expiries: Vec<&Shown> = shown.iter().filter(|step| matches!(step.1, Step::Expire(_))).collect();
     assert_eq!(expiries.len(), 3);
@@ -580,7 +561,7 @@ fn a_step_counts_only_at_its_place_and_in_its_season() {
     // Also with the right witness nothing ends while no season does, and nothing else happens while one does.
     assert_eq!(refusal(&mut Pair::of(&["grant u0 50"]).holder, Step::Expire(Key::Person("u0".into()))), Code::Rule);
     let mut holder = Pair::of(&["grant u0 50"]).holder;
-    holder.step(&Step::Line("season".into()), &Nobody).unwrap();
+    holder.step(&Step::Line("season".into())).unwrap();
     assert_eq!(refusal(&mut holder, Step::Line("grant u0 1".into())), Code::Unfinished);
     assert_eq!(refusal(&mut holder, Step::Expire(Key::Person("u1".into()))), Code::Rule);
     // Two ledgers with the same people and amounts are still two.
@@ -620,7 +601,7 @@ fn nothing_overflows_and_what_is_too_much_is_refused() {
     // More than fits is refused, and not less by one.
     let most = [("u0", MOST - 5)];
     let code = |line: &str| {
-        let after = holding(&most).check(&Step::Line(line.into()), &whole(&most).1, &Nobody);
+        let after = holding(&most).check(&Step::Line(line.into()), &whole(&most).1);
         after.map(|at| at.root.sums.held.earned).map_err(|refusal| refusal.code)
     };
     assert_eq!(code("deposit u0 5"), Ok(MOST));
@@ -630,7 +611,7 @@ fn nothing_overflows_and_what_is_too_much_is_refused() {
     // From a commitment in which something is missing already, nobody goes on.
     let mut wrong = holding(&[("u0", 900)]);
     wrong.issued.earned += 1;
-    let after = wrong.check(&Step::Line("pay u0 u1 100".into()), &whole(&[("u0", 900)]).1, &Nobody);
+    let after = wrong.check(&Step::Line("pay u0 u1 100".into()), &whole(&[("u0", 900)]).1);
     assert_eq!(after.unwrap_err().code, Code::Unbalanced);
 }
 
@@ -701,41 +682,92 @@ fn an_empty_branch_cannot_be_passed_off_as_one_that_is_not_shown() {
     assert!(Tree::read(&mut Reader(&hidden), 0).is_err());
 }
 
-/// Asks `lines` itself whether a signature is right, by a file that has the lines above and this one.
-struct Asked {
-    folder: std::path::PathBuf,
-    text: String,
-}
-
-impl Asked {
-    fn read(&self, text: String) -> Result<(), String> {
-        let file = self.folder.join("asked.deals");
-        std::fs::write(&file, text).unwrap();
-        Store::<Ledger>::with_keys(file.to_str().unwrap(), "nowhere".into()).read().map(|_| ())
-    }
-}
-
-impl Signatures for Asked {
-    fn is_key(&self, key: &Hash) -> bool {
-        !self.read(format!("key x {} 00\n", lines::to_hex(key))).unwrap_err().contains("isn't one")
-    }
-
-    fn is_signed(&self, key: &Hash, message: &[u8], signature: &[u8; 64]) -> bool {
-        use sha2::{Digest, Sha256};
-        let message = message.strip_prefix(b"kimjooyoon/lines 1\n").unwrap();
-        let (above, statement) = message.split_at(32);
-        let ends = std::iter::once(0).chain(self.text.match_indices('\n').map(|(at, _)| at + 1));
-        let mut ends = ends.filter(|end| Sha256::digest(&self.text[..*end]).as_slice() == above);
-        let Some(end) = ends.next() else { return false };
-        let line = format!("{} ~{}\n", std::str::from_utf8(statement).unwrap(), lines::to_hex(signature));
-        let text = format!("{}{line}", &self.text[..end]);
-        text.contains(&lines::to_hex(key)) && self.read(text).is_ok()
-    }
-}
-
 #[test]
 fn a_signed_line_is_checked_as_in_the_whole_ledger() {
     let folder = std::env::temp_dir().join(format!("deals-local-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("a.deals");
+    let mut store = Store::<Ledger>::with_keys(file.to_str().unwrap(), folder.join("keys"));
+    store.key("bank").unwrap();
+    let add_key = |store: &mut Store<Ledger>, who: &str| {
+        let (statement, _) = store.key(who).unwrap();
+        store.add(&statement).unwrap();
+    };
+    ["ann", "bob"].iter().for_each(|who| add_key(&mut store, who));
+    store.add("deposit ann 500\ndeposit bob 500\n# a remark\ncheck 6861732031\noffer c ann 20\nclaim c bob").unwrap();
+    // Somebody who comes later, and somebody who gets another key.
+    store.add("deposit cat 100").unwrap();
+    add_key(&mut store, "cat");
+    store.add("pay cat ann 5\npay ann bob 5").unwrap();
+    std::fs::remove_file(folder.join("keys/ann")).unwrap();
+    add_key(&mut store, "ann");
+    store.add("pay ann bob 5").unwrap();
+    store.add(&"day\n".repeat(WINDOW as usize)).unwrap();
+    store.add("pay bob ann 5\npay bob ann 5").unwrap();
+    let revision = store.read_versioned().unwrap().1;
+    let text = std::fs::read_to_string(&file).unwrap();
+    // What `lines` says of a file with this text.
+    let is_read = |text: &str| {
+        let file = folder.join("other.deals");
+        std::fs::write(&file, text).unwrap();
+        Store::<Ledger>::with_keys(file.to_str().unwrap(), "nowhere".into()).read().is_ok()
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let (mut holder, mut at) = (Holder::default(), Checkpoint::default());
+    let (mut taken, mut refused) = (0, 0);
+    for (i, line) in lines.iter().enumerate() {
+        let above = text_at(&text, i);
+        let (statement, signature) = lines::split_signature(line);
+        let mut tries = vec![line.to_string(), statement.into(), format!("{statement} ~{}", "0".repeat(128))];
+        tries.push(line.to_uppercase());
+        tries.push(format!("{line}\r"));
+        if let Some(signature) = signature {
+            for at in [0, 63, 64, 127] {
+                let other = if &signature[at..=at] == "0" { "1" } else { "0" };
+                tries.push(format!("{statement} ~{}{other}{}", &signature[..at], &signature[at + 1..]));
+            }
+            tries.push(format!("{} ~{signature}", statement.replacen(['5', '2', 'a'], "3", 1)));
+            tries.push(format!("{} ~{signature}", statement.replacen("bob", "ann", 1)));
+            tries.push(format!("{statement}  ~{signature}"));
+        }
+        for before in &lines[..i] {
+            // A line that was there already, and its signature under this one.
+            tries.push(before.to_string());
+            if let Some(signature) = lines::split_signature(before).1 {
+                tries.push(format!("{statement} ~{signature}"));
+            }
+        }
+        for (nth, tried) in tries.iter().enumerate() {
+            let mut other = Holder::of(store_at(&text, i), &above).unwrap();
+            assert!(*other.checkpoint() == at);
+            let said = other.step(&Step::Line(tried.clone())).map_err(|refusal| refusal.code);
+            assert_eq!(said.is_ok(), is_read(&format!("{above}{tried}\n")), "{tried} {said:?}");
+            assert!(nth > 0 || said.is_ok());
+            match said {
+                Ok(_) => taken += 1,
+                Err(code) => {
+                    assert_eq!(code, Code::Signature, "{tried}");
+                    refused += 1;
+                }
+            }
+        }
+        let witness = holder.step(&Step::Line(line.to_string())).unwrap();
+        at = at.check(&Step::Line(line.to_string()), &witness).unwrap();
+        while let Some(step) = holder.pending() {
+            let witness = holder.step(&step).unwrap();
+            at = at.check(&step, &witness).unwrap();
+        }
+    }
+    println!("{taken} taken, {refused} not signed here");
+    assert!(taken > lines.len() && refused > 300, "{taken} {refused}");
+    assert_eq!(at.revision(), revision);
+    assert!(at == *Holder::of(store.read().unwrap(), &text).unwrap().checkpoint());
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn the_key_that_counts_is_the_one_in_the_state() {
+    let folder = std::env::temp_dir().join(format!("deals-keys-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
     let file = folder.join("a.deals");
     let mut store = Store::<Ledger>::with_keys(file.to_str().unwrap(), folder.join("keys"));
@@ -744,49 +776,31 @@ fn a_signed_line_is_checked_as_in_the_whole_ledger() {
         let (statement, _) = store.key(who).unwrap();
         store.add(&statement).unwrap();
     }
-    store.add("deposit ann 500\ndeposit bob 500\n# a remark\ncheck 6861732031\noffer c ann 20\nclaim c bob").unwrap();
-    store.add(&"day\n".repeat(WINDOW as usize)).unwrap();
-    store.add("pay bob ann 5\npay bob ann 5").unwrap();
-    let revision = store.read_versioned().unwrap().1;
+    store.add("deposit ann 500\ndeposit bob 500\npay ann bob 5").unwrap();
     let text = std::fs::read_to_string(&file).unwrap();
-    let by = Asked { folder: folder.clone(), text: text.clone() };
-    let mut holder = Holder::default();
-    let lines: Vec<&str> = text.lines().collect();
-    let (mut at, mut copied) = (Checkpoint::default(), 0);
-    for (i, line) in lines.iter().enumerate() {
-        // Moved, repeated, copied, or with a part gone.
-        let refused = |step: String| {
-            let code = {
-                let mut other = Holder::of(store_at(&text, i), &text_at(&text, i), &by).unwrap();
-                assert!(*other.checkpoint() == at);
-                other.step(&Step::Line(step), &by).unwrap_err().code
-            };
-            // Copied, some would break a rule as well, and the holder says that first.
-            assert!(code == Code::Signature || code == Code::Rule, "{line} {code:?}");
-            code == Code::Signature
-        };
-        if line.contains(" ~") {
-            assert!(refused(line[..line.len() - 130].into()));
-            assert!(refused(format!("{}{}", &line[..line.len() - 1], if line.ends_with('0') { '1' } else { '0' })));
-            refused(line.replacen(['5', '2', 'a'], "3", 1));
-            if i > 0 {
-                let last = lines[..i].iter().rfind(|line| line.contains(" ~")).unwrap();
-                copied += usize::from(refused(last.to_string()));
-                refused(lines[0].into());
-            }
-        } else {
-            refused(format!("{line} ~{}", "0".repeat(128)));
-        }
-        let witness = holder.step(&Step::Line(line.to_string()), &by).unwrap();
-        at = at.check(&Step::Line(line.to_string()), &witness, &by).unwrap();
-        while let Some(step) = holder.pending() {
-            let witness = holder.step(&step, &by).unwrap();
-            at = at.check(&step, &witness, &by).unwrap();
-        }
-    }
-    assert!(copied > 10, "{copied}");
-    assert_eq!(at.revision(), revision);
-    assert!(at == *Holder::of(store.read().unwrap(), &text, &by).unwrap().checkpoint());
+    let last = text.lines().count() - 1;
+    let holder = Holder::of(store_at(&text, last), &text_at(&text, last)).unwrap();
+    let step = Step::Line(text.lines().last().unwrap().into());
+    let person = |tree: &Tree, who: &str| match tree.get(&Key::Person(who.into())) {
+        Ok(Some(Value::Person(person))) => person.clone(),
+        other => panic!("{other:?}"),
+    };
+    let keys = ["ann", "bob"].map(|who| person(&holder.tree, who).key);
+    let code = |key: Option<Hash>| {
+        let Holder { mut tree, .. } = Holder::of(store_at(&text, last), &text_at(&text, last)).unwrap();
+        let mut at = holder.checkpoint().clone();
+        tree.set(Key::Person("ann".into()), Some(Value::Person(Person { key, ..person(&tree, "ann") }))).unwrap();
+        at.root = tree.root();
+        let mut paths = ["ann", "bob"].map(|who| Key::Person(who.into()).path());
+        paths.sort_unstable();
+        let mut witness = vec![0];
+        tree.show(&paths, false, 0, &mut witness);
+        at.check(&step, &witness).map(|_| ()).map_err(|refusal| refusal.code)
+    };
+    assert_eq!(code(keys[0]), Ok(()));
+    // The same line at the same place, and all else as it was.
+    assert_eq!(code(keys[1]), Err(Code::Signature));
+    assert_eq!(code(None), Err(Code::Signature));
     std::fs::remove_dir_all(folder).unwrap();
 }
 

@@ -38,7 +38,7 @@ pub use ledger::{
     Ledger, PaidSources, Phase, PhaseDelta, PhaseIdDelta, PhaseIds, PhaseMarker, Place, Purse, bond, fee, is_proof,
     least,
 };
-pub use local::{Checkpoint, Code, Holder, LINE_BYTES, Refusal, Signatures, Step, WITNESS_BYTES};
+pub use local::{Checkpoint, Code, Holder, LINE_BYTES, Refusal, Step, WITNESS_BYTES};
 pub use pool::DemandGroup;
 pub use rule::{RULES, Work};
 pub use tree::{Hash, Key, Root, Sums};

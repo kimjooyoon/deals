@@ -130,6 +130,7 @@ inductive Input (H : Type)
   | nothing
   | leaf (key : Key) (value : Value)
   | node (left : H) (leftSums : Sums) (right : H) (rightSums : Sums)
+deriving DecidableEq
 
 /-- Any hash, and any path of 256 bits for a key. -/
 structure Hashing (H : Type) where
@@ -401,9 +402,10 @@ def check [DecidableEq H] (at_ : Checkpoint H) (p : Program Unit) (witness : Tre
   else .error .other
 
 /-- Many steps, each with its witness, by somebody who has nothing but the first checkpoint. -/
-def checkAll [DecidableEq H] : Checkpoint H → List (Program Unit × Tree H) → Except Fault (Checkpoint H)
+def checkAll (checker : Checkpoint H → Program Unit → Tree H → Except Fault (Checkpoint H)) :
+    Checkpoint H → List (Program Unit × Tree H) → Except Fault (Checkpoint H)
   | at_, [] => .ok at_
-  | at_, (p, witness) :: rest => do checkAll (← check c at_ p witness) rest
+  | at_, (p, witness) :: rest => do checkAll checker (← checker at_ p witness) rest
 
 /-- The same steps by who reads the whole ledger. -/
 def replay : State H → List (Program Unit) → Except Fault (State H)
