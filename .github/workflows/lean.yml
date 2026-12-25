@@ -60,8 +60,9 @@ jobs:
           tar --zstd -xf "$file" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/$LEAN/bin" >> "$GITHUB_PATH"
       - name: Prove the claims, and check what they rest on
-        uses: kimjooyoon/formal@69ccc615a2d6270a832ba957a88fe28198384163
+        uses: kimjooyoon/formal@501fc2b5580021f95a412cfaa56f6392fd05d1d1
         with:
+          sha256: d52905f5de033990ceabaf813063b927dc9100224d52277a0420eedaa57c2d4d
           run: |
             cargo test --locked --release --lib lean_proves -- --ignored --nocapture
 
@@ -78,7 +79,9 @@ jobs:
       - *kept-lean
       - *lean
       - name: Compare the model, the checker and the ledger
-        uses: kimjooyoon/formal@69ccc615a2d6270a832ba957a88fe28198384163
+        uses: kimjooyoon/formal@501fc2b5580021f95a412cfaa56f6392fd05d1d1
+        with:
+          sha256: d52905f5de033990ceabaf813063b927dc9100224d52277a0420eedaa57c2d4d
         env:
           DEALS_LEAN_ROUNDS: ${{ matrix.rounds }}
         with:
@@ -97,7 +100,9 @@ jobs:
     steps:
       - *checkout
       - name: Break the checker and see that the tests notice
-        uses: kimjooyoon/formal@69ccc615a2d6270a832ba957a88fe28198384163
+        uses: kimjooyoon/formal@501fc2b5580021f95a412cfaa56f6392fd05d1d1
+        with:
+          sha256: d52905f5de033990ceabaf813063b927dc9100224d52277a0420eedaa57c2d4d
         env:
           NTH: ${{ matrix.part }}
         with:
@@ -114,7 +119,9 @@ jobs:
     steps:
       - *checkout
       - name: Measure each kind of step
-        uses: kimjooyoon/formal@69ccc615a2d6270a832ba957a88fe28198384163
+        uses: kimjooyoon/formal@501fc2b5580021f95a412cfaa56f6392fd05d1d1
+        with:
+          sha256: d52905f5de033990ceabaf813063b927dc9100224d52277a0420eedaa57c2d4d
         env:
           DEALS_LOCAL_ORDERS: ${{ inputs.orders || '1000 10000 100000' }}
         with:
