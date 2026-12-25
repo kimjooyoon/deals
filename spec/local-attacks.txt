@@ -79,7 +79,8 @@ attack src/tree.rs: sum up after each leaf that a step writes
 
 attack src/tree.rs: take leaves out before others are put in
 - None => gone.push(key),
-+ None => self.remove(&key.path(ledger), &key, 0)?,
++ None if !gone.contains(&key) => self.remove(&key.path(ledger), &key, 0)?,
++                 None => gone.push(key),
 
 attack src/tree.rs: forget what is set aside as a stake
 - [&c.reward, &c.bond, &c.stake].map(part)
