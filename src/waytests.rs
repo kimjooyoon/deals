@@ -6,11 +6,11 @@ use lines::dice::{Dice, rounds};
 use sha2::{Digest, Sha256};
 
 use crate::ledger::{Phase, Purse};
-use crate::local::{Checkpoint, Holder, Step, WAYS, WITNESS_BYTES};
+use crate::local::{Checkpoint, Code, Holder, Step, WAYS, WITNESS_BYTES};
 use crate::localtests::{Names, Pair, TEXT_RULES, lie, line};
 use crate::rules::{JUDGE_WINDOW, PROOF_BYTES, WINDOW};
 use crate::tests::{hex, ledger, sha};
-use crate::tree::{DEPTH, Hash, Key, NUMBER_BYTES, Sums, WAY_BYTES};
+use crate::tree::{DEPTH, Hash, Key, NUMBER_BYTES, Sums, Tree, WAY_BYTES};
 use crate::weigh::us;
 
 /// Every kind of step at its largest: with the longest names, and where it can be, with a leaf that is taken out.
@@ -315,6 +315,41 @@ fn rare_sequences_are_checked_as_they_are_replayed() {
     }
     println!("taken, refused: {counts:?}");
     assert!(counts[0] > 80 && counts[1] > 20, "{counts:?}");
+}
+
+/// Branches with nothing in them take a byte each and would take a hash each, as many as there is room for.
+#[test]
+fn bytes_that_only_ask_for_work_are_refused_after_a_bounded_amount_of_it() {
+    fn nothing(depth: usize) -> Vec<u8> {
+        if depth == 0 { vec![0] } else { [vec![2], nothing(depth - 1), nothing(depth - 1)].concat() }
+    }
+    let bytes = [vec![0], nothing(16)].concat();
+    assert!(bytes.len() <= WITNESS_BYTES && bytes.len() * 2 > WITNESS_BYTES);
+    let mut said = None;
+    let time = us(|| said = Checkpoint::default().check(&Step::Line("day".into()), &bytes).err());
+    println!("{} bytes refused after {time:.0} us", bytes.len());
+    assert_eq!(said.unwrap().code, Code::Malformed);
+}
+
+/// The totals at the root don't tell where something is, or that of two days somebody changed the later one.
+#[test]
+fn what_each_branch_holds_is_in_the_hash_above_it() {
+    let root = |ends: [u64; 2], free: [u64; 2]| {
+        let mut tree = Tree::default();
+        for (side, first) in [0, 128].into_iter().enumerate() {
+            let held = Purse { free: free[side], earned: 0 };
+            tree.put_beside([first; 32], Sums { held, ends: Some(ends[side]), ..Sums::default() });
+        }
+        tree.root()
+    };
+    for [one, other] in [
+        [root([5, 9], [1, 2]), root([5, 8], [1, 2])],
+        [root([9, 5], [1, 2]), root([8, 5], [1, 2])],
+        [root([5, 5], [1, 2]), root([5, 5], [2, 1])],
+    ] {
+        assert_eq!(one.sums, other.sums);
+        assert_ne!(one.hash, other.hash);
+    }
 }
 
 /// The path of a name says nothing about where it is in another ledger.

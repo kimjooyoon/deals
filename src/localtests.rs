@@ -8,7 +8,7 @@ use crate::ledger::{EVENTS, Ledger, Phase, Purse};
 use crate::local::{Checkpoint, Code, Holder, LINE_BYTES, Refusal, Step, WITNESS_BYTES};
 use crate::rules::{JUDGE_WINDOW, WINDOW};
 use crate::tests::{hex, ledger, sha};
-use crate::tree::{Hash, Key, MOST, Person, Reader, Touched, Tree, Value, write_number};
+use crate::tree::{Fault, Hash, Key, MOST, Person, Reader, Touched, Tree, Value, write_number};
 
 /// A ledger that is read as a whole, and beside it one of which each step is checked by itself.
 pub struct Pair {
@@ -742,6 +742,9 @@ fn totals_go_as_far_as_those_of_the_ledger() {
     }
     println!("taken, refused, more than the ledger can count: {counts:?}");
     assert!(counts.iter().all(|count| *count > 2), "{counts:?}");
+    let (mut tree, _) = whole(&[("ann", u64::MAX)]);
+    let bob = Value::Person(Person { purse: Purse { free: 0, earned: 1 }, ..Person::default() });
+    assert_eq!(tree.set(&SOME, Key::Person("bob".into()), Some(bob)), Err(Fault::TooLarge));
 }
 
 #[test]

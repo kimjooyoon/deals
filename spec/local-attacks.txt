@@ -56,6 +56,11 @@ attack src/tree.rs: show each leaf beside a way in full
 + if let (true, Self::Leaf(leaf)) = (mine.is_empty(), branch) {
 +                         leaf.write(true, out);
 
+attack src/tree.rs: hash as many branches as somebody asks for
+- 2 if depth < DEPTH && *room > 0 => {
+-                 *room -= 1;
++ 2 if depth < DEPTH => {
+
 attack src/tree.rs: read a number with a room that it does not need
 - let is_right = (shift < 63 || byte < 2) && (shift == 0 || byte > 0);
 + let is_right = shift < 63 || byte < 2;

@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 
 use crate::fund::{Fund, Right};
 use crate::ledger::{Claim, Ledger, Phase, Purse};
+use crate::local::WAYS;
 
 pub type Hash = [u8; 32];
 
@@ -566,7 +567,12 @@ impl Tree {
         }
     }
 
+    /// Reads no more branches than the ways of a step can have levels: each takes a hash, and only a byte to ask for it.
     pub fn read(from: &mut Reader, ledger: &Hash, depth: usize) -> Result<Self, Fault> {
+        Self::read_part(from, ledger, depth, &mut (WAYS * (DEPTH + 1)))
+    }
+
+    fn read_part(from: &mut Reader, ledger: &Hash, depth: usize, room: &mut usize) -> Result<Self, Fault> {
         match from.byte()? {
             0 => Ok(Self::Empty),
             1 => {
@@ -575,8 +581,10 @@ impl Tree {
                 Ok(Self::Leaf(Box::new(Leaf::new(ledger, key, value))))
             }
             4 => Ok(Self::Leaf(Box::new(Leaf::closed(from.hash()?, from.hash()?, Sums::read(from)?)))),
-            2 if depth < DEPTH => {
-                Self::node([Self::read(from, ledger, depth + 1)?, Self::read(from, ledger, depth + 1)?])
+            2 if depth < DEPTH && *room > 0 => {
+                *room -= 1;
+                let left = Self::read_part(from, ledger, depth + 1, room)?;
+                Self::node([left, Self::read_part(from, ledger, depth + 1, room)?])
             }
             3 => {
                 let root = Root::read(from)?;
