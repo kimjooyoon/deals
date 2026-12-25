@@ -4438,6 +4438,7 @@ impl Ledger {
 impl lines::Document for Ledger {
     const VALIDATES_ON_ADD: bool = true;
     const SOURCE: &'static str = env!("SOURCE");
+    const LONGEST_LINE: usize = crate::LINE_BYTES;
 
     fn new(text: Text) -> Self {
         Ledger { text: Some(text), ..Ledger::default() }

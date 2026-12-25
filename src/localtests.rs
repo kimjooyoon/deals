@@ -1,14 +1,18 @@
 use std::collections::BTreeMap;
 
 use lines::dice::{Dice, rounds};
+use lines::events::{LONG_NAME, NAME};
 use lines::{Document, Name, Store};
 
 use crate::Claim;
 use crate::ledger::{EVENTS, Ledger, Phase, Purse};
-use crate::local::{Checkpoint, Code, Holder, LINE_BYTES, Refusal, Step, WITNESS_BYTES};
-use crate::rules::{JUDGE_WINDOW, WINDOW};
+use crate::local::{Checkpoint, Code, FORM, Holder, LINE_BYTES, Refusal, Step, WITNESS_BYTES};
+use crate::rules::{JUDGE_WINDOW, PROOF_BYTES, WINDOW};
 use crate::tests::{hex, ledger, sha};
 use crate::tree::{Fault, Hash, Key, MOST, Person, Reader, Touched, Tree, Value, write_number};
+
+/// Where a checkpoint has how many blocks its hash has counted: after the form, the hash of the first line and eight words.
+const COUNT: usize = FORM.len() + 32 + 32;
 
 /// A ledger that is read as a whole, and beside it one of which each step is checked by itself.
 pub struct Pair {
@@ -682,7 +686,9 @@ fn nothing_overflows_and_what_is_too_much_is_refused() {
     for (line, code) in [("day", Code::TooLarge), ("season", Code::TooLarge), ("deposit u0 1", Code::TooLarge)] {
         let mut late = holding(&[("u0", 900)]);
         (late.day, late.seasons, late.length) = (MOST, MOST, MOST - 2);
-        let late = Checkpoint::read(&late.bytes()).unwrap();
+        let mut bytes = late.bytes();
+        bytes[COUNT..COUNT + 8].copy_from_slice(&(late.length / 64).to_le_bytes());
+        let late = Checkpoint::read(&bytes).unwrap();
         let after = late.check(&Step::Line(line.into()), &whole(&[("u0", 900)]).1);
         assert_eq!(after.unwrap_err().code, code, "{line}");
     }
@@ -1005,4 +1011,67 @@ fn store_at(text: &str, lines: usize) -> &'static Ledger {
         at += line.len() as u64;
     }
     Box::leak(Box::new(ledger))
+}
+
+#[test]
+fn whatever_is_added_is_covered_and_nothing_that_means_something_is_too_long() {
+    let signature = 130;
+    for event in &EVENTS {
+        let longest = event.0.split(' ').map(|word| match word.trim_matches(['[', ']']) {
+            "NAME" => LONG_NAME,
+            "WHO" => NAME,
+            "HEX" => 2 * PROOF_BYTES as usize,
+            "N" => u64::MAX.to_string().len(),
+            "sha256-HASH|check-HASH" => "sha256-".len() + 64,
+            verb => {
+                assert!(event.is_called(verb), "how long is {verb}?");
+                verb.len()
+            }
+        });
+        assert!(longest.map(|n| n + 1).sum::<usize>() + signature < LINE_BYTES, "{}", event.0);
+    }
+    let folder = std::env::temp_dir().join(format!("deals-longest-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("deals").to_str().unwrap().to_string();
+    let mut store = lines::Store::<Ledger>::with_keys(&file, folder.join("keys"));
+    let (id, who, text) = ("n".repeat(LONG_NAME), "w".repeat(NAME), vec![b'x'; PROOF_BYTES as usize]);
+    store.key("ann").unwrap();
+    let key = store.key(&who).unwrap().0;
+    store.add(&key).unwrap();
+    store
+        .add(&format!(
+            "deposit ann 100\ndeposit {who} 100\noffer {id} ann 9 {who} sha256-{}\noffer c ann 9",
+            sha(&text)
+        ))
+        .unwrap();
+    store.add(&format!("prove {id} {who} {}", lines::to_hex(&text))).unwrap();
+    let remark = |bytes: usize| format!("#{}", "x".repeat(bytes - 1));
+    store.add(&remark(LINE_BYTES)).unwrap();
+    let before = std::fs::read_to_string(&file).unwrap();
+    for (long, why) in [
+        (remark(LINE_BYTES + 1), "line_too_long: at most 16384 bytes"),
+        (format!("deposit ann 1 {}", remark(LINE_BYTES - signature)), "line_too_long: at most 16384 bytes"),
+        (format!("claim c {who} {}", "00".repeat(LINE_BYTES)), "this has more than 4096 bytes"),
+    ] {
+        let said = store.add(&long).unwrap_err();
+        assert!(said.contains(why), "{said}");
+    }
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+    let mut holder = Holder::default();
+    before.lines().for_each(|line| {
+        holder.step(&Step::Line(line.into())).unwrap_or_else(|why| panic!("{why:?}: {}", &line[..20.min(line.len())]));
+    });
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn a_checkpoint_whose_hash_has_counted_too_much_is_malformed() {
+    let pair = Pair::of(&["deposit u0 900", &format!("#{}", "x".repeat(100))]);
+    let bytes = pair.holder.checkpoint().bytes();
+    assert_eq!(bytes[COUNT..COUNT + 8], 1u64.to_le_bytes());
+    for (at, byte) in [(0, 2), (6, 128), (7, 255)] {
+        let mut bytes = bytes.clone();
+        bytes[COUNT + at] = byte;
+        assert_eq!(Checkpoint::read(&bytes).unwrap_err().code, Code::Malformed);
+    }
 }

@@ -216,3 +216,11 @@ attack src/local.rs: accept everything
 attack src/local.rs: end the free tokens in orders before those of people
 - let in_hand = || self.tree.find(|sums| sums.held.free > 0);
 + let in_hand = || self.tree.find(|sums| sums.escrow.free > 0);
+
+attack src/ledger.rs: add a line that is not covered
+- const LONGEST_LINE: usize = crate::LINE_BYTES;
++ const LONGEST_LINE: usize = 2 * crate::LINE_BYTES;
+
+attack src/local.rs: take a hash that has counted too much
+- let is_counted = read.text.serialize()[32..40] == (length / 64).to_le_bytes();
++ let is_counted = true;

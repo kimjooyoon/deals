@@ -136,7 +136,7 @@ impl Default for Checkpoint {
     }
 }
 
-const FORM: &[u8] = b"Cdeals 1\n";
+pub(crate) const FORM: &[u8] = b"Cdeals 1\n";
 
 impl Checkpoint {
     /// The revision of the ledger that `lines` gives as well.
@@ -189,8 +189,9 @@ impl Checkpoint {
         let root = Root::read(&mut from)?;
         let purses = Self { issued, fees, expired, withdrawn, root, ..Self::default() };
         let read = Self { first, text, length, keys, day, seasons, is_season, reserved, ..purses };
-        // One checkpoint is written in one way only.
-        if read.bytes() == bytes { Ok(read) } else { Err(Fault::Malformed.into()) }
+        // One checkpoint is written in one way only, and its hash has counted the blocks of the text.
+        let is_counted = read.text.serialize()[32..40] == (length / 64).to_le_bytes();
+        if is_counted && read.bytes() == bytes { Ok(read) } else { Err(Fault::Malformed.into()) }
     }
 
     /// Whether the next line can come. Else orders have to be settled or assigned first, or free tokens ended.
