@@ -1,3 +1,4 @@
+use super::watch_keys::watch_key;
 use super::*;
 
 #[test]

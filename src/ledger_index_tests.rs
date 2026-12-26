@@ -1,3 +1,4 @@
+use super::offers::{dear, packed_price, price_cursor};
 use super::*;
 
 #[test]

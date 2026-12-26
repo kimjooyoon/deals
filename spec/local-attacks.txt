@@ -217,7 +217,7 @@ attack src/local.rs: end the free tokens in orders before those of people
 - let in_hand = || self.tree.find(|sums| sums.held.free > 0);
 + let in_hand = || self.tree.find(|sums| sums.escrow.free > 0);
 
-attack src/ledger.rs: add a line that is not covered
+attack src/ledger_document.rs: add a line that is not covered
 - const LONGEST_LINE: usize = crate::LINE_BYTES;
 + const LONGEST_LINE: usize = 2 * crate::LINE_BYTES;
 

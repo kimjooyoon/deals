@@ -1,3 +1,4 @@
+use super::offer_watch::EXACT_HISTORY;
 use super::*;
 
 #[test]

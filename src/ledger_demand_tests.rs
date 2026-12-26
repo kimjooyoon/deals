@@ -1,3 +1,4 @@
+use super::demand::{DEMAND_HISTORY, DEMAND_IDS};
 use super::*;
 
 #[test]
