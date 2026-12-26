@@ -1,4 +1,4 @@
-import Tree
+import Program
 
 /-! The statements of the ledger as programs. What holds for any program holds for each of them.
 Keys, signatures and the hash of the text are not here: the Rust checker has them, and its tests are about them. -/

@@ -14,17 +14,26 @@ use crate::tests::{hex, sha};
 use crate::tree::{Key, Value};
 
 const FOLDER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/spec/lean");
-const PARTS: [&str; 5] = ["Tree", "Ledger", "Claims", "Proofs", "Sharp"];
-const SOURCES: [(&str, &str); 8] = [
-    ("lean-toolchain", include_str!("../spec/lean/lean-toolchain")),
-    ("Tree", include_str!("../spec/lean/Tree.lean")),
-    ("Ledger", include_str!("../spec/lean/Ledger.lean")),
-    ("Claims", include_str!("../spec/lean/Claims.lean")),
-    ("Proofs", include_str!("../spec/lean/Proofs.lean")),
-    ("Sharp", include_str!("../spec/lean/Sharp.lean")),
-    ("Axioms", include_str!("../spec/lean/Axioms.lean")),
-    ("Run", include_str!("../spec/lean/Run.lean")),
+
+macro_rules! lean_sources {
+    ($($name:literal),+ $(,)?) => {
+        &[$(($name, include_str!(concat!("../spec/lean/", $name, ".lean")))),+]
+    };
+}
+
+type Source = (&'static str, &'static str);
+const MODEL: &[Source] = lean_sources!["Tree", "Program", "Ledger", "Claims"];
+const PROOFS: &[Source] = lean_sources![
+    "ViewProofs",
+    "Soundness",
+    "Coverage",
+    "Placement",
+    "WitnessProofs",
+    "Conservation",
+    "Proofs",
+    "Sharp",
 ];
+const CHECKS: &[Source] = lean_sources!["Axioms", "Run"];
 const KEPT: &str = include_str!("../spec/lean/kept.txt");
 const ROUNDS: Range<u64> = 0..200;
 
@@ -117,7 +126,13 @@ fn cases(rounds: Range<u64>) -> (String, String) {
 }
 
 fn about(cases: &str) -> String {
-    let sources: String = SOURCES.iter().map(|(name, text)| format!("{name} {}\n", sha(text.as_bytes()))).collect();
+    let toolchain = ("lean-toolchain", include_str!("../spec/lean/lean-toolchain"));
+    let sources: String = std::iter::once(&toolchain)
+        .chain(MODEL)
+        .chain(PROOFS)
+        .chain(CHECKS)
+        .map(|(name, text)| format!("{name} {}\n", sha(text.as_bytes())))
+        .collect();
     format!("sources {}\ncases {}\n", sha(sources.as_bytes()), sha(cases.as_bytes()))
 }
 
@@ -158,11 +173,11 @@ fn lean(folder: &str, args: &[&str], input: &str) -> String {
 static LEAN: Mutex<()> = Mutex::new(());
 
 /// Compiles these from the sources, one after the other, with nothing that was there before.
-fn compile(parts: &[&str]) -> &'static str {
+fn compile(parts: impl Iterator<Item = &'static Source>) -> &'static str {
     let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/target/lean");
     _ = std::fs::remove_dir_all(folder);
     std::fs::create_dir_all(folder).unwrap();
-    for part in parts {
+    for (part, _) in parts {
         lean(folder, &["-o", &format!("{folder}/{part}.olean"), &format!("{part}.lean")], "");
     }
     folder
@@ -172,7 +187,7 @@ fn compile(parts: &[&str]) -> &'static str {
 #[ignore = "needs Lean"]
 fn lean_proves_the_claims() {
     let _alone = LEAN.lock();
-    print!("{}", lean(compile(&PARTS), &["Axioms.lean"], ""));
+    print!("{}", lean(compile(MODEL.iter().chain(PROOFS)), &["Axioms.lean"], ""));
 }
 
 /// DEALS_LEAN_ROUNDS=FIRST..END takes other cases than are kept, and DEALS_LEAN_KEEP=1 keeps what it said.
@@ -186,7 +201,7 @@ fn lean_says_the_same() {
         first.parse().unwrap()..end.parse().unwrap()
     });
     let (cases, said) = cases(rounds.clone());
-    let model = lean(compile(&PARTS[..3]), &["--run", "Run.lean"], &cases);
+    let model = lean(compile(MODEL.iter()), &["--run", "Run.lean"], &cases);
     let wrong = model.lines().zip(said.lines()).find(|(model, said)| model != said);
     assert!(wrong.is_none() && model.lines().count() == rounds.clone().count(), "{wrong:?}");
     println!("{rounds:?}: all rounds are the same");
