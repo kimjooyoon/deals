@@ -60,9 +60,9 @@ jobs:
           tar --zstd -xf "$file" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/$LEAN/bin" >> "$GITHUB_PATH"
       - name: Prove the claims, and check what they rest on
-        uses: kimjooyoon/formal@f1cd633efaa9688fd30dc40865b597f6977011b9
+        uses: kimjooyoon/formal@7ec769b0a75ee64a83e2d525d1da28fc9cc615ad
         with:
-          sha256: 7ff54628be30dd0a7e585e8f44843ab776fbbca4ce8e582e0646b41f46ad5be3
+          sha256: 2b0a67cf57bb8a95207ac6c9188c43d467fab246a31a8d5befcb97b820f3861b
           run: |
             cargo test --locked --release --lib lean_proves -- --ignored --nocapture
 
@@ -79,11 +79,11 @@ jobs:
       - *kept-lean
       - *lean
       - name: Compare the model, the checker and the ledger
-        uses: kimjooyoon/formal@f1cd633efaa9688fd30dc40865b597f6977011b9
+        uses: kimjooyoon/formal@7ec769b0a75ee64a83e2d525d1da28fc9cc615ad
         env:
           DEALS_LEAN_ROUNDS: ${{ matrix.rounds }}
         with:
-          sha256: 7ff54628be30dd0a7e585e8f44843ab776fbbca4ce8e582e0646b41f46ad5be3
+          sha256: 2b0a67cf57bb8a95207ac6c9188c43d467fab246a31a8d5befcb97b820f3861b
           run: |
             cargo test --locked --release --lib leantests -- --include-ignored --skip lean_proves --nocapture
 
@@ -99,11 +99,11 @@ jobs:
     steps:
       - *checkout
       - name: Break the checker and see that the tests notice
-        uses: kimjooyoon/formal@f1cd633efaa9688fd30dc40865b597f6977011b9
+        uses: kimjooyoon/formal@7ec769b0a75ee64a83e2d525d1da28fc9cc615ad
         env:
           NTH: ${{ matrix.part }}
         with:
-          sha256: 7ff54628be30dd0a7e585e8f44843ab776fbbca4ce8e582e0646b41f46ad5be3
+          sha256: 2b0a67cf57bb8a95207ac6c9188c43d467fab246a31a8d5befcb97b820f3861b
           run: |
             mkdir -p target
             awk -v part="$NTH" '/^attack / {n++} (n - 1) % 6 == part' spec/local-attacks.txt > target/part.txt
@@ -117,10 +117,10 @@ jobs:
     steps:
       - *checkout
       - name: Measure each kind of step
-        uses: kimjooyoon/formal@f1cd633efaa9688fd30dc40865b597f6977011b9
+        uses: kimjooyoon/formal@7ec769b0a75ee64a83e2d525d1da28fc9cc615ad
         env:
           DEALS_LOCAL_ORDERS: ${{ inputs.orders || '1000 10000 100000' }}
         with:
-          sha256: 7ff54628be30dd0a7e585e8f44843ab776fbbca4ce8e582e0646b41f46ad5be3
+          sha256: 2b0a67cf57bb8a95207ac6c9188c43d467fab246a31a8d5befcb97b820f3861b
           run: |
             cargo test --locked --release --lib local_cost -- --ignored --nocapture
