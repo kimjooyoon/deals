@@ -26,7 +26,7 @@ impl Sums {
         self.held.free > 0 || self.escrow.free > 0
     }
 
-    fn write(&self, out: &mut Vec<u8>) {
+    pub(super) fn write(&self, out: &mut Vec<u8>) {
         let values = self.values();
         let filled = values.iter().enumerate().filter(|(_, value)| **value > 0);
         write_number(out, filled.clone().map(|(slot, _)| 1 << slot).sum());

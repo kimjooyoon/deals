@@ -372,3 +372,18 @@ fn names_that_are_close_in_one_ledger_are_not_in_another() {
     assert!(holder.checkpoint() == Holder::of(&whole, "deposit p0 9\n").unwrap().checkpoint());
     assert_eq!(whole.claims().values().filter(|claim| claim.phase == Phase::Offered).count(), 0);
 }
+
+#[test]
+fn each_child_hash_counts_even_when_the_totals_match() {
+    let root = |left, right| {
+        let mut tree = Tree::default();
+        tree.put_beside([left; 32], Sums::default());
+        tree.put_beside([right; 32], Sums::default());
+        tree.root()
+    };
+    let original = root(0, 128);
+    for changed in [root(1, 128), root(0, 129)] {
+        assert_eq!(original.sums, changed.sums);
+        assert_ne!(original.hash, changed.hash);
+    }
+}
