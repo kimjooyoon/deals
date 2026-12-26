@@ -1,6 +1,5 @@
 use super::*;
 
-#[cfg(test)]
 impl Ledger {
     /// As after so many lines that nobody can wait for them: this is with somebody, and this was withdrawn.
     pub(crate) fn hold(&mut self, who: &str, purse: Purse, withdrawn: Purse) {
@@ -58,7 +57,6 @@ impl Ledger {
     }
 }
 
-#[cfg(test)]
 pub(super) fn archive_fault() -> Result<(), String> {
     let left = FAIL_ARCHIVE.get();
     FAIL_ARCHIVE.set(left.saturating_sub(1));
