@@ -33,9 +33,16 @@ impl Ledger {
             .find(id)
             .and_then(|claim| claim.content)
             .ok_or_else(|| format!("{id} brought no text: `claim {id}` says what became of it"))?;
+        self.with_original(at, |digits| {
+            Ok(String::from_utf8(check::bytes(digits)?).unwrap_or_else(|_| digits.to_owned()))
+        })
+    }
+
+    pub(super) fn with_original<T>(&self, at: u64, f: impl FnOnce(&str) -> Result<T, String>) -> Result<T, String> {
         let line = self.text.as_ref().ok_or("no document")?.line(at).map_err(|e| e.to_string())?;
-        let digits = events::words_in(&EVENTS, &line, &mut [""; 6])?.get(3).copied().unwrap_or_default();
-        Ok(String::from_utf8(check::bytes(digits)?).unwrap_or_else(|_| digits.to_owned()))
+        let mut fields = [""; 6];
+        let words = events::words_in(&EVENTS, &line, &mut fields)?;
+        f(words.get(3).ok_or("no original")?)
     }
 
     pub fn has_text_rules(&self, proof: &str) -> bool {

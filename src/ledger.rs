@@ -12,6 +12,9 @@ mod dictionary;
 mod document;
 #[path = "ledger_drafts.rs"]
 mod drafts;
+#[path = "ledger_evidence.rs"]
+mod evidence;
+pub use evidence::{InputChecks, InputState};
 #[cfg(test)]
 #[path = "ledger_fixtures.rs"]
 mod fixtures;

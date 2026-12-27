@@ -37,8 +37,8 @@ pub type ClaimView<'a> = ledger::Claim<&'a str>;
 
 pub use ledger::{
     Activity, ClaimMarker, DemandChange, DemandMarker, EVENTS, ExactChange, ExactMarker, ExactMatch, ExactMatches,
-    Ledger, PaidSources, Phase, PhaseDelta, PhaseIdDelta, PhaseIds, PhaseMarker, Place, Purse, bond, fee, is_proof,
-    least,
+    InputChecks, InputState, Ledger, PaidSources, Phase, PhaseDelta, PhaseIdDelta, PhaseIds, PhaseMarker, Place, Purse,
+    bond, fee, is_proof, least,
 };
 pub use local::{Checkpoint, Code, Holder, LINE_BYTES, Refusal, Step, WITNESS_BYTES};
 pub use pool::DemandGroup;
