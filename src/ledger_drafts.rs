@@ -28,12 +28,18 @@ impl Ledger {
         self.over.all().map(|(id, r)| (id, r.into()))
     }
 
-    pub fn content(&self, id: &str) -> Result<String, String> {
-        let at = self
-            .find(id)
+    fn delivery_at(&self, id: &str) -> Result<u64, String> {
+        self.find(id)
             .and_then(|claim| claim.content)
-            .ok_or_else(|| format!("{id} brought no text: `claim {id}` says what became of it"))?;
-        self.with_original(at, |digits| {
+            .ok_or_else(|| format!("{id} brought no text: `claim {id}` says what became of it"))
+    }
+
+    pub fn original_bytes(&self, id: &str) -> Result<Vec<u8>, String> {
+        self.with_original(self.delivery_at(id)?, check::bytes)
+    }
+
+    pub fn content(&self, id: &str) -> Result<String, String> {
+        self.with_original(self.delivery_at(id)?, |digits| {
             Ok(String::from_utf8(check::bytes(digits)?).unwrap_or_else(|_| digits.to_owned()))
         })
     }

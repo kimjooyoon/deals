@@ -9,9 +9,9 @@ pub enum InputState {
     Pending,
 }
 
-pub struct InputChecks<'a> {
+pub struct InputChecks<'a, B = Work> {
     ledger: &'a Ledger,
-    rules: Work,
+    rules: B,
     bytes: Work,
     checked: HashMap<(u64, Name), bool>,
     reads: usize,
@@ -19,7 +19,13 @@ pub struct InputChecks<'a> {
 
 impl<'a> InputChecks<'a> {
     pub fn new(ledger: &'a Ledger, limit: u64) -> Self {
-        Self { ledger, rules: Work::new(limit), bytes: Work::new(limit), checked: HashMap::new(), reads: 0 }
+        Self::with_work(ledger, limit, Work::new(limit))
+    }
+}
+
+impl<'a, B: std::borrow::Borrow<Work>> InputChecks<'a, B> {
+    pub fn with_work(ledger: &'a Ledger, byte_limit: u64, rules: B) -> Self {
+        Self { ledger, rules, bytes: Work::new(byte_limit), checked: HashMap::new(), reads: 0 }
     }
 
     pub fn reads(&self) -> usize {
@@ -43,9 +49,10 @@ impl<'a> InputChecks<'a> {
             matched
         } else {
             let hash = required.strip_prefix("sha256-");
+            let rules = self.rules.borrow();
             if self.reads >= 4096
                 || self.bytes.is_spent()
-                || (hash.is_none() && (self.rules.is_spent() || !self.ledger.has_text_rules(required)))
+                || (hash.is_none() && (rules.is_spent() || !self.ledger.has_text_rules(required)))
             {
                 return InputState::Pending;
             }
@@ -59,7 +66,7 @@ impl<'a> InputChecks<'a> {
                     return Ok(Some(check::hash(&raw) == hash));
                 }
                 let Ok(text) = std::str::from_utf8(&raw) else { return Ok(None) };
-                let mut draft = self.ledger.draft_within(text, Some(&self.rules))?;
+                let mut draft = self.ledger.draft_within(text, Some(rules))?;
                 Ok(draft(required))
             });
             let Ok(Some(matched)) = result else { return InputState::Pending };

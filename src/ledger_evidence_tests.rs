@@ -92,3 +92,65 @@ fn paid_aliases_share_one_body_check_per_condition_and_never_share_authority() {
         assert_eq!(checks.reads(), 2);
     }
 }
+
+#[test]
+fn original_bytes_round_trip_by_order_without_display_aliases() {
+    let read = crate::TOOL.questions.iter().find(|q| q.name == "read_bytes").unwrap().answer;
+    let verify = |data: &[u8]| {
+        let ledger = judged(data);
+        assert_eq!(ledger.original_bytes("p").unwrap(), data);
+        let value = read(&ledger, "p").unwrap();
+        if let Ok(text) = std::str::from_utf8(data) {
+            assert_eq!(value, text);
+        } else {
+            assert_eq!(value, lines::json!({"hex":lines::to_hex(data)}));
+        }
+        assert!(read(&ledger, "0").is_err());
+    };
+    for byte in 0..=255 {
+        verify(&[byte]);
+        if byte >= 128 {
+            verify(format!("{byte:02x}").as_bytes());
+        }
+    }
+    for size in [1, 2047, 2048, 2049, 4095, 4096] {
+        for byte in [b'f', 0xff] {
+            let data = vec![byte; size];
+            verify(&data);
+            let ledger = judged(&data);
+            let proof = format!("sha256-{}", crate::hash(&data));
+            let mut checks = InputChecks::new(&ledger, size as u64);
+            assert_eq!(checks.decide("p", &proof, true), Matched);
+            assert_eq!(checks.reads(), 1);
+        }
+    }
+    let proof = format!("sha256-{}", crate::hash(&[255]));
+    let ledger = load(&format!(
+        "deposit p 100\noffer a p 10 {proof}\nprove a m FF\noffer b p 10 {proof}\nreuse b m a\noffer c p 10 {proof}\n"
+    ));
+    assert_eq!(ledger.content("b").unwrap(), "FF");
+    assert_eq!(read(&ledger, "b").unwrap(), lines::json!({"hex":"ff"}));
+    assert!(read(&ledger, "c").is_err());
+    let mut checks = InputChecks::new(&ledger, 0);
+    assert_eq!(checks.decide("b", &proof, false), Paid);
+    assert_eq!(checks.reads(), 0);
+}
+
+#[test]
+fn draft_and_reuse_share_one_rule_budget() {
+    let rule = format!("check-{}", crate::hash(b"has x"));
+    let ledger = judged(b"xx");
+    for before in [true, false] {
+        let work = crate::Work::new(3);
+        let mut draft = ledger.draft_within("xx", Some(&work)).unwrap();
+        let mut checks = InputChecks::with_work(&ledger, 2, &work);
+        if before {
+            assert_eq!(draft(&rule), Some(true));
+            assert_eq!(checks.decide("p", &rule, true), Pending);
+        } else {
+            assert_eq!(checks.decide("p", &rule, true), Matched);
+            assert_eq!(draft(&rule), None);
+        }
+        assert!(work.is_spent());
+    }
+}

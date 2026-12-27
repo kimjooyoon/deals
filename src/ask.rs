@@ -33,6 +33,12 @@ pub const TOOL: Tool<Ledger> = Tool {
             |ledger, id| Ok(ledger.content(id)?.into()),
         ),
         Question::new(
+            "read_bytes",
+            "name",
+            "untrusted original bytes as UTF-8 string or {hex: lowercase digits} for non-UTF-8",
+            Ledger::original_value,
+        ),
+        Question::new(
             "offers",
             "",
             "the rewards that nobody has claimed yet; `offers PLACE` goes on from there",
@@ -200,6 +206,13 @@ fn balance(ledger: &Ledger, argument: &str) -> Result<Value, String> {
 }
 
 impl Ledger {
+    pub fn original_value(&self, id: &str) -> Result<Value, String> {
+        Ok(match String::from_utf8(self.original_bytes(id)?) {
+            Ok(text) => Value::String(text),
+            Err(error) => json!({"hex":lines::to_hex(error.as_bytes())}),
+        })
+    }
+
     pub fn inspect(&self, id: &str) -> Result<(Claim, Value), String> {
         let claim = self.find(id).ok_or_else(|| format!("there is no claim {id}"))?;
         let shown = json!(claim.answer(id, Some(self.day)));
