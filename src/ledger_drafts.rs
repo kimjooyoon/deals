@@ -34,21 +34,32 @@ impl Ledger {
             .ok_or_else(|| format!("{id} brought no text: `claim {id}` says what became of it"))
     }
 
+    pub(crate) fn delivery(&self, id: &str) -> Result<(String, std::range::Range<usize>), String> {
+        self.original_at(self.delivery_at(id)?)
+    }
+
     pub fn original_bytes(&self, id: &str) -> Result<Vec<u8>, String> {
-        self.with_original(self.delivery_at(id)?, check::bytes)
+        let (line, range) = self.delivery(id)?;
+        check::bytes(&line[range])
     }
 
     pub fn content(&self, id: &str) -> Result<String, String> {
-        self.with_original(self.delivery_at(id)?, |digits| {
-            Ok(String::from_utf8(check::bytes(digits)?).unwrap_or_else(|_| digits.to_owned()))
-        })
+        let (line, range) = self.delivery(id)?;
+        let digits = &line[range];
+        Ok(String::from_utf8(check::bytes(digits)?).unwrap_or_else(|_| digits.to_owned()))
     }
 
     pub(super) fn with_original<T>(&self, at: u64, f: impl FnOnce(&str) -> Result<T, String>) -> Result<T, String> {
+        let (line, range) = self.original_at(at)?;
+        f(&line[range])
+    }
+
+    fn original_at(&self, at: u64) -> Result<(String, std::range::Range<usize>), String> {
         let line = self.text.as_ref().ok_or("no document")?.line(at).map_err(|e| e.to_string())?;
         let mut fields = [""; 6];
         let words = events::words_in(&EVENTS, &line, &mut fields)?;
-        f(words.get(3).ok_or("no original")?)
+        let range = line.substr_range(words.get(3).ok_or("no original")?).ok_or("no original")?;
+        Ok((line, range))
     }
 
     pub fn has_text_rules(&self, proof: &str) -> bool {

@@ -207,10 +207,17 @@ fn balance(ledger: &Ledger, argument: &str) -> Result<Value, String> {
 
 impl Ledger {
     pub fn original_value(&self, id: &str) -> Result<Value, String> {
-        Ok(match String::from_utf8(self.original_bytes(id)?) {
-            Ok(text) => Value::String(text),
-            Err(error) => json!({"hex":lines::to_hex(error.as_bytes())}),
-        })
+        let (mut line, range) = self.delivery(id)?;
+        if let Ok(text) = String::from_utf8(crate::check::bytes(&line[range])?) {
+            return Ok(Value::String(text));
+        }
+        line.truncate(range.end);
+        line.drain(..range.start);
+        line.shrink_to_fit();
+        line.make_ascii_lowercase();
+        let mut object = Value::Object(Default::default());
+        object["hex"] = Value::String(line);
+        Ok(object)
     }
 
     pub fn inspect(&self, id: &str) -> Result<(Claim, Value), String> {
