@@ -24,13 +24,13 @@ fn everyone_signs_what_is_theirs() {
     let file = std::env::temp_dir().join(format!("deals-{}", std::process::id()));
     let (path, ours) = (file.to_str().unwrap(), file.with_extension("keys"));
     let theirs = file.with_extension("eve");
-    let mut store = Store::<Ledger>::with_keys(path, ours.clone());
+    let mut store = Store::<Ledger>::with_fixture_keys(path, ours.clone());
     assert!(store.key("bank").unwrap().1);
     for who in ["ann", "bob"] {
         let (statement, _) = store.key(who).unwrap();
         store.add(&statement).unwrap();
     }
-    let mut eve = Store::<Ledger>::with_keys(path, theirs.clone());
+    let mut eve = Store::<Ledger>::with_fixture_keys(path, theirs.clone());
     let (statement, _) = eve.key("eve").unwrap();
     store.add(&statement).unwrap();
     _ = ["grant ann 100", "judge bob", "pay ann eve 50"].map(|line| store.add(line).unwrap());
@@ -38,6 +38,11 @@ fn everyone_signs_what_is_theirs() {
         assert!(eve.add(line).unwrap_err().contains("has to sign this") || line.starts_with("withdraw"), "{line}");
     }
     eve.add("pay eve bob 20").unwrap();
+    let before = std::fs::read(&file).unwrap();
+    let mut replay = Store::<Ledger>::with_keys(path, ours.clone());
+    replay.read().unwrap();
+    assert_eq!(replay.add("pay ann bob 1").unwrap_err(), "pqc_activation_required");
+    assert_eq!(std::fs::read(&file).unwrap(), before);
     let text = std::fs::read_to_string(&file).unwrap();
     let paid = text.lines().find(|line| line.starts_with("pay ann")).unwrap();
     std::fs::write(&file, format!("{text}{paid}\n")).unwrap();

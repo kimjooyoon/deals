@@ -95,7 +95,7 @@ fn a_signed_line_is_checked_as_in_the_whole_ledger() {
     let folder = std::env::temp_dir().join(format!("deals-local-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
     let file = folder.join("a.deals");
-    let mut store = Store::<Ledger>::with_keys(file.to_str().unwrap(), folder.join("keys"));
+    let mut store = Store::<Ledger>::with_fixture_keys(file.to_str().unwrap(), folder.join("keys"));
     store.key("bank").unwrap();
     let add_key = |store: &mut Store<Ledger>, who: &str| {
         let (statement, _) = store.key(who).unwrap();
@@ -178,7 +178,7 @@ fn the_key_that_counts_is_the_one_in_the_state() {
     let folder = std::env::temp_dir().join(format!("deals-keys-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
     let file = folder.join("a.deals");
-    let mut store = Store::<Ledger>::with_keys(file.to_str().unwrap(), folder.join("keys"));
+    let mut store = Store::<Ledger>::with_fixture_keys(file.to_str().unwrap(), folder.join("keys"));
     store.key("bank").unwrap();
     for who in ["ann", "bob"] {
         let (statement, _) = store.key(who).unwrap();
@@ -233,7 +233,7 @@ fn whatever_is_added_is_covered_and_nothing_that_means_something_is_too_long() {
     let folder = std::env::temp_dir().join(format!("deals-longest-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
     let file = folder.join("deals").to_str().unwrap().to_string();
-    let mut store = lines::Store::<Ledger>::with_keys(&file, folder.join("keys"));
+    let mut store = lines::Store::<Ledger>::with_fixture_keys(&file, folder.join("keys"));
     let (id, who, text) = ("n".repeat(LONG_NAME), "w".repeat(NAME), vec![b'x'; PROOF_BYTES as usize]);
     store.key("ann").unwrap();
     let key = store.key(&who).unwrap().0;
