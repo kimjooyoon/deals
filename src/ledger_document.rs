@@ -13,6 +13,21 @@ impl Ledger {
     }
 }
 
+impl lines::records::RecordDocument for Ledger {
+    const DOMAIN: &'static str = "kimjooyoon/deals";
+
+    fn record_signer<'a>(&self, line: &'a str) -> Signer<'a> {
+        let mut fields = [""; 8];
+        let Ok(words) = events::words_in(&EVENTS, line, &mut fields) else { return Signer::Nobody };
+        match words.first() {
+            // Program registration was unsigned in v1. New records need the bank's pin.
+            Some(&"check") => Signer::Admin,
+            Some(_) => events::signer(&EVENTS, line),
+            None => Signer::Nobody,
+        }
+    }
+}
+
 impl lines::Document for Ledger {
     const VALIDATES_ON_ADD: bool = true;
     const SOURCE: &'static str = env!("SOURCE");

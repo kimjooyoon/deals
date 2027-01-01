@@ -18,6 +18,7 @@ sha2 = "0.11"
 wasmi = { version = "=2.0.6", default-features = false, features = ["std", "validate", "stable", "auto-dispatch"] }
 
 [dev-dependencies]
+aws-lc-rs = { version = "=1.20.0", default-features = false, features = ["aws-lc-sys", "alloc"] }
 lines = { git = "https://github.com/kimjooyoon/lines", features = ["archive-fixtures"] }
 libc = "0.2"
 wat = "1"

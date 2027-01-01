@@ -34,12 +34,14 @@ pub use check::hash;
 pub use fund::{Fund, Right, counted};
 pub type Claim = ledger::Claim<lines::Name>;
 pub type ClaimView<'a> = ledger::Claim<&'a str>;
+pub type Records = lines::records::Records<Ledger>;
 
 pub use ledger::{
     Activity, ClaimMarker, DemandChange, DemandMarker, EVENTS, ExactChange, ExactMarker, ExactMatch, ExactMatches,
     InputChecks, InputState, Ledger, PaidSources, Phase, PhaseDelta, PhaseIdDelta, PhaseIds, PhaseMarker, Place, Purse,
     bond, fee, is_proof, least,
 };
+pub use lines::{Signer, records::Pins};
 pub use local::{Checkpoint, Code, Holder, LINE_BYTES, Refusal, Step, WITNESS_BYTES};
 pub use pool::DemandGroup;
 pub use rule::{RULES, Work};
